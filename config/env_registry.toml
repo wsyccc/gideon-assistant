@@ -162,14 +162,14 @@ manual_steps = "No third-party console steps; no manual setup, not needed for de
 
 [[entry]]
 key = "MODEL_ACCOUNTS_LEDGER_DIR"
-purpose = "Local pending-ledger queue dir of the account pool (model_accounts v0.6.1): points at the shared dir already served by a registered flush job on the same machine; Gideon appends to it safely and concurrently without its own flush job"
+purpose = "Local pending-ledger queue dir of the account pool (model_accounts v0.6.2): points at the shared dir already served by a registered flush job on the same machine; Gideon appends to it safely and concurrently without its own flush job"
 example = "/Users/alex/Work/Auto/acme_auto/state/model-accounts-ledger"
 if_unset = "The pool writes under the Gideon host root at state/model-accounts-ledger/; without a separate ledger flush, observations stay local; recommended in ~/.config/gideon/model-accounts.env"
 manual_steps = "On each machine write MODEL_ACCOUNTS_LEDGER_DIR=<local shared dir> into ~/.config/gideon/model-accounts.env"
 
 [[entry]]
 key = "MODEL_ACCOUNTS_CALIBRATION_DIR"
-purpose = "Daily estimate-calibration summaries and correction factors dir of the account pool (model_accounts v0.6.1): points at the local shared copy synced from the server's daily calibration output; Gideon runs no calibration of its own"
+purpose = "Daily estimate-calibration summaries and correction factors dir of the account pool (model_accounts v0.6.2): points at the local shared copy synced from the server's daily calibration output; Gideon runs no calibration of its own"
 example = "/Users/alex/Work/Auto/acme_auto/state/model-accounts-calibration"
 if_unset = "Pool estimates get no correction factor, and the Claude Code calib-gate blocks when it hits an estimate call; recommended in ~/.config/gideon/model-accounts.env"
 manual_steps = "On each machine write MODEL_ACCOUNTS_CALIBRATION_DIR=<local shared dir> into ~/.config/gideon/model-accounts.env"

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Regression locks for Gideon's integration with the model_accounts pool v0.6.1 + all cloud reasoning tiers permanently capped at high."""
+"""Regression locks for Gideon's integration with the model_accounts pool v0.6.2 + all cloud reasoning tiers permanently capped at high."""
 from __future__ import annotations
 
 import json
@@ -26,10 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # ---------------- 1. installed package version & injection of every host slot ----------------
 
 def test_model_accounts_version_and_all_host_slots_provided():
-    # Red when: the pinned version drifts from 0.6.1, or Gideon's poolhost misses a host.SLOTS slot newly added to the pool
+    # Red when: the pinned version drifts from 0.6.2, or Gideon's poolhost misses a host.SLOTS slot newly added to the pool
     import model_accounts
     from model_accounts import host
-    assert model_accounts.__version__ == "0.6.1"
+    assert model_accounts.__version__ == "0.6.2"
     PH.ensure_installed(force=True)
     assert set(host.SLOTS) <= set(host.provided())
     assert host.get("project_name")() == "gideon"

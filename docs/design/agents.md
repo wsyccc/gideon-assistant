@@ -2,7 +2,7 @@
 
 Every LLM / agent use in Gideon (patrol alert triage, photo-backup parsing, gateway fallback, check-in supervisor ...) goes through one entry point, so ordering, account switching and auth exist once.
 
-**Cloud account pool: the standalone package `model_accounts v0.6.1`** (pinned by tag in `requirements-runtime.txt`):
+**Cloud account pool: the standalone package `model_accounts v0.6.2`** (pinned by tag in `requirements-runtime.txt`):
 - `poolhost.py` injects all 20 host slots of `model_accounts.host.SLOTS` (`project_name="gideon"`, `host_root`, `pgcli`, `notifier`, `secret_fetch`, ...).
 - Model orders live in `src/gideon/modelorders.json` (`poolpick.py`, CLI `bin/gideon-dev pool pick|order-show|order-set|board`):
   **every cloud reasoning tier is permanently capped at `high`** (no `xhigh`/`max`/`astra`): coding `claude-opus-5-5 high -> gemini-4-neon high`, codex max `gpt-6.2-sol high` (chores `gpt-6-luna high`), claude `claude-opus-5-5 high`, gemini `gemini-4-neon high`; the runtime workhorse is still Qwen4 on friday.
