@@ -295,8 +295,10 @@ bin/gideon-dev status         # repo / generated files / watchers overview
 ```
 
 What runs offline: the code paths, gates and tests. The suite imports the sibling packages `model-accounts` and
-`local-llm` (pinned by git tag in `requirements-runtime.txt`; see Related repos), and PostgreSQL-backed tests need a
-local `postgres` binary. Real capabilities need infrastructure that is not in this repo: SSH access to the home
+`local-llm`, pinned by git tag over https in `requirements-runtime.txt`
+(`git+https://github.com/wsyccc/model-accounts.git@v0.6.2`, `git+https://github.com/wsyccc/local-llm.git@v0.9.2`;
+see Related repos). Those repos must be public for `pip install` to work anonymously; while they are private you need a
+GitHub account with read access to them. PostgreSQL-backed tests need a local `postgres` binary. Real capabilities need infrastructure that is not in this repo: SSH access to the home
 machines, secrets in the owner's secret store, Lark apps, HA tokens and a local inference host.
 
 ## Design decisions & trade-offs

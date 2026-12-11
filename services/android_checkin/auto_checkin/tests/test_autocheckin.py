@@ -13,7 +13,8 @@ import unittest
 from pathlib import Path
 
 # --- isolation: point state / screenshots / AGENT.md / clock at temp dirs before importing the package ---
-_TMP = tempfile.mkdtemp(prefix="autockin_test_")
+# (conftest.py sets the same variables first under pytest; both derive from one AUTOCHECKIN_TEST_TMP, so they agree)
+_TMP = os.environ.setdefault("AUTOCHECKIN_TEST_TMP", tempfile.mkdtemp(prefix="autockin_test_"))
 os.environ["AUTOCHECKIN_STATE"] = os.path.join(_TMP, "state")
 os.environ["AUTOCHECKIN_SHOTS"] = os.path.join(_TMP, "shots")
 os.environ["AUTOCHECKIN_AGENT_MD"] = os.path.join(_TMP, "AGENT.md")

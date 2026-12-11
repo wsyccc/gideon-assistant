@@ -1,6 +1,6 @@
 # Which machine runs what (placement)
 
-There is one codebase (`git@github.com:your-github/Gideon.git`), cloned on each machine at `~/Personal/Gideon`. **Placement lives in code**: capability `runs_on` (`config/capabilities.toml`, hard-enforced by the executor using the local machine identity) and scheduled-job `host` (`config/services.toml`; `bin/gideon-dev deploy apply` installs only the local entries).
+There is one codebase (`https://github.com/wsyccc/gideon-assistant`), cloned on each machine at `~/Personal/Gideon`. **Placement lives in code**: capability `runs_on` (`config/capabilities.toml`, hard-enforced by the executor using the local machine identity) and scheduled-job `host` (`config/services.toml`; `bin/gideon-dev deploy apply` installs only the local entries).
 
 ## Principles
 

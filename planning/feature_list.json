@@ -40,7 +40,7 @@
         "Dev repo separate from the release runtime directory; private Git remote declared and verified"
       ],
       "evidence": [
-        "Separate private repo your-github/Gideon with AGENTS.md / CLAUDE.md dev entry point",
+        "Separate repo github.com/wsyccc/gideon-assistant with AGENTS.md / CLAUDE.md dev entry point",
         "config/experts.toml generates .claude/agents/gideon-*.md + drift test",
         ".claude/settings.json hooks: session-context / pre-bash (blocks --no-verify) / post-edit (auto-regenerate)",
         "githooks/pre-push full test suite + bin/bootstrap",

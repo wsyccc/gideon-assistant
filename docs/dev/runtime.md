@@ -8,7 +8,7 @@
 ## New machine / new clone
 
 ```bash
-git clone git@github.com:your-github/Gideon.git ~/Personal/Gideon && cd ~/Personal/Gideon
+git clone https://github.com/wsyccc/gideon-assistant.git ~/Personal/Gideon && cd ~/Personal/Gideon
 bin/bootstrap --host <mac|rusty|server|friday>   # writes the machine identity, installs git hooks, builds .venv (pyenv installs 3.15)
 bin/gideon-dev deploy apply                      # installs the scheduled jobs this machine should run
 ```
