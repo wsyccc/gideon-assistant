@@ -1,0 +1,262 @@
+# Software upgrade and vulnerability scanning registry (read by src/gideon/dev/swscan.py; design docs/design/swscan.md).
+# Owners: code decides environment / software ownership from these rules, first match wins;
+# match = path substring, kind = inventory type (apt/docker/...).
+# No match = default_owner ("personal"); there is no "unknown", so summaries group by owner directly.
+default_owner = "personal"
+[[owner]]
+match = "Personal/Gideon"
+owner = "Gideon"
+[[owner]]
+match = "gideon/worktrees"
+owner = "Gideon"
+[[owner]]
+match = "acme_auto"
+owner = "dev-harness"
+[[owner]]
+match = "devharness"
+owner = "dev-harness"
+[[owner]]
+match = "dev-harness"
+owner = "dev-harness"
+[[owner]]
+match = "Work/acme"
+owner = "team repo"
+[[owner]]
+match = "code/pods"
+owner = "team repo"
+[[owner]]
+match = "code/backend"
+owner = "team repo"
+[[owner]]
+match = "design-context-gen"
+owner = "team repo"
+[[owner]]
+match = "Work/scripts"
+owner = "owner scripts"
+[[owner]]
+match = "backdoor"
+owner = "owner scripts"
+[[owner]]
+match = "services/"
+owner = "owner scripts"
+[[owner]]
+kind = "apt"
+owner = "system"
+[[owner]]
+match = "/.pyenv/"
+owner = "system"
+[[owner]]
+match = "/opt/homebrew"
+owner = "system"
+
+# Static advisories (official advisories / incidents registered by hand on top of OSV; add one entry per new event).
+# kind = "min_version": installed < fixed matches; kind = "malicious": installed version listed in versions matches
+# (malicious release, stop using immediately).
+[[advisory]]
+id = "CPYTHON-2026-10-21-pip-emsign"
+package = "pip"
+kind = "min_version"
+fixed = "26.2.2"
+severity = "high"
+source = "python.org 2026-10-21 expedited releases 3.15.1/3.14.9/3.13.17: pip<26.2.2 trusts the eMudhra (emSign) intermediate CA whose private key is recoverable"
+[[advisory]]
+id = "PYPI-litellm-1.107.0"
+package = "litellm"
+kind = "malicious"
+versions = ["1.107.0"]
+severity = "critical"
+source = "LiteLLM 1.107.0 PyPI supply-chain compromise (2026-10-21, live for hours; steals credentials on install)"
+
+# Stage 1: software outside venvs. component = inventory type (cpython / brew / apt / docker / tool ...),
+# package = name within that type.
+# CPython expedited releases (2026-10-21): fixed version per minor line.
+[[advisory]]
+id = "CPYTHON-2026-10-21-emsign-interpreter"
+component = "cpython"
+package = "python"
+kind = "min_version_by_minor"
+fixed_by_minor = { "3.15" = "3.15.1", "3.14" = "3.14.9", "3.13" = "3.13.17" }
+severity = "high"
+source = "python.org 2026-10-21 expedited releases: bundled pip / certificate trust of eMudhra (emSign) (fixed in 3.15.1/3.14.9/3.13.17)"
+
+[software]
+npm_prefixes = ["/usr/lib/node_modules", "/usr/local/lib/node_modules", "/opt/homebrew/lib/node_modules"]
+brew_cellars = ["/opt/homebrew/Cellar", "/usr/local/Cellar", "/home/linuxbrew/.linuxbrew/Cellar"]
+
+# Command probes: inventoried only when installed (absent = skipped); installed but version unreadable = source failure.
+[[probe]]
+name = "go"
+kind = "go"
+cmd = ["go", "version"]
+regex = 'go version go(\d[\d.]*)'
+[[probe]]
+name = "ollama"
+cmd = ["ollama", "--version"]
+regex = '(\d+\.\d+\.\d+)'
+[[probe]]
+name = "llama-server"
+cmd = ["llama-server", "--version"]
+regex = 'version: (\S+)'
+[[probe]]
+name = "node"
+cmd = ["node", "--version"]
+regex = 'v(\d[\d.]*)'
+
+# Stage 4: high-severity auto-remediation (src/gideon/dev/swscan_fix.py). Only `pip install -U` the hit package
+# (never force the advisory's version); malicious versions are pip-uninstalled. Owners not listed here (dev-harness
+# goes through the handoff, team repo, ...) are report-only; environments in skip_paths are never touched.
+# selfcheck: command run in the env after upgrading ({env} expanded); rc != 0 -> rollback. New pip check conflicts
+# also roll back (baseline conflicts do not count).
+[autofix]
+owners = ["Gideon", "owner scripts"]
+skip_paths = []
+[[autofix.selfcheck]]
+match = "Personal/Gideon"
+cmd = ["{env}/bin/python", "-c", "import gideon, tomllib, urllib.request"]
+
+# Stage 3: daily fleet scan (cron `swscan-fleet` on server runs `swscan --json` per host over ssh and aggregates).
+# local = scan in place; ssh = run inside the remote Gideon clone (not installed / unreachable = that host's source
+# failed, reported as such, never "no vulnerabilities").
+# The Mac is a display device: not always on; when the lid is closed it is left out of that day's heartbeat.
+# autofix = true: remediate after the daily scan (local directly; remote via ssh `swscan --json --fix`, which needs
+# a clone that includes stage 4).
+[[fleet]]
+id = "server"
+local = true
+autofix = true
+[[fleet]]
+id = "rusty"
+ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "rusty"]
+repo = "~/Personal/Gideon"
+# autopull = fast-forward to origin/main before scanning, since this host has no autosync (dirty / not on main /
+# not fast-forwardable: report and alert only). global_apply = `--global` applies minor upgrades (incl. brew), not pip --fix.
+autopull = true
+global_apply = true
+# Hosts that cannot / should not carry a Gideon clone use `inventory`: server pulls a read-only version list over
+# ssh and matches it on server (src/gideon/dev/swscan_remote.py). Report only (no autofix); unreachable / unreadable
+# = that host failed, reported as such. Inventory kinds: linux / macos / dsm / unraid / ha / router.
+# Design decision: friday only hosts local models and ubuntu4 likewise uses the list; clones are not spread to every host.
+[[fleet]]
+id = "friday"
+inventory = "macos"
+ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "friday"]
+[[fleet]]
+id = "ubuntu4"
+inventory = "linux"
+ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", "~/.ssh/id_ed25519_gideon", "alex@10.0.1.4"]
+[[fleet]]
+id = "nas"
+inventory = "dsm"
+ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "nas"]
+[[fleet]]
+id = "ha"
+inventory = "ha"
+ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", "~/.ssh/id_ed25519_gideon", "hassio@10.0.1.252"]
+[[fleet]]
+id = "unraid"
+inventory = "unraid"
+ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", "~/.ssh/id_ed25519_gideon", "root@10.0.1.253"]
+# Routers: ssh parameters live in ssh_json (shared with wifi-channel, not in the repo); commands run via /bin/sh -c.
+# The gateway allowlist must permit the full swscan_remote.ROUTER_CMD string, otherwise that host fails and is reported.
+[[fleet]]
+id = "router"
+inventory = "router"
+ssh_json = "~/services/wifi-channel/ssh.json"
+host = "Alex@10.0.1.1"
+[[fleet]]
+id = "router-bedroom"
+inventory = "router"
+ssh_json = "~/services/wifi-channel/ssh.json"
+host = "Alex@10.0.1.50"
+[[fleet]]
+id = "router-kids"
+inventory = "router"
+ssh_json = "~/services/wifi-channel/ssh.json"
+host = "Alex@10.0.1.136"
+[[fleet]]
+id = "mac"
+# Via Tailscale (reachable away from home too); server's dedicated key is restricted on the Mac to from=server, no forwarding.
+ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", "~/.ssh/id_ed25519_gideon", "alex@10.100.58.59"]
+repo = "~/Personal/Gideon"
+optional = true
+
+# Stage 5: after successful upgrades, notify via dev-harness's handoff entry point (relevance / DMs / dispatch are
+# its business), plus one heartbeat per sweep. The entry point lives on server (fleet only runs there).
+# Never import dev-harness code; only call this CLI (spec: docs/design/upgrade-handoff.md in the acme_auto repo).
+[handoff]
+bin = "~/acme_auto/bin/upgrade-handoff"
+
+# Stage 6: global software (node / codex / claude / gh / pm2). Design docs/design/swscan-global.md; code swscan_global.py.
+# Policy: a newer version within the same major (incl. 0.x, e.g. 0.163 -> 0.165) auto-upgrades; a major change
+# (claude 2 -> 3) is only pushed to the owner for approval.
+# Only auto_hosts get changed; scan_only_hosts (friday: model host only) are scanned, new versions reported for dev-harness.
+# {to}/{prev} in steps = target / pre-upgrade version; one argv per step; no upgrade = report only;
+# no rollback = on failure report without rolling back.
+# pm2 / node are permanently report-only and upgraded by dev-harness: the pm2 daemon is shared, and dev-harness owns
+# the daemon swap (pm2-node-migrate upgrade, lock ~/.pm2/dev-harness-mutate.lock). Gideon never upgrades pm2 / node
+# or runs pm2 save. Code recognizes them by name (swscan_global.DEV_HARNESS_OWNED), so an upgrade written here would
+# not run; a new version gets action = handoff and is only listed in the fleet summary.
+[global]
+auto_hosts = ["server", "rusty"]
+scan_only_hosts = ["friday"]
+
+[[global.tool]]
+name = "node"
+owner = "dev-harness"   # report only; dev-harness upgrades it (see the note above [global])
+probe = ["node", "--version"]
+regex = 'v(\d+\.\d+\.\d+)'
+latest = ["npm", "view", "node", "versions", "--json"]
+
+[[global.tool]]
+name = "codex"
+probe = ["codex", "--version"]
+regex = 'codex-cli (\d+\.\d+\.\d+)'
+latest = ["npm", "view", "@openai/codex", "versions", "--json"]
+latest_only = true
+upgrade = [["codex", "update"]]
+selfcheck = [["codex", "--version"]]
+
+[[global.tool]]
+name = "claude"
+probe = ["claude", "--version"]
+regex = '(\d+\.\d+\.\d+) \(Claude Code\)'
+latest = ["npm", "view", "@anthropic-ai/claude-code", "versions", "--json"]
+upgrade = [["claude", "install", "{to}"]]
+rollback = [["claude", "install", "{prev}"]]
+selfcheck = [["claude", "--version"]]
+
+[[global.tool]]
+name = "gh"
+optional = true
+probe = ["gh", "--version"]
+regex = 'gh version (\d+\.\d+\.\d+)'
+latest = ["gh", "api", "repos/cli/cli/releases/latest", "--jq", ".tag_name"]
+
+[[global.tool]]
+name = "pm2"
+owner = "dev-harness"   # report only; dev-harness upgrades it (see the note above [global])
+optional = true
+probe = ["pm2", "--version"]
+regex = '^(\d+\.\d+\.\d+)'
+latest = ["npm", "view", "pm2", "versions", "--json"]
+
+# Stage 8: brew formulae follow the same policy: same-major `brew upgrade` + readback automatically, cross-major only
+# pushed; code swscan_brew.py. brew is located on hosts running --global (non-interactive ssh PATH lacks
+# /opt/homebrew/bin, hence absolute paths); not installed = ignored.
+# Changes only on [global] auto_hosts (and only when fleet enables global_apply / autofix for them); friday scans only.
+# busy: run cmd before upgrading these packages: rc=1 = confirmed idle; rc=0 with output = in use; any other rc =
+# cannot confirm, treated as in use -> not upgraded (one "in use, not upgraded" push; retried next run).
+# docker / colima / lima: not upgraded while a VM process runs (containers live in colima's lima VM), independent of
+# whether the docker client can connect. tmux: a new client cannot talk to an old server after upgrade, so not
+# upgraded while sessions exist.
+[brew]
+bin = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew", "/home/linuxbrew/.linuxbrew/bin/brew"]
+never_auto = []
+[[brew.busy]]
+pkgs = ["colima", "lima", "docker", "docker-compose", "docker-buildx", "qemu"]
+cmd = ["pgrep", "-fl", "limactl|colima|qemu-system"]
+why = "colima / lima VM is running (containers may be in use)"
+[[brew.busy]]
+pkgs = ["tmux"]
+cmd = ["pgrep", "-lx", "tmux"]
+why = "tmux sessions exist (a new client cannot attach to the old server after upgrade)"

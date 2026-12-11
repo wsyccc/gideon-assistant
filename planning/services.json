@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "status": "proposed_not_installed",
+  "project": "gideon",
+  "services": [
+    {
+      "id": "gideon-api",
+      "host": "friday",
+      "purpose": "authenticated_gateway_and_dialogue",
+      "proposed_listen": "10.0.1.9:18980",
+      "listen_verified": false,
+      "incoming": "trusted_HA_adapter_and_declared_management_clients",
+      "public_wan_forward": false,
+      "deployment_enabled": false
+    },
+    {
+      "id": "gideon-worker",
+      "host": "friday",
+      "purpose": "registered_actions_jobs_and_receipts",
+      "initial_instances": 1,
+      "durable_task_authority": "personal_db.gideon",
+      "deployment_enabled": false
+    },
+    {
+      "id": "gideon-archive",
+      "host": "friday_and_each_active_personal_source_host",
+      "purpose": "incremental_sessions_memory_evidence_archive",
+      "deployment_enabled": false
+    },
+    {
+      "id": "qwen-inference",
+      "host": "friday",
+      "purpose": "reuse_existing_friday_model_service_plan",
+      "owned_by_this_project": false,
+      "actual_model_and_engine": "verify_at_installation",
+      "deployment_enabled": false
+    }
+  ],
+  "node_execution": {
+    "mode": "on_demand_registered_cli_over_ssh",
+    "proposed_command": "gideon node run <task-id>",
+    "arbitrary_model_shell": false,
+    "always_running_node_agent_required": false
+  },
+  "database": {
+    "host": "10.0.1.5",
+    "port": 5433,
+    "database": "personal",
+    "proposed_schema": "gideon",
+    "schema_created": false,
+    "server6_direct_access": false,
+    "local_sqlite_role": "cache_and_outbox_only"
+  },
+  "source_control": {
+    "repository_name": "gideon",
+    "remote": "private_git_remote_not_created",
+    "nas_git_available_at_probe": false,
+    "nas_role": "verified_bundle_and_release_backup"
+  },
+  "process_manager": {
+    "reuse": "existing_pm2_and_host_boot_mechanism",
+    "personal_processes": [
+      "gideon-api",
+      "gideon-worker",
+      "gideon-archive"
+    ],
+    "full_pm2_restart_allowed": false,
+    "boot_verification_required": true
+  },
+  "legacy_services": [
+    {
+      "id": "android-checkin",
+      "domain_owner": "android",
+      "host": "rusty",
+      "source": "/Users/rusty/Work/android/auto_checkin",
+      "existing_service_deployed": true,
+      "new_harness_integration_deployed": false,
+      "schedule_authority": "existing_launchd",
+      "state_authority": "existing_state_directory_until_explicit_handoff",
+      "labels": [
+        "com.rusty.adb.server",
+        "com.rusty.checkin.wukong.phase1",
+        "com.rusty.checkin.wandou.phase1",
+        "com.rusty.checkin.gate",
+        "com.rusty.checkin.usbwatch"
+      ],
+      "legacy_external_tools": [
+        "account-failover",
+        "codex_auto"
+      ],
+      "migration_target_source": "packages/android_checkin",
+      "migration_enabled": false
+    }
+  ]
+}

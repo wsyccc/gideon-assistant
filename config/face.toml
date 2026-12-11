@@ -1,0 +1,5 @@
+# Recognize family faces: reference-photo source for building the gallery. Read-only (ssh cat into a server temp dir, deleted after use); never modifies the originals.
+# Thresholds / samples per person are code constants (src/gideon/face/gallery.py); this file only says where to read from.
+[enroll]
+host = "nas"                                                  # ~/.ssh/config alias (read-only NAS account)
+dir = "/volume1/homes/Alex/Photos/MobileBackup/iPhone/2026"   # Design decision: only 2026 Jan-Oct photos; skip videos and @eaDir

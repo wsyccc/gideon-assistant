@@ -1,0 +1,212 @@
+{
+  "_comment": "Wukong. Coordinates recorded on the MI 6 / LineageOS (1080x1920, density 480). Local schedule: phase1 = random time Tue 03:00-05:00, share the Chinese poster; phase2 = random time Wed 03:00-06:00, screenshot + upload. Home entries always use tap_text, coordinates only as fallback. The upload picker is the system PhotoPicker (com.android.providers.media.module/...photopicker.PhotoPickerActivity, ACTION_PICK_IMAGES); the 'Recent' grid is sorted by content-desc time, so the fresh Moments screenshot is always cell[0] = picker_first (177,1534). Single select: tapping cell[0] returns to SharePosterActivity which shows 识别中 -> 审核中; there is no separate confirm step. Afterwards never tap the red 「上传领积分」 again (reopens the picker / uploads twice).",
+  "package": "com.wukongacademy.studentportal",
+  "phase1_window_seconds": 7200,
+  "phase2_due": {
+    "type": "next_day_window",
+    "start_hour": 3,
+    "end_hour": 6
+  },
+  "coords": {
+    "home_share_poster": [
+      387,
+      951
+    ],
+    "home_upload": [
+      620,
+      951
+    ],
+    "tab_zhongwen": [
+      208,
+      284
+    ],
+    "share_now": [
+      540,
+      1821
+    ],
+    "share_to_moments": [
+      615,
+      1820
+    ],
+    "copy_and_share": [
+      555,
+      1800
+    ],
+    "upload_btn": [
+      540,
+      1740
+    ],
+    "popup_close": [
+      540,
+      1280
+    ],
+    "picker_first": [
+      177,
+      1534
+    ]
+  },
+  "phase1_steps": [
+    {
+      "do": "launch",
+      "wait": 8
+    },
+    {
+      "do": "close_popup",
+      "close_id": "img_cancel",
+      "dismiss": "back",
+      "wait_appear": 4,
+      "max": 3
+    },
+    {
+      "do": "expect_focus",
+      "pattern": "com.wukongacademy",
+      "name": "启动悟空"
+    },
+    {
+      "do": "tap_text",
+      "text": "分享海报",
+      "fallback": "home_share_poster",
+      "name": "首页分享海报",
+      "wait": 3
+    },
+    {
+      "do": "snap",
+      "name": "p1_share_page"
+    },
+    {
+      "do": "tap_text",
+      "text": "中文",
+      "fallback": "tab_zhongwen",
+      "double": true,
+      "name": "中文tab",
+      "wait": 2
+    },
+    {
+      "do": "pick_random_poster",
+      "x1": 820,
+      "y1": 1350,
+      "x2": 260,
+      "y2": 1350,
+      "max_swipes": 4,
+      "wait_each": 0.8,
+      "wait": 1
+    },
+    {
+      "do": "tap_text",
+      "text": "立即分享给好友",
+      "fallback": "share_now",
+      "name": "立即分享给好友",
+      "wait": 3
+    },
+    {
+      "do": "tap_text",
+      "text": "分享到朋友圈",
+      "fallback": "share_to_moments",
+      "name": "分享到朋友圈(预览页CustomSharePosterActivity)",
+      "wait": 3,
+      "commit": true
+    },
+    {
+      "do": "snap",
+      "name": "p1_reco_popup"
+    },
+    {
+      "do": "tap_text",
+      "text": "一键复制并分享",
+      "fallback": "copy_and_share",
+      "name": "一键复制并分享",
+      "wait": 6
+    },
+    {
+      "do": "expect_focus",
+      "pattern": "com.tencent.mm",
+      "name": "跳转微信发布页",
+      "tries": 8
+    },
+    {
+      "do": "tap",
+      "coord": "wx_text_field",
+      "wait": 1.5
+    },
+    {
+      "do": "keyevent",
+      "key": "279",
+      "wait": 1.5
+    },
+    {
+      "do": "snap",
+      "name": "p1_pasted"
+    },
+    {
+      "do": "tap_text",
+      "text": "发表",
+      "fallback": "wx_publish",
+      "name": "发表",
+      "wait": 6
+    },
+    {
+      "do": "expect_focus",
+      "pattern": "com.wukongacademy",
+      "name": "发表后跳回悟空",
+      "tries": 8
+    },
+    {
+      "do": "snap",
+      "name": "p1_done"
+    },
+    {
+      "do": "mark_shared"
+    }
+  ],
+  "phase2_steps": [
+    {
+      "do": "require_share_age",
+      "min_seconds": 7200
+    },
+    {
+      "do": "launch_pkg",
+      "package": "com.tencent.mm",
+      "wait": 8
+    },
+    {
+      "do": "expect_focus",
+      "pattern": "com.tencent.mm",
+      "name": "启动微信"
+    },
+    {
+      "do": "tap_text",
+      "text": "发现",
+      "fallback": "wx_discover",
+      "double": true,
+      "name": "发现tab",
+      "wait": 2
+    },
+    {
+      "do": "tap_text",
+      "text": "朋友圈",
+      "fallback": "wx_moments",
+      "name": "朋友圈入口",
+      "wait": 5
+    },
+    {
+      "do": "expect_focus",
+      "pattern": "SnsTimelineUI",
+      "name": "打开朋友圈",
+      "tries": 6
+    },
+    {
+      "do": "sleep",
+      "seconds": 2
+    },
+    {
+      "do": "handoff_alex",
+      "snap": "p2_moments",
+      "name": "Wukong post framing handed to alex (the Wukong post may not be the top post and a fixed swipe could frame another post; alex picks the right post, verifies it is complete, then uploads)"
+    }
+  ],
+  "phase1_start": {
+    "weekday": "Tue",
+    "hour": 3,
+    "_comment": "Local time; cron runs phase1-tick every 10 minutes to decide (replaces the old launchd StartCalendarInterval)"
+  }
+}

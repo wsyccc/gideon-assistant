@@ -1,0 +1,18 @@
+# Backlog storage. Source of truth = gideon.backlog in the NAS gideon DB; planning/backlog/*.toml is only a local cache (gitignored).
+# Logic and usage: src/gideon/dev/backlogdb.py, docs/design/backlog-db.md. Connection parameters only, never passwords (each host's ~/.pgpass).
+store = "db"          # db | file (file = legacy one-file-per-item tracked in git; tests / temp dirs only)
+
+[db]
+host = "10.0.1.5"
+port = 5433
+dbname = "gideon"
+schema = "gideon"
+user = "gideon_admin"        # read/write account. Switch to gideon_rw once it exists (needs NAS admin) and is in each host's ~/.pgpass
+admin_user = "gideon_admin"  # used by migrate (schema owner, not a superuser)
+timeout_sec = 20
+
+# How each host connects: local:<psql path> = direct; ssh:<alias> = run psql on that host (its ~/.pgpass, SQL via stdin)
+[transport]
+server = "local:/usr/bin/psql"
+rusty = "local:/opt/homebrew/bin/psql"
+mac = "ssh:server-remote"

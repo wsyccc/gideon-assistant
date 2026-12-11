@@ -1,0 +1,4 @@
+# Authorization switch for scheduled cleanup of records on the Synology. Scopes and retention are a registry in code (src/gideon/dev/nasprune.py); only the real-delete switch lives here.
+# armed = true (authorized by the owner): nasprune-server really deletes past retention, with a Bark each time. Set back to false for dry-run only.
+# Flip to true and commit only after the owner has reviewed the dry-run list (bin/gideon-dev logs prune, or ~/.local/state/gideon/nasprune/last-run.json).
+armed = true

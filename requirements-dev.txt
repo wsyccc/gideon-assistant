@@ -1,0 +1,4 @@
+# Gideon dev / test dependencies (installed in every machine's .venv; the runtime has zero third-party dependencies).
+# Each line says what breaks without it -- don't remove silently.
+pytest>=9        # full suite and the pre-push gate; missing = can't push
+pytest-timeout   # a hung test turns red by timeout instead of hanging pre-push

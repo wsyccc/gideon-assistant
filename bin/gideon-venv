@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Create / check the repo .venv: install the .python-version interpreter via pyenv, install requirements, then self-check that tests collect.
+#   bin/gideon-venv ensure   # idempotent; rebuilds on version mismatch
+#   bin/gideon-venv check    # check only. exit 0 ready / 2 incomplete / 3 wrong interpreter
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VER="$(tr -d '[:space:]' < "$ROOT/.python-version")"
+VENV="$ROOT/.venv"
+export PYENV_ROOT="${PYENV_ROOT:-$HOME/.pyenv}"
+PYENV=""
+for c in "$PYENV_ROOT/bin/pyenv" /opt/homebrew/bin/pyenv /usr/local/bin/pyenv "$(command -v pyenv 2>/dev/null || true)"; do
+  [ -n "$c" ] && [ -x "$c" ] && { PYENV="$c"; break; }
+done
+
+venv_version() { [ -x "$VENV/bin/python" ] && "$VENV/bin/python" -c 'import platform; print(platform.python_version())' 2>/dev/null || true; }
+
+# Hash of the dependency files (stored in .venv/.deps-hash): after a new requirement is added, check fails and ensure reinstalls.
+deps_hash() { cat "$ROOT/requirements-dev.txt" "$ROOT/requirements-runtime.txt" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -d' ' -f1; }
+deps_current() { [ "$(cat "$VENV/.deps-hash" 2>/dev/null || true)" = "$(deps_hash)" ]; }
+
+check() {
+  local got; got="$(venv_version)"
+  if [ "$got" != "$VER" ]; then echo "venv: Python ${got:-none}, requires $VER"; return 3; fi
+  if ! "$VENV/bin/python" -c 'import pytest, pytest_timeout, psutil, local_llm, model_accounts' 2>/dev/null; then echo "venv: missing test / runtime dependencies"; return 2; fi
+  if ! deps_current; then echo "venv: dependency files changed but not installed (run bin/gideon-venv ensure)"; return 2; fi
+  echo "venv ready: $VENV (Python $got)"; return 0
+}
+
+case "${1:-check}" in
+  check) check ;;
+  ensure)
+    if check >/dev/null 2>&1; then check; exit 0; fi
+    if [ "$(venv_version)" != "$VER" ]; then
+      [ -n "$PYENV" ] || { echo "pyenv not found: install pyenv first (mac: brew install pyenv; linux: curl https://pyenv.run | bash)" >&2; exit 3; }
+      "$PYENV" install -s "$VER"
+      BASE="$PYENV_ROOT/versions/$VER/bin/python3"
+      [ -x "$BASE" ] || { echo "pyenv finished but $BASE is still missing" >&2; exit 3; }
+      rm -rf "$VENV"; "$BASE" -m venv "$VENV"
+    fi
+    "$VENV/bin/python" -m pip install -q --upgrade pip
+    "$VENV/bin/python" -m pip install -q -r "$ROOT/requirements-dev.txt" -r "$ROOT/requirements-runtime.txt"
+    deps_hash > "$VENV/.deps-hash"
+    (cd "$ROOT" && "$VENV/bin/python" -m pytest --collect-only -q -p no:cacheprovider >/dev/null) \
+      || { echo "venv created, but test collection failed" >&2; exit 2; }
+    check ;;
+  *) echo "usage: bin/gideon-venv ensure|check" >&2; exit 2 ;;
+esac

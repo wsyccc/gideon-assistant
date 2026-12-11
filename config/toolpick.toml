@@ -1,0 +1,72 @@
+# Per-question tool picking: each domain has a keyword set; a hit puts that domain's prefixed capabilities in the tool set.
+# No domain hit = only the fallback tool gideon_list_all_capabilities. New capability prefixes need a domain here,
+# otherwise they are reachable only via the fallback. Keywords match Chinese user questions (Chinese by design).
+[[domain]]
+id = "school"
+prefixes = ["school."]
+keywords = ["学校", "校历", "老师", "上课", "没课", "放假", "假期", "家长会", "klasso", "exs", "school", "课", "班", "作业", "pickup", "接送", "接娃", "pd day", "pd-day", "library", "图书馆", "picture day", "field trip", "校车", "明天有", "体育", "音乐", "游泳", "周几", "要带", "带什么", "上学吗", "thinklab", "gym", "pe"]
+
+[[domain]]
+id = "calendar"
+prefixes = ["calendar."]
+keywords = ["日历", "日程", "提醒", "行程", "安排", "event", "calendar", "改到", "取消", "几点", "时区", "出行", "旅行", "预约"]
+
+[[domain]]
+id = "ha"
+prefixes = ["ha.", "notify."]
+keywords = ["家里", "灯", "空调", "温度", "窗帘", "在家", "在不在", "传感器", "homeassistant", "home assistant", "实体", "播报", "通知", "推送", "bark", "音箱", "谷歌", "google", "说话", "广播", "卧室", "客厅", "告警", "警报", "报警", "alert"]
+
+[[domain]]
+id = "tesla"
+prefixes = ["tesla.", "ha.find_entities", "ha.entity_state"]      # Tesla data lives in HA entities (sensor.tesla_* / binary_sensor.tesla_located_*)
+keywords = ["tesla", "特斯拉", "车", "电量", "充电", "续航", "chargepoint", "停在"]
+
+[[domain]]
+id = "hosts"
+prefixes = ["hosts.", "home.", "netsec."]
+keywords = ["wifi", "wi-fi", "路由", "信道", "网络", "机器", "主机", "在线", "ping", "安全", "威胁", "巡检", "家里情况", "概览", "设备", "上网", "连不上", "网速", "ip 地址", "ip地址", "10.0.", "电脑", "服务器"]
+
+[[domain]]
+id = "android"
+prefixes = ["android."]
+keywords = ["打卡", "手机", "android", "悟空", "豌豆", "adb"]
+
+[[domain]]
+id = "nas"
+prefixes = ["nas.", "web."]
+keywords = ["群晖", "nas", "磁盘", "存储", "备份", "搜索", "搜一下", "查一下网上", "新闻", "web"]
+
+[[domain]]
+id = "ubuntu"
+prefixes = ["ubuntu."]
+keywords = ["容器", "docker", "ubuntu", "nginx", "反代", "证书", "服务挂了"]
+
+[[domain]]
+id = "dev"
+prefixes = ["backlog.", "queue.", "dispatch.", "feishu."]
+keywords = ["排期", "队列", "派活", "派一下", "推一下", "推进", "实机验证", "验证", "backlog", "进度", "暂停", "恢复", "入队", "插队", "bl-", "会话", "话题"]
+
+[[domain]]
+id = "idle"
+prefixes = ["idle."]
+keywords = ["闲置", "出售", "转卖", "marketplace", "二手", "上架", "卖掉", "卖出去", "卖了吗", "物品"]
+
+[[domain]]
+id = "invest"
+prefixes = ["invest."]
+keywords = ["定投", "成交", "投入", "投资", "股票", "基金", "etf", "examplebroker", "买入", "持仓"]
+
+[[domain]]
+id = "gmail"
+prefixes = ["gmail."]
+keywords = ["邮件", "回信", "回邮件", "回复", "回一封", "发邮件", "email", "e-mail", "gmail", "mail", "reply", "扣款", "扣了", "扣费", "账单", "收费", "付款", "收据", "发票", "退款"]
+
+[[domain]]
+id = "muse"
+prefixes = ["muse."]
+keywords = ["muse", "缪斯", "meta ai", "跟 muse", "告诉 muse", "问 muse"]
+
+[[domain]]
+id = "deals"
+prefixes = ["deals."]       # deals knowledge base: a hit only adds deals.search; whether the answer goes through the exit gate is decided by config/deals_kb.toml [gate] (narrower)
+keywords = ["撸毛", "羊毛", "offer", "优惠", "特价", "开卡", "开户", "返现", "返利", "cashback", "promo", "deal", "推荐码", "referral", "bonus", "奖励", "携号转网", "套餐", "运营商", "rogers", "telus", "fido", "koodo", "freedom mobile", "amex", "信用卡", "积分", "里程"]

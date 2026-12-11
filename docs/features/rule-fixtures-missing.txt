@@ -1,0 +1,12 @@
+# enforcement=machine rules still lacking a deliberate-violation demo test (@pytest.mark.rule_fixture).
+# Format: <rule id>[TAB]<check_hash> (= sha256 of the concatenated contents of the rule's enforced_by files).
+# A check_hash that no longer matches the current enforced_by contents turns red, forcing re-verification; delete a line once its fixture exists.
+# May only shrink: locked by tests/test_fixtures.py (compared with merge-base).
+code.config-registry	o3PPI7-pIcYiuOLj_sIBvlCWlcVuw9SdKnEwDA9FBzk
+code.connector-semantics	emLq8g9f7eseLap5tOoE7hdiWVhZuBQazForpH1J_ag
+docs.layers	zPA0dwsaMSVF8p0kAHMWNzIZ0GlWune8srrBbrHhi6c
+docs.sync-required	VLwSxxN6-36l2uXXhJhneHLP46AzTgHkeqqRkZsmp6Q
+safety.write-needs-readback	txn43IH0D6x4L_hCbmrFuO7taCwiYEwxu3zv30hHOQk
+testing.tests-required	elWS6DnJ8aPiwhUoCScuFv-PBbBNNj30U1-6Qg-5rDo
+workflow.backlog-and-knowledge	9FBsAiBfPWNEmuXO22Pytz0IZzePWYzcFqb5Kzh3tEo
+workflow.progress-first	a8PUcPghZbypooX30qLQeDvbzXhOE2tBUrHM5_WIg4o

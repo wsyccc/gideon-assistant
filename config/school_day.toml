@@ -1,0 +1,47 @@
+# School-day time blocks: the recurring blocks that appear on the family travel calendar only on EXS school days.
+# To change hours or add/remove a block, edit this file; the next school-calendar-watch run (server, daily 07:15)
+# updates the calendar and posts a note in the EXS group.
+# Each block = one recurring series in iCloud (UID gideon-schoolday-<key>-<school-year start year>), running from
+# Sep 1 to Jun 30 of the next year. Non-school days (per the official EXS calendar, same rule as school.day_status)
+# are exceptions in the series (EXDATE); school Family Days change the hours (RECURRENCE-ID overrides).
+# Event titles are shown to the family on their calendar (a Chinese title is deliberate).
+
+# The first school year starts on this date (older reminder series were imported from Google before it);
+# later school years start on Sep 1.
+start_from = "2026-11-10"
+# Last day of the school year (MM-DD), the series UNTIL; summer-break days never appear
+school_year_end = "06-30"
+
+[[segment]]
+key = "exs-mth"
+title = "EXS"
+days = ["MO", "TU", "WE", "TH"]
+start = "08:25"
+end = "14:40"
+family_day = "08:10-14:45"   # Hours used on a school Family Day / Family Morning
+location = "Example Christian School Elementary, 5240 Birch Rd, Example City, BC V0X 1A1, Canada"
+
+[[segment]]
+key = "exs-fri"
+title = "EXS"
+days = ["FR"]
+start = "09:00"
+end = "14:45"
+family_day = "08:10-14:45"
+location = "Example Christian School Elementary, 5240 Birch Rd, Example City, BC V0X 1A1, Canada"
+
+[[segment]]
+key = "after"
+title = "After school"
+days = ["MO", "TU", "WE", "FR"]
+start = "15:00"
+end = "17:30"
+location = "5300 Cedar Grove Rd Unit 102, Example City, BC V0X 1A1, Canada"
+
+[[segment]]
+key = "art"
+title = "画画课"
+days = ["TH"]
+start = "15:00"
+end = "17:00"
+location = "6431 Birch Rd, Example City, BC V0X 1A1, Canada"

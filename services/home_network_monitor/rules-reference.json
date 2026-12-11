@@ -1,0 +1,99 @@
+{
+  "revision": "2026-10-13-community-v1",
+  "reviewed_utc": "2026-10-13T07:59:14.566567+00:00",
+  "implementation": "owner Python adaptations; Zeek/Sigma/Wazuh engines are not installed",
+  "automatic_rule_code_download": false,
+  "rules": [
+    {
+      "id": "HNM-001",
+      "name": "Unknown SSH identity and per-connection failure dedup",
+      "source": "https://raw.githubusercontent.com/wazuh/wazuh/master/ruleset/rules/0095-sshd_rules.xml",
+      "condition": "successful login key/account/method not in baseline, or >=10 distinct failed connections from one source within the check window",
+      "data": "sshd journal, port/PID/cursor",
+      "limitations": "adapted five-minute polling; not stock Wazuh thresholds, distributed/slow attacks may not trigger"
+    },
+    {
+      "id": "HNM-002",
+      "name": "SSH authorization and readable config changes",
+      "source": "https://attack.mitre.org/techniques/T1098/004/",
+      "condition": "authorized_keys or monitored readable SSH/UFW file hash changed / unreadable",
+      "data": "file hash + initial public key fingerprints",
+      "limitations": "not auditd; does not attribute writer, baseline acceptance only by owner"
+    },
+    {
+      "id": "HNM-003",
+      "name": "SSH protocol anomaly subset",
+      "source": "https://raw.githubusercontent.com/SigmaHQ/sigma/master/rules/linux/builtin/sshd/lnx_sshd_susp_ssh.yml",
+      "sigma_rule_id": "e76b413a-83d0-4b94-8e4c-85db4a5b8bdc",
+      "sigma_source_status": "test",
+      "condition": "selected six error signatures in sshd journal",
+      "limitations": "can reflect software/network issues; not proof of exploitation"
+    },
+    {
+      "id": "HNM-004",
+      "name": "Multi-port / multi-target handshake probing",
+      "source": "https://docs.zeek.org/en/v6.0.9/scripts/policy/misc/scan.zeek.html",
+      "condition": "host UFW source>=15ports or50logged packets; router client SYN_SENT>=15ports on one destination or>=25destinations on one port",
+      "limitations": "pending SYN snapshots/rate-limited logs substitute for packet-level failures; not native Zeek scan interval implementation"
+    },
+    {
+      "id": "HNM-005",
+      "name": "Connection pattern / bandwidth anomaly",
+      "source": "owner environment baseline",
+      "condition": "router client flows>=max(200,initial*4), or>=80IPs, >=20ports, or>=100SYN_SENT; host interface avg>=120Mbps",
+      "limitations": "REVIEW only; legitimate development/backups can trigger; two consecutive polls before Bark"
+    },
+    {
+      "id": "HNM-006",
+      "name": "Contact with published high-risk networks",
+      "source": "https://www.spamhaus.org/blocklists/do-not-route-or-peer/",
+      "feed_url": "https://www.spamhaus.org/drop/drop_v4.json",
+      "condition": "router original outbound IPv4 tuple or server own outbound peer matches DROP CIDR",
+      "refresh_hours": 24,
+      "max_age_hours": 72,
+      "limitations": "IPv4 subset, not all C2/IPv6/domains, no auto-blocking, no external queries of private traffic"
+    },
+    {
+      "id": "HNM-007",
+      "name": "Critical services and protection status",
+      "source": "owner tested service dependencies",
+      "condition": "14 fixed positive/negative checks; two consecutive service probe failures; ufw/fail2ban/cron/unattended inactive",
+      "limitations": "TCP/HTTPS checks do not test authentication/sync/recordings/full HA automations"
+    },
+    {
+      "id": "HNM-008",
+      "name": "Monitoring coverage loss",
+      "source": "owner observability requirements",
+      "condition": "journal cap/errors, router collector failure, feed stale/unavailable, monitoring gap>1h",
+      "limitations": "stopped cron/script cannot always self-notify; report timestamp/cron log remain relevant"
+    },
+    {
+      "id": "HNM-009",
+      "name": "Infrastructure neighbors and new interfaces",
+      "source": "owner inventory snapshot",
+      "condition": "fixed infrastructure IP MAC changes; new observed neighbor MAC as INFO",
+      "limitations": "MAC/IP are not identity; neighbor cache is not full network discovery"
+    }
+  ],
+  "notification_policy": {
+    "WARNING": "send immediately on observed condition",
+    "REVIEW": "two consecutive checks",
+    "INFO": "local report only",
+    "repeat": "same incident at most every6hours",
+    "recovery": "one passive notification",
+    "send_failure": "not marked sent; retry, and report failure",
+    "transport": "Gideon src/gideon/node/bark_push.py push() on server, key from ~/services/ai_usage/.env, no relay, no work DB"
+  },
+  "coverage_not_implemented": [
+    "DNS query/DGA rules",
+    "HTTP application exploits/SQL injection rules",
+    "malicious file hashes/content",
+    "auditd process/file-writer attribution",
+    "whole same-LAN east-west flows",
+    "full IPv6 threat intelligence or router client attribution",
+    "actual rule engines and full packet signatures"
+  ],
+  "local_calibration_revision": "2026-10-13-community-v2",
+  "local_calibration_evidence": "alert-review-20261013.json",
+  "note_v2": "Active external flows exclude closed TCP states and multicast; ordinary volume increase is INFO. Existing SSH/scan/threat/service rules remain active."
+}

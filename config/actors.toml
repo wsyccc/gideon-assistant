@@ -1,0 +1,104 @@
+# Family members and identity mapping. Natural-language forms of address (aliases) are only used to identify who a
+# message is about (subject); ⛔ the speaker comes only from the authenticated principal, never from a self-claim such
+# as 「我是 Sam」 ("I am Sam") in the text. Aliases are Chinese because the family types them.
+
+[[actor]]
+id = "alex"
+name = "Alex"
+role = "owner"
+aliases = ["Alex", "alex", "Alex", "老公", "爸爸", "爸"]
+can_invoke = true
+
+[[actor]]
+id = "sam"
+name = "Sam"
+role = "adult"
+aliases = ["Sam", "sam", "老婆", "妈妈", "妈"]
+can_invoke = true
+
+[[actor]]
+id = "mia"
+name = "Mia"
+role = "child"
+aliases = ["Mia", "mia", "女儿", "闺女", "宝宝"]
+can_invoke = false
+
+# Mia's grandmother: registered only for face / form-of-address recognition, ⛔ no principal, cannot issue commands; 「妈」 (mom) is reserved for Sam
+[[actor]]
+id = "grandma"
+# name / aliases are Chinese forms of address ("grandma") used for recognition
+name = "奶奶"
+role = "family"
+aliases = ["Mia的奶奶", "Mia 奶奶", "奶奶"]
+can_invoke = false
+
+# Authenticated principal -> actor. kind: cli (local OS user) / ha_user (HA user id, Siri shortcuts arrive via HA)
+[[principal]]
+kind = "cli"
+id = "alex"
+actor = "alex"
+
+[[principal]]
+kind = "cli"
+id = "rusty"
+actor = "alex"
+
+# Sender open_ids for the Lark bot Gideon (direct chats in the Gideon Lark tenant; the old tenant is retired)
+[[principal]]
+kind = "feishu"
+id = "ou_example01"
+actor = "alex"
+
+[[principal]]
+kind = "feishu"
+id = "ou_example02"
+actor = "sam"
+
+# Lark bot "Gideon system" (Alex only): the sender is identified by union_id (stable across apps, same value as
+# config/notify.toml [bot.system].alex_union_id). A separate kind from Elsa's feishu: the same person has different
+# open_ids in the two apps, so they must not be mixed.
+[[principal]]
+kind = "feishu_system"
+id = "on_example01"
+actor = "alex"
+
+# HA users (authenticated identity when the Companion app / Siri shortcuts come in via HA; source nas:memory/personal/family-assistant/current-state.md)
+[[principal]]
+kind = "ha_user"
+id = "ha-user-alex-example"
+actor = "alex"
+
+[[principal]]
+kind = "ha_user"
+id = "ha-user-sam-example"
+actor = "sam"
+
+# Public MCP endpoint: principal id = client tier (grok / muse). The executor sees the principal as mcp:<tier>, so
+# receipts are traceable; what each tier may call is enforced by the gateway's per-tier allowlist
+# (config/mcp_gateway.toml), not by the actor here.
+[[principal]]
+kind = "mcp"
+id = "grok"
+actor = "alex"
+
+[[principal]]
+kind = "mcp"
+id = "muse"
+actor = "alex"
+
+# External accounts -> person: in email, "who sent it / who it is for" is decided by the account only; display names /
+# forms of address / signatures (names) are hints. Design decision: mail on the owner's own mailbox addressed or signed
+# with another family member's name (e.g. a plan set up under that person's employee discount) is still the owner.
+# names lists only names actually seen; ⛔ never map another mailbox to him because of names.
+# Logic: src/gideon/core/identity.py; design: docs/design/identity-accounts.md.
+[[account]]
+kind = "email"
+id = "alex@example.com"
+actor = "alex"
+names = ["Sam Lee"]
+
+[[account]]
+kind = "email"
+id = "alex.alt@example.com"
+actor = "alex"
+names = ["Sam Lee"]

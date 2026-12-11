@@ -1,0 +1,42 @@
+{
+  "gideon-android": {
+    "checked_at": "2026-12-03 07:15:11.197658-08",
+    "count": 10,
+    "prefix": "android:"
+  },
+  "gideon-calendar": {
+    "checked_at": "2026-12-03 07:14:12.331517-08",
+    "count": 22,
+    "prefix": "calendar:"
+  },
+  "gideon-deals": {
+    "checked_at": "2026-11-19 14:00:55.234796-08",
+    "count": 12,
+    "prefix": "deals:"
+  },
+  "gideon-ha": {
+    "checked_at": "2026-12-03 07:14:37.324272-08",
+    "count": 7516,
+    "prefix": "ha:"
+  },
+  "gideon-hosts": {
+    "checked_at": "2026-12-03 07:14:21.38033-08",
+    "count": 12,
+    "prefix": "hosts:"
+  },
+  "gideon-muse": {
+    "checked_at": "2026-11-10 11:58:06.334563-08",
+    "count": 10,
+    "prefix": "muse:"
+  },
+  "gideon-nas": {
+    "checked_at": "2026-12-03 07:14:30.347437-08",
+    "count": 41,
+    "prefix": "nas:"
+  },
+  "gideon-ubuntu": {
+    "checked_at": "2026-12-03 07:14:27.490056-08",
+    "count": 14,
+    "prefix": "ubuntu:"
+  }
+}

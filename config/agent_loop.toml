@@ -1,0 +1,3 @@
+# Limits for the Elsa / butler multi-step tool loop: when exceeded, report how far it got (toolloop.partial_text); never invent an answer.
+max_rounds = 10     # tool rounds (was 6; "check cache -> live query -> file backlog item" needs at least 3-4)
+deadline_s = 540    # wall clock, below the 600 s Qwen budget on the Feishu path

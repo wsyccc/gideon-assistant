@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {"matcher": "*", "hooks": [{"type": "command", "command": "\"$(git rev-parse --show-toplevel)/bin/gideon-dev\" hook session-context", "timeout": 15}]}
+    ],
+    "PreToolUse": [
+      {"matcher": "apply_patch|Edit|Write|Bash|exec_command|shell|local_shell", "hooks": [{"type": "command", "command": "\"$(git rev-parse --show-toplevel)/bin/gideon-dev\" hook codex-pre", "timeout": 15}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "apply_patch|Edit|Write|Bash|exec_command|shell|local_shell", "hooks": [{"type": "command", "command": "\"$(git rev-parse --show-toplevel)/bin/gideon-dev\" hook codex-post", "timeout": 15}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "\"$(git rev-parse --show-toplevel)/bin/gideon-dev\" hook codex-stop", "timeout": 15}]}
+    ]
+  }
+}

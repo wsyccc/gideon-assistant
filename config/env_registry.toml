@@ -1,0 +1,252 @@
+# Registry of new env keys / off-repo configuration (mirrors the dev harness's deploy_todos.yaml).
+# Before pushing, `bin/gideon-dev prepush` (envreg.py) scans the new code lines being pushed: any newly read env key
+# (without a non-empty literal default) must first get an [[entry]] here, otherwise the push is blocked and an entry
+# skeleton is printed. Hand edits are fine: this file is not managed by bin/gideon-dev gen.
+#
+# Fields: key (name), purpose (who uses it / for what), example (sample value, ⛔ never a real secret),
+#       if_unset (what happens if unset: error? silent failure? feature inactive?), manual_steps (which console / machine and how).
+
+[[entry]]
+key = "GIDEON_ALLOW_REPO_WRITE_ON_NONDEV"
+purpose = "Escape hatch for the non-dev-machine write gate (machinegate.py): set it only in a real emergency to hand-edit repo files / git commit in the main worktree on a non-dev machine (server / Rusty)"
+example = "1"
+if_unset = "(Default, normally unset) writes / commits in the main worktree on non-dev machines are blocked and pointed to bin/gideon-dev dispatch"
+manual_steps = "No third-party console steps; export temporarily in the terminal and unset afterwards. Usage is logged to .rules-gate/machine-gate-allow.log and the reason goes into the delivery report; ⛔ not for routine use"
+
+[[entry]]
+key = "GIDEON_ENV_REGISTRY_ALLOW"
+purpose = "Escape hatch for the env registry gate (envreg.py): set when an env key added in this push truly needs no entry (e.g. a local temporary debug knob)"
+example = "MY_DEBUG_FLAG,ANOTHER_KEY"
+if_unset = "(Default, normally unset) new env keys not registered here block the push and print an entry skeleton"
+manual_steps = "No third-party console steps; temporarily export the allowed key names (comma separated) before pushing. Usage is logged to .rules-gate/env-registry-allow.log and the reason goes into the delivery report"
+
+[[entry]]
+key = "CLAUDE_CODE_SESSION_ID"
+purpose = "Set automatically by Claude Code when it starts a session (not by a person / deployment); default --session for gideon-dev context / rules read / expert context etc., identifying the session for hook read receipts (`rules.Receipts` records sha256 per session)"
+example = "a1b2c3d4-... (real Claude Code session id, UUID-shaped)"
+if_unset = "(Absent for Codex / Qwen / a human in a terminal) each cli.py command falls back: GIDEON_SESSION, then 'manual' or an explicit --session"
+manual_steps = "No third-party console steps; no manual setup, injected by the Claude Code runtime"
+
+[[entry]]
+key = "GIDEON_SESSION"
+purpose = "The tier before CLAUDE_CODE_SESSION_ID: set by Codex / Qwen (which lack CLAUDE_CODE_SESSION_ID) or scripts to say whose receipts to use; fallback --session for gideon-dev context / expert context / rules read"
+example = "codex-run-42"
+if_unset = "(Default) falls back to CLAUDE_CODE_SESSION_ID, then 'manual' or an explicit --session; works either way, receipts just land under another session name"
+manual_steps = "No third-party console steps; export in Codex / Qwen wiring scripts as needed, optional"
+
+[[entry]]
+key = "ADB"
+purpose = "Existing convention of the check-in automation (services/android_checkin/auto_checkin/autocheckin/adb.py): path to the adb binary when it is not on PATH. The gideon-android collector of the expert capability catalog (`connectors/android.py::adb_packages`) reuses the same convention to list installed apps; not a new key"
+example = "/home/alex/opt/platform-tools/adb"
+if_unset = "Falls back to adb on PATH; if platform-tools is not on PATH, adb is not found (rc 127) and catalog refresh --expert gideon-android fails loudly (⛔ no silent degradation, see docs/design/catalog.md)"
+manual_steps = "No third-party console steps; on server platform-tools lives in ~/opt/platform-tools; export ADB=... when running catalog refresh by hand; the check-in automation path is unaffected (it has its own identical convention)"
+
+[[entry]]
+key = "GIDEON_STATE_DIR"
+purpose = "Shared state-root override for `core/store.Store` (gideon.db receipts) and each scheduled job's own ops state (e.g. school-calendar-watch school_snapshot.json); tests use it to isolate real state (services/school_watch/watch.py::default_state_path reuses the existing key from core/store.py)"
+example = "/tmp/gideon-test-state"
+if_unset = "Falls back to XDG_STATE_HOME or ~/.local/state/gideon (production / daily use, no need to set)"
+manual_steps = "No third-party console steps; export only temporarily for tests / one-off isolated checks; production jobs do not set it"
+
+[[entry]]
+key = "TESLA_TELEMETRY_RUNDIR"
+purpose = "Runtime directory override for the Tesla components (tesla_token.py / ft_config.py / run.py): secrets (user-token.json, tesla-app.env, app-key.pem, signing proxy certificates) live there, ⛔ never in the repo; tests use it to isolate the real directory"
+example = "/home/alex/services/tesla-fleet-telemetry"
+if_unset = "Falls back to ~/services/tesla-fleet-telemetry (the real runtime dir on server; production does not set it)"
+manual_steps = "No third-party console steps; export only temporarily for tests / one-off isolated checks; cron jobs do not set it"
+
+[[entry]]
+key = "GIDEON_RUN_STAMP_DIR"
+purpose = "Overrides the resident-service version stamp directory (deploy.py); test isolation only"
+example = "/tmp/stamps"
+if_unset = "Uses the default ~/.local/state/gideon/deploy/running, fine"
+manual_steps = "None."
+
+[[entry]]
+key = "GIDEON_INFLIGHT_DIR"
+purpose = "Overrides the resident-service \"in progress\" marker directory (deploy.mark_inflight / busy); test isolation only"
+example = "/tmp/inflight"
+if_unset = "Uses the default ~/.local/state/gideon/deploy/inflight, fine"
+manual_steps = "None."
+
+[[entry]]
+key = "PM2_HOME"
+purpose = "pm2's own standard env (pm2 daemon state dir); Gideon only reads it to locate the pm2 mutation lock shared with the dev harness, $PM2_HOME/dev-harness-mutate.lock (pm2lock.py), same rule as the dev harness lib/pm2lock.py"
+example = "/home/alex/.pm2"
+if_unset = "(Normally unset) defaults to ~/.pm2, same as pm2 and the dev harness; if pm2's PM2_HOME is changed but Gideon processes do not inherit it, the two sides lock different files = no lock at all"
+manual_steps = "No third-party console steps; on server pm2 / dev harness / Gideon all use the default ~/.pm2. Tests point it at a temp dir via conftest"
+
+[[entry]]
+key = "AI_USAGE_SECRET_ENV"
+purpose = "Override for the secret-table cache path from which the ai_usage exporter / claude_statusline read two tokens (AI_USAGE_TOKEN / CLAUDE_PUSH_TOKEN); mainly to point tests at a temp file"
+example = "/home/alex/.config/gideon/ai-usage.env"
+if_unset = "(Default, normally unset) uses ~/.config/gideon/ai-usage.env; if that cache is missing the exporter fails to start (must be set) and statusline pushes get 401; fix with bin/gideon secret refresh"
+manual_steps = "No third-party console steps; the cache is rebuilt from the Synology secret table ai-usage.env by bin/gideon secret refresh"
+
+[[entry]]
+key = "SLEEP_SCALE"
+purpose = "Wait scaling factor for the check-in framework autocheckin.adb.SLEEP: unit tests set 0 so all waits in a flow finish instantly (test_autocheckin.py / test_wandou_pages.py)"
+example = "0"
+if_unset = "(Production default) 1x real waits; ⛔ never set in production: too small and taps land before the X5 webview has rendered"
+manual_steps = "None; set only in test processes"
+
+[[entry]]
+key = "USB_WATCH_ROUTER"
+purpose = "Check-in phone offline detection (monitor/phone_down.py): forces the router device-table result present / absent / moved / unknown with no network access; for unit tests and manual drills"
+example = "present"
+if_unset = "(Production default) reads the router ARP table live; ⛔ never set in production: it skips the real read and decides pushes from a fake result"
+manual_steps = "None; set only in test processes / manual drills"
+
+[[entry]]
+key = "USB_WATCH_NETSEC_CONFIG"
+purpose = "Path from which phone_down.router_sees reads the router ssh config (reuses the device_names section of the network scanner's config.json)"
+example = "~/services/home-network-monitor/config.json"
+if_unset = "Uses the default ~/services/home-network-monitor/config.json; file missing / no device_names -> router result unknown, push only after 30 minutes offline and say the cause is uncertain"
+manual_steps = "None; device_names is already configured for the network scanner on server"
+
+[[entry]]
+key = "USB_WATCH_PHONE_NAME"
+purpose = "The check-in phone's name in the router UI; phone_down uses it to confirm the ARP entry's MAC is the check-in phone"
+example = "MI 6"
+if_unset = "Defaults to \"MI 6\" (current router name); if renamed in the router without setting this, an online phone is judged unknown and pushed only after 30 minutes offline"
+manual_steps = "None; update it whenever the phone is renamed in the router"
+
+[[entry]]
+key = "ANTIGRAVITY_CONVERSATION_ID"
+purpose = "Current session UUID injected automatically when the Antigravity (agy) CLI starts a session; gideon-dev context / expert context / commit-msg / relay / status use it as the session id for receipts and claims (parallel to CLAUDE_CODE_SESSION_ID)"
+example = "145ffa90-3901-41e2-977f-ee2659308265"
+if_unset = "(Normally unset outside agy) reads GIDEON_SESSION / CLAUDE_CODE_SESSION_ID in the existing order, or requires --session"
+manual_steps = "None; set automatically by the agy runtime"
+
+[[entry]]
+key = "GIDEON_AGY_HEADLESS"
+purpose = "Marker set by the launcher when dispatch / ask / runner start a headless `agy -p` session, so the agy hooks in `.agents/hooks.json` can still reliably detect the headless background work gate when the process table lookup fails"
+example = "1"
+if_unset = "(Normally unset) agyhooks.inspect_agy_process still detects headless via the parent argv `-p/--print/--prompt`; interactive agy sessions are unaffected"
+manual_steps = "None; set by the launcher process"
+
+[[entry]]
+key = "GIDEON_DEV_ENGINE"
+purpose = "Default CLI for dev sessions started by dispatch / tick (logic in src/gideon/dev/devengine.py): auto / claude / codex; CLI --engine wins"
+example = "codex"
+if_unset = "(Default) auto: if every managed Claude account is >= 90% of its weekly quota or all are cooling down -> codex, otherwise claude; unknown values also mean auto"
+manual_steps = "No third-party console steps; to temporarily force one engine, set it in the server dispatch-queue environment (env in services.toml) and remove it afterwards"
+
+[[entry]]
+key = "GIDEON_DEV_CRED"
+purpose = "One-time dev credential token issued by dispatch when starting a Codex dev session (src/gideon/dev/devcred.py): only in the codex process environment; hooks use it (matched against the 0600 credential file under devcreds/ in the state dir) to recognize a dev session"
+example = "(43-char random string generated by dispatch, ⛔ never set by hand)"
+if_unset = "(Absent in interactive Codex / the main session) hooks treat it as the main session; writes to src/ services/ tests/ bin/ githooks/ are blocked and pointed to dispatch"
+manual_steps = "No third-party console steps; no manual setup, dispatch issues one per codex session and deletes it at the end"
+
+[[entry]]
+key = "GIDEON_CODEX_BIN"
+purpose = "Path override for the codex binary (shared by runner tier 2 and dispatch Codex dev sessions, agents.base.which)"
+example = "/home/alex/.local/bin/codex"
+if_unset = "(Default) searches PATH -> ~/.local/bin; if not found, the runner skips the Codex tier and dispatch auto does not switch to codex"
+manual_steps = "No third-party console steps; set only when codex is installed in an unusual place"
+
+[[entry]]
+key = "CODEX_THREAD_ID"
+purpose = "Session id codex 0.172 exports to its shell tool (= session_id in Codex hook input); agyproc.session_from_env uses it as the Codex session id for receipts / claims (default --session for commitgate / backlog / cli)"
+example = "01a226e0-56d2-78e2-a28b-fdcc22011ebc"
+if_unset = "(Absent for Claude / agy / a human in a terminal) falls back to GIDEON_SESSION -> CLAUDE_CODE_SESSION_ID -> ANTIGRAVITY_CONVERSATION_ID; none = a human in a terminal"
+manual_steps = "No third-party console steps; no manual setup, injected by the Codex runtime; dispatch strips any inherited outer value when starting codex"
+
+[[entry]]
+key = "GIT_COMMON_DIR"
+purpose = "git's own environment variable (common git dir of a linked worktree), not Gideon config; the write gate bashwrite._git_commons reads the value the judged command would inherit, exactly as git does, to find which configs to check for core.worktree (docs/design/bash-git-worktree.md)"
+example = "/home/alex/Personal/Gideon/.git"
+if_unset = "(Normally absent) the common dir is found via <git dir>/commondir, same as git"
+manual_steps = "No third-party console steps; no manual setup, not needed for deployment"
+
+[[entry]]
+key = "MODEL_ACCOUNTS_LEDGER_DIR"
+purpose = "Local pending-ledger queue dir of the account pool (model_accounts v0.6.1): points at the shared dir already served by a registered flush job on the same machine; Gideon appends to it safely and concurrently without its own flush job"
+example = "/Users/alex/Work/Auto/acme_auto/state/model-accounts-ledger"
+if_unset = "The pool writes under the Gideon host root at state/model-accounts-ledger/; without a separate ledger flush, observations stay local; recommended in ~/.config/gideon/model-accounts.env"
+manual_steps = "On each machine write MODEL_ACCOUNTS_LEDGER_DIR=<local shared dir> into ~/.config/gideon/model-accounts.env"
+
+[[entry]]
+key = "MODEL_ACCOUNTS_CALIBRATION_DIR"
+purpose = "Daily estimate-calibration summaries and correction factors dir of the account pool (model_accounts v0.6.1): points at the local shared copy synced from the server's daily calibration output; Gideon runs no calibration of its own"
+example = "/Users/alex/Work/Auto/acme_auto/state/model-accounts-calibration"
+if_unset = "Pool estimates get no correction factor, and the Claude Code calib-gate blocks when it hits an estimate call; recommended in ~/.config/gideon/model-accounts.env"
+manual_steps = "On each machine write MODEL_ACCOUNTS_CALIBRATION_DIR=<local shared dir> into ~/.config/gideon/model-accounts.env"
+
+[[entry]]
+key = "GIDEON_MODEL_ACCOUNTS_ENV"
+purpose = "Path override for the Gideon account-pool shared env file (poolhost.py); mainly so test fixtures can point it at a missing file to seal tests"
+example = "/home/alex/.config/gideon/model-accounts.env"
+if_unset = "Defaults to ~/.config/gideon/model-accounts.env"
+manual_steps = "None; set only for tests or temporary overrides"
+
+[[entry]]
+key = "GIDEON_MODEL_ORDERS_FILE"
+purpose = "Path override for the Gideon model-order definition file (poolpick.py); default is src/gideon/modelorders.json in the repo"
+example = "/tmp/modelorders.json"
+if_unset = "Uses src/gideon/modelorders.json in the repo"
+manual_steps = "None; set only for tests or isolated worktree drills"
+
+[[entry]]
+key = "GIDEON_CLAUDE_ACCOUNTS"
+purpose = "Explicit override of the Gideon Claude subscription account order (agents/claude.py / dev/devengine.py); comma separated"
+example = "claude_all,claude"
+if_unset = "Falls back to the pool ACCOUNT_ORDER (model_accounts.balance.env_order)"
+manual_steps = "None; defaults to the pool ACCOUNT_ORDER"
+
+[[entry]]
+key = "GIDEON_CODEX_ACCOUNTS"
+purpose = "Explicit override of the Gideon Codex subscription account order (agents/codex.py); comma separated"
+example = "codex,codex_a,codex_b"
+if_unset = "Falls back to the pool default order from codexauto.parse_accounts"
+manual_steps = "None; defaults to the pool order"
+
+[[entry]]
+key = "DEV_HARNESS_PG_HOST"
+purpose = "Host override for the pool host slot's pgcli connection to the devharness DB on the Synology (poolhost.py)"
+example = "10.0.1.5"
+if_unset = "Uses the default 10.0.1.5"
+manual_steps = "None; set only for tests or if the Synology IP changes"
+
+[[entry]]
+key = "DEV_HARNESS_PG_PORT"
+purpose = "Port override for the pool host slot's pgcli connection to the devharness DB on the Synology (poolhost.py)"
+example = "5433"
+if_unset = "Uses the default 5433"
+manual_steps = "None; set only for tests"
+
+[[entry]]
+key = "DEV_HARNESS_PG_DB"
+purpose = "Database-name override for the pool host slot's pgcli connection to the devharness DB on the Synology (poolhost.py)"
+example = "devharness"
+if_unset = "Uses the default devharness"
+manual_steps = "None; set only for tests"
+
+[[entry]]
+key = "DEV_HARNESS_PG_USER"
+purpose = "Role-name override for the pool host slot's pgcli connection to the devharness DB on the Synology (poolhost.py; the pool tokenstore sets dev_harness_token automatically)"
+example = "dev_harness_token"
+if_unset = "Uses the default dev_harness_token"
+manual_steps = "None; passed automatically by the pool tokenstore"
+
+[[entry]]
+key = "GIDEON_MISTAKEBOOK_PATH"
+purpose = "Path override for the redacted mistake-book JSONL output"
+example = "/tmp/mistakebook/samples.jsonl"
+if_unset = "Defaults to ~/.local/state/gideon/mistakebook/samples.jsonl"
+manual_steps = "None; set only for tests or a custom path"
+
+[[entry]]
+key = "GIDEON_MISTAKEBOOK_POSITIVE_RATE"
+purpose = "Sampling rate of high-score positive samples for the mistake book (clamped by code to [0.15, 0.20] to prevent forgetting)"
+example = "0.18"
+if_unset = "Defaults to 0.18"
+manual_steps = "None; default 0.18"
+
+[[entry]]
+key = "GIDEON_MISTAKEBOOK_OFF"
+purpose = "Master switch for mistake-book collection (1 = bypass writes at zero cost; off by default in unit tests to isolate noise)"
+example = "1"
+if_unset = "Enabled by default"
+manual_steps = "None; production leaves it unset, i.e. enabled"

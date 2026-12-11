@@ -1,0 +1,54 @@
+# Test fixture replayed by tests/test_donenotice.py: a real-shaped backlog item; the Chinese text is input to the
+# Chinese plain-language completion-notice logic (by design).
+id = "bl-bc4d749d"
+title ="充电拔枪提醒加家里音箱播报:免费期快到 / 已超时时用 ha.say_room 在有人的屋读出来,超时每 15 分钟再播直到拔枪;Alexa 登录恢复后 Echo 也纳入"
+kind = "feature"
+status = "done"
+priority = "P1"
+expert = "gideon-dev"
+feature = ""
+cards = []
+depends_on = []
+created = "2026-11-16T09:08:04+00:00"
+updated = "2026-11-16T17:41:52+00:00"
+acceptance = ["测试:unplug / cpover 各触发一次播报、cpover 重播间隔与上限、拔枪即停、没人在家不播、同一事件不重播;实测(server):真调 ha.say_room 播一句测试话,读回音箱 played;说明书 / 功能卡同步"]
+notes = "Alex 11-16:EXAMPLE 11-15 晚充电,Elsa 06:02Z/06:12Z(22:02/22:12 PT)按时推了「去拔枪」「免费期已过」,但 Alex 没看到,07:53Z 才拔,超时 1h41m × 3 CAD/h ≈ 5 CAD 占位费(总 14.77)。Alex 原话:「能不能用 ha 里的 alexa 播报出来」。做法:tesla_charge 发 unplug / cpover 的同时调已启用的 ha.say_room(按有人传感器选屋,没人在家不播;text 短句如「车快到免费时间了,请去拔充电枪」);cpover 后每 15 分钟重播一次直到读到拔枪或 ChargePoint 会话结束,上限 6 次;同一事件不重复播(幂等 request_id,沿用现有 _sendable 机制);23:00–07:00 只在有人的屋播、音量不调。Alexa:HA 里 alexa_media(HACS 5.21.0,示例账号)11-16 08:58Z 重启后 setup_error,/config/.storage 无该账号 cookie,是登录失效,要 Alex 在 HA 界面重新登录;登录恢复后把 Echo(media_player.echo_dot,工作室)作为 say_room 的一个音箱(notify.alexa_media_* 或 media_player announce),先实机验一次再纳入。"
+evidence = "提交 1740a2f(能力 + 播报时机)/ 3b5c56a(文案改 free parking)/ 79a63a9(重播槽先现读 ChargePoint)/ 9434fd9(enabled);test_echo_announce.py 31 条(unplug / cpover 各播一次、15 分钟 × 6 上限、拔枪即停、CP done 即停含两次轮询之间、没在线注明、同槽不重播),mutate 红绿;dev-review 复审 pass,第 3 轮后遗留 bl-801ef2a4(已一并修)、bl-6b28764e(P3,播报阻塞推送);pre-push 5496 绿;实测:server 11-16 15:00Z(PT 07:00)先 ha.entity_state 读 media_player.echo_dot idle 在线,再 ha.echo_announce 真播「Gideon test. Free parking time at the charger is over. Please unplug.」执行器 succeeded,读回 call=ok、log=unknown、state=idle(bl-bc4d749d-live-1),随后能力改 enabled;知识:knowledge/gideon-dev/alexa-echo-announce-english-only.md"
+auto = true
+
+[[log]]
+at = "2026-11-16T09:08:04+00:00"
+text = "创建,可自动派"
+
+[[log]]
+at = "2026-11-16T09:11:48+00:00"
+text = "note:Alex 11-16 改口:播报只用 Echo(media_player.echo_dot,工作室,alexa_media),谷歌音箱 / HomePod / 小爱一律不用,⛔ 不走 ha.say_room 的谷歌音箱路径。不按房间、不看有人,固定 Echo 播。现状 alexa_media 登录失效(setup_error),要 Alex 在 HA 重新登录亚马逊;代码先按 Echo 做好(notify.alexa_media_echo_dot 或 media_player.play_media announce,以登录后 HA 真实暴露的服务为准),Echo 不可用时只跳过播报、Elsa 推送照发并在推送里加一句「Echo 不在线,没播」,不换别的音箱。实机验收等 Alex 登录后做,完成前标等实测。"
+
+[[log]]
+at = "2026-11-16T09:21:19+00:00"
+text = "note:11-16 09:2xZ 主会话实测:Alex 已在 HA 重新登录 alexa_media,media_player.echo_dot 在线(friendly_name「Elsa Echo」)。notify.alexa_media_echo_dot data.type=tts 发中文 → 返回 200 但 Alex 什么都没听到(Alexa 不支持普通话);data.type=announce 发英文 → Alex 听到了。⇒ 播报用英文短句、type=announce(带提示音),例:「Your car's free charging time ends in 10 minutes. Please unplug.」/「Free charging time is over. You are now paying 3 dollars per hour. Please unplug.」;Elsa 的中文推送照旧。HA 对 echo 读不到 volume_level / do_not_disturb(None),读回只能认服务调用 200 + HA 日志无 alexa 报错,别把 played 当读回条件。中文播报不在本单范围,别做。可直接实机验收(Echo 已在线,验收播一次英文即可)。"
+
+[[log]]
+at = "2026-11-16T10:00:59+00:00"
+text = "start"
+
+[[log]]
+at = "2026-11-16T12:06:48+00:00"
+text = "block:主会话:代码已在 origin/main(1740a2f,pre-push 5495 绿;dev-review 3 轮,第 3 轮遗留 → bl-801ef2a4;审查欠账 bl-febac924 的文件就是这 3 轮审过的)。只差实机真播一次再启用:新能力 ha.echo_announce 现为 disabled(期间充电推送会注明「Echo 播报没执行,没播」)。我没真播是因为派到时 Riverton 凌晨 2–4 点、工作室 09:23Z 起没人,announce 带提示音怕吵醒家人。请修复会话在 07:00 PT(15:00Z)之后、先 ha.entity_state 看 media_player.echo_dot 在线,在 server 跑:bin/gideon run ha.echo_announce \"text=Gideon test. Free charging time is over. Please unplug.\" --dev --request-id bl-bc4d749d-live-1(开发会话要加 real=true),读回 succeeded(result.call=ok、log=clean 或 unknown)后把 config/capabilities.toml 里 ha.echo_announce 改 enabled + verified 写这次收据,bin/gideon-dev gen,提交推送;再 backlog done bl-bc4d749d(evidence 见 progress.md 2026-11-16 Echo 播报一节,知识:knowledge/gideon-dev/alexa-echo-announce-english-only.md)。"
+
+[[log]]
+at = "2026-11-16T12:07:35+00:00"
+text = "reopen:dispatch 自愈:再派一轮"
+
+[[log]]
+at = "2026-11-16T12:08:07+00:00"
+text = "start"
+
+[[log]]
+at = "2026-11-16T15:31:32+00:00"
+text = "done:提交 1740a2f(能力 + 播报时机)/ 3b5c56a(文案改 free parking)/ 79a63a9(重播槽先现读 ChargePoint)/ 9434fd9(enabled);test_echo_announce.py 31 条(unplug / cpover 各播一次、15 分钟 × 6 上限、拔枪即停、CP done 即停含两次轮询之间、没在线注明、同槽不重播),mutate 红绿;dev-review 复审 pass,第 3 轮后遗留 bl-801ef2a4(已一并修)、bl-6b28764e(P3,播报阻塞推送);pre-push 5496 绿;实测:server 11-16 15:00Z(PT 07:00)先 ha.entity_state 读 media_player.echo_dot idle 在线,再 ha.echo_announce 真播「Gideon test. Free parking time at the charger is over. Please unplug.」执行器 succeeded,读回 call=ok、log=unknown、state=idle(bl-bc4d749d-live-1),随后能力改 enabled;知识:knowledge/gideon-dev/alexa-echo-announce-english-only.md"
+
+[[log]]
+at = "2026-11-16T17:41:52+00:00"
+text = "note:Alex 11-16 10:40(UTC-7)亲耳确认:Echo 听到了 ha.echo_announce 的英文播报(request_id echo-live-alex-20261116-2)。人工验收通过。"
+

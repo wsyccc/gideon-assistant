@@ -1,0 +1,106 @@
+# Deals live search: term table for extracting search words from a question (design: docs/design/deals-live-search.md;
+# read by src/gideon/deals/live.py::groups).
+#
+# Design decision: live-search terms must carry the *specific names* in the question (e.g. 西南 / Southwest), not just
+# generic topics like "airline credit". Code cannot recognise names in a Chinese question, so this table maps them.
+# Each [[word]] is one concept (zh/en values are Chinese/English by design: parsed from the owner's questions):
+#   zh    Chinese spellings (substring match; the first is used for Chinese-community search, so make it the shortest common one)
+#   en    English spellings (whole word, case-insensitive; the first is used for web / English forum search)
+#   kind  name  = a specific name (airline / hotel / merchant): a post mentioning it counts as relevant; ranked first
+#         topic = a question topic (airline credit, hotel credit...): relevant only together with another topic
+# Slang (e.g. 商白 = Business Platinum) is handled by config/deals_glossary.toml - do not duplicate it here. Card
+# networks / bank names (Amex, Chase) are recognised via node aliases in config/deals_kb.toml (treated as merchant
+# names, ranked last, not evidence of relevance). Adding a word: include a test case in the same commit.
+
+# ---------------------------------------------------------------- Airlines
+[[word]]
+kind = "name"
+zh = ["西南", "西南航空"]
+en = ["Southwest"]
+
+[[word]]
+kind = "name"
+zh = ["美联航", "联合航空", "美联"]
+en = ["United Airlines", "United"]
+
+[[word]]
+kind = "name"
+zh = ["达美", "达美航空"]
+en = ["Delta"]
+
+[[word]]
+kind = "name"
+zh = ["美航", "美国航空"]
+en = ["American Airlines"]
+
+[[word]]
+kind = "name"
+zh = ["阿拉斯加航空", "阿航"]
+en = ["Alaska Airlines"]
+
+[[word]]
+kind = "name"
+zh = ["捷蓝"]
+en = ["JetBlue"]
+
+[[word]]
+kind = "name"
+zh = ["夏威夷航空"]
+en = ["Hawaiian Airlines"]
+
+[[word]]
+kind = "name"
+zh = ["加航", "加拿大航空"]
+en = ["Air Canada"]
+
+[[word]]
+kind = "name"
+zh = ["西捷"]
+en = ["WestJet"]
+
+# ---------------------------------------------------------------- Hotels / merchants
+[[word]]
+kind = "name"
+zh = ["希尔顿"]
+en = ["Hilton"]
+
+[[word]]
+kind = "name"
+zh = ["万豪"]
+en = ["Marriott"]
+
+[[word]]
+kind = "name"
+zh = ["凯悦"]
+en = ["Hyatt"]
+
+[[word]]
+kind = "name"
+zh = ["洲际"]
+en = ["IHG"]
+
+[[word]]
+kind = "name"
+zh = ["优步"]
+en = ["Uber"]
+
+[[word]]
+kind = "name"
+zh = ["好市多", "开市客"]
+en = ["Costco"]
+
+# ---------------------------------------------------------------- Question topics
+[[word]]
+kind = "topic"
+zh = ["航空报销", "航空杂费", "机票报销", "航空公司报销"]
+en = ["airline fee credit", "airline credit", "airline incidental", "incidental"]
+
+[[word]]
+kind = "topic"
+zh = ["酒店报销"]
+en = ["hotel credit"]
+
+[[word]]
+kind = "topic"
+zh = ["餐饮报销"]
+en = ["dining credit"]

@@ -1,0 +1,190 @@
+# Deals methods / techniques library catalog (index) (design doc docs/design/deals-methods.md; read by
+# src/gideon/deals/methods.py).
+#
+# Design decision: both deal libraries have a catalog so Elsa never free-searches the library. The methods catalog is
+# "play topic -> channel / merchant" (gift cards -> Canadian Tire / Dollarama / Shoppers; MS spending; retention;
+# points transfers). Designed by the deals expert and registered here; changes go through commits.
+# Two levels: [[topic]] -> [[topic.channel]]; node id = <topic id>/<channel id> (lowercase letters, digits, hyphens).
+#   Every topic must have a channel with id = "other" (catch-all), checked at load; topic ids must not collide with
+#   category ids in config/deals_kb.toml (deals.search's `node` argument is shared by both libraries; tested).
+#   keywords: words that alone clearly ask about this play (a hit alone = methods question); aliases: general names
+#   for the topic (count only together with a method word / a channel of this topic / a deals word, so
+#   "朋友送了张 Amazon 礼卡怎么兑换" - how to redeem a gifted Amazon card - does not count); channel aliases match like the offer KB (English whole-word,
+#   case-insensitive; Chinese substring).
+#   review_days: last mention older than this -> pending review (not answered as valid); risk_days: a ban / blacklist
+#   report within this many days -> risky (lower confidence).
+# Never add short tokens like "ms" / "ct": "Ms <teacher name>" or "CT 检查" (CT scan) would be pulled into the deals gate.
+# Keyword lists and titles stay Chinese by design (matched against Chinese messages; titles are shown to the family).
+
+[ask]
+# Method words: count as a methods question only together with a topic alias / deals word ("方法" method alone does not:
+# "Mia 的学习方法" Mia's study method)
+keywords = ["玩法", "技巧", "方法", "套路", "攻略", "怎么刷", "刷法", "怎么玩", "心得", "tips", "trick", "tricks"]
+deals_words = ["撸毛", "羊毛", "薅"]
+
+# Method extraction (mextract, runs after each deals-kb-ingest offer extraction round; Codex -> Claude; code verifies quotes against the source)
+[extract]
+max_per_run = 2            # max raw messages per round (every 30 min) sent for extraction (shares Codex quota with offer extraction); 0 = disabled
+max_tries = 3              # max rounds per message before gave_up (logged)
+
+[[topic]]
+id = "gift-card"
+title = "礼品卡"
+review_days = 90
+risk_days = 180
+keywords = ["礼品卡变现", "礼卡变现", "买礼品卡刷", "买礼卡刷", "gift card churning"]
+aliases = ["礼品卡", "礼卡", "购物卡", "gift card", "gift cards", "visa gift card", "mastercard gift card", "vgc", "gc"]
+
+[[topic.channel]]
+id = "canadian-tire"
+title = "Canadian Tire"
+aliases = ["canadian tire", "加拿大轮胎", "ct money", "triangle"]
+
+[[topic.channel]]
+id = "dollarama"
+title = "Dollarama"
+aliases = ["dollarama"]
+
+[[topic.channel]]
+id = "shoppers"
+title = "Shoppers Drug Mart"
+aliases = ["shoppers", "shoppers drug mart", "sdm"]
+
+[[topic.channel]]
+id = "staples"
+title = "Staples"
+aliases = ["staples"]
+
+[[topic.channel]]
+id = "other"
+title = "其他渠道"
+aliases = ["safeway", "save-on-foods", "london drugs", "7-eleven", "7-11"]
+
+[[topic]]
+id = "ms"
+title = "MS 刷消费"
+review_days = 60
+risk_days = 180
+keywords = ["manufactured spending", "刷消费", "刷流水", "凑消费", "凑开卡消费", "凑门槛"]
+aliases = ["消费门槛", "min spend", "minimum spend", "开卡消费"]
+
+[[topic.channel]]
+id = "paysimply"
+title = "PaySimply(交税 / 账单)"
+aliases = ["paysimply", "交税", "缴税", "cra"]
+
+[[topic.channel]]
+id = "chexy"
+title = "Chexy(信用卡付房租)"
+aliases = ["chexy", "付房租", "交房租"]
+
+[[topic.channel]]
+id = "plastiq"
+title = "Plastiq"
+aliases = ["plastiq"]
+
+[[topic.channel]]
+id = "paypal"
+title = "PayPal"
+aliases = ["paypal"]
+
+[[topic.channel]]
+id = "other"
+title = "其他渠道"
+aliases = ["amazon reload", "amazon 充值", "venmo"]
+
+[[topic]]
+id = "retention"
+title = "Retention 挽留"
+review_days = 120
+risk_days = 180
+keywords = ["retention", "retention offer", "挽留 offer", "挽留优惠", "要 retention", "打电话要 offer"]
+aliases = ["挽留", "降级", "销卡"]
+
+[[topic.channel]]
+id = "amex"
+title = "American Express"
+aliases = ["amex", "american express", "运通"]
+
+[[topic.channel]]
+id = "td"
+title = "TD"
+aliases = ["td"]
+
+[[topic.channel]]
+id = "rbc"
+title = "RBC"
+aliases = ["rbc"]
+
+[[topic.channel]]
+id = "cibc"
+title = "CIBC"
+aliases = ["cibc"]
+
+[[topic.channel]]
+id = "bmo"
+title = "BMO"
+aliases = ["bmo"]
+
+[[topic.channel]]
+id = "scotiabank"
+title = "Scotiabank"
+aliases = ["scotiabank", "scotia"]
+
+[[topic.channel]]
+id = "rogers"
+title = "Rogers"
+aliases = ["rogers", "罗杰斯"]
+
+[[topic.channel]]
+id = "bell"
+title = "Bell"
+aliases = ["bell"]
+
+[[topic.channel]]
+id = "telus"
+title = "Telus"
+aliases = ["telus"]
+
+[[topic.channel]]
+id = "other"
+title = "其他银行 / 运营商"
+aliases = ["fido", "koodo", "freedom mobile", "virgin plus", "tangerine", "simplii"]
+
+[[topic]]
+id = "points-transfer"
+title = "积分转点"
+review_days = 120
+risk_days = 180
+keywords = ["积分转点", "转点", "转分", "转里程", "transfer bonus", "转点加成", "points transfer"]
+aliases = ["积分转换", "转换比例", "transfer partner", "transfer partners"]
+
+[[topic.channel]]
+id = "amex-mr"
+title = "Amex MR"
+aliases = ["amex mr", "membership rewards", "mr 积分", "mr点"]
+
+[[topic.channel]]
+id = "rbc-avion"
+title = "RBC Avion"
+aliases = ["avion", "rbc avion"]
+
+[[topic.channel]]
+id = "aeroplan"
+title = "Aeroplan"
+aliases = ["aeroplan", "加航积分"]
+
+[[topic.channel]]
+id = "marriott"
+title = "Marriott Bonvoy"
+aliases = ["marriott", "bonvoy", "万豪"]
+
+[[topic.channel]]
+id = "scene-plus"
+title = "Scene+"
+aliases = ["scene+", "scene plus"]
+
+[[topic.channel]]
+id = "other"
+title = "其他积分"
+aliases = ["air miles", "pc optimum", "hilton honors"]

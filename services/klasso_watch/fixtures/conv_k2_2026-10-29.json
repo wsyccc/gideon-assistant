@@ -1,0 +1,45 @@
+{
+ "_note": "Snapshot of the text shape of a Klasso K2 conversation DOM (2026-10-29; sanitized: names / bodies abbreviated, image URLs replaced); each entry = one message bubble (exactly one message header)",
+ "old": [
+  {
+   "header": "Teacher A |10/20/2026 at 4:00 PM",
+   "text": "October newsletter is ready with classroom highlights and upcoming details. Please review it.\n\n​\n\nMs. A\n\nReply privately",
+   "urls": [
+    "https://imaging.klasso.example/news1",
+    "https://imaging.klasso.example/news2"
+   ]
+  },
+  {
+   "header": "Teacher A |10/01/2026 at 9:00 AM",
+   "text": "Welcome to K2! Please see the welcome board and the NOAH banner photos.\n\nMs. A\n\nReply privately",
+   "urls": [
+    "https://imaging.klasso.example/welcome1"
+   ]
+  }
+ ],
+ "msgs": [
+  {
+   "header": "Teacher A |10/27/2026 at 5:22 PM",
+   "text": "Hello K2 families,\n\n​\n\nJust a kind reminder that our Family Morning will take place on Thursday, October 29th.\n\n​\n\nMany blessings, \n\nMs. A\n\nReply privately",
+   "urls": []
+  },
+  {
+   "header": "Teacher A |Yesterday at 2:58 PM",
+   "text": "Hello K2 families, \n\n​\n\nWe’re looking forward to our first Family Morning tomorrow. You’re welcome to join us from 8:10–8:25 a.m.\n\n​\n\nMany blessings, \n\nMs. A\n\nReply privately",
+   "urls": []
+  },
+  {
+   "header": "Teacher A |11:28 AM (edited)",
+   "text": "Dear K2 Families,\n\n​\n\nI am delighted to share that we are welcoming two additional Educational Assistants to our K2 teaching team this year.\n\n​\n\nMrs. W is on Mondays, Tuesdays, Wednesdays, and Fridays, and Ms. H on Thursdays.\n\n​\n\nBest regards, \n\nMs. A\n\nReply privately",
+   "urls": []
+  },
+  {
+   "header": "Teacher A |3:00 PM\n1 / 2",
+   "text": "Hello K2 Families,\n\n​\n\nThank you for joining us for Family Morning today. Family Morning will be held monthly.\n\n​\n\nMs. A\n\nReply privately",
+   "urls": [
+    "https://imaging.klasso.example/fam1",
+    "https://imaging.klasso.example/fam2"
+   ]
+  }
+ ]
+}

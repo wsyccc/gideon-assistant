@@ -1,0 +1,49 @@
+# Domain information source priority (design docs/design/source-priority.md; read by src/gideon/gateway/srcprio.py).
+# For school / family questions: lower rank wins; on conflict the higher-priority source wins; every conclusion cites a
+# source; an inference without a source must not be stated as a conclusion.
+#   [[tier]]  rank / id / label (named in replies) / sources (school_cache source values or capability ids)
+#   [school]  triggers: words that make a question school-schedule related; portal_words: the parent explicitly asks to
+#             check the portal = force a live portal read (skip the cache)
+#   [[topic]] conflict-detection topics: a topic's time in high-priority content != start of the same-topic family
+#             calendar event = conflict
+# Word lists match Chinese user questions; labels, cite, UNSURE and topic labels appear in Chinese replies to the
+# family (Chinese by design).
+[school]
+triggers = ["到校", "上学", "上课", "没课", "放学", "接送", "几点", "家长会", "老师", "学校", "school", "conference", "Family Morning",
+            "校历", "停课", "放假", "portal", "门户", "预约", "EXS", "Klasso"]
+# course_generic: trigger words also used for extracurricular classes (skating / piano / community classes); a class
+# question hitting only these is not a school question (must be a subset of triggers)
+course_generic = ["几点", "上课", "没课", "接送", "停课", "放假", "预约", "老师"]
+portal_words = ["portal", "门户", "预约页", "别看日历", "不要看日历", "EXS 网站"]
+no_class_words = ["没课", "不用上学", "不上课", "不用去学校", "不用到校", "不上学", "放假", "no school"]
+source_words = ["据", "依据", "来源", "来自", "根据"]
+UNSURE = "这个我现在不确定:还没查到老师消息 / 门户 / 校历的明确依据,不能凭活动名或家庭日历下结论,已去查,查到再告诉你。"
+
+[[tier]]
+rank = 1
+id = "teacher-and-portal"
+label = "老师消息与门户"
+sources = ["klasso", "exs"]
+cite = "Klasso 老师消息 / EXS 门户个人页与公告"
+
+[[tier]]
+rank = 2
+id = "school-calendar"
+label = "学校校历"
+sources = ["school.day_status", "school.calendar_snapshot"]
+cite = "学校校历(school.calendar)"
+
+[[tier]]
+rank = 3
+id = "family-calendar"
+label = "家庭出行日历(派生,可能是人 / Elsa 写的,不是一手来源)"
+sources = ["calendar.events"]
+cite = "家庭出行日历"
+
+[[topic]]
+names = ["Family Morning", "家庭早晨", "家长陪同"]
+label = "Family Morning"
+
+[[topic]]
+names = ["Parent-Teacher", "Parent Teacher", "Conference", "家长会", "家长教师"]
+label = "家长会"

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Gideon pre-commit: no local commits in the main worktree of a non-dev machine (src/gideon/dev/machinegate.py).
+# Backstop: also catches manual git commits that bypass the Claude/Codex/Qwen hooks; dispatch's linked worktrees are unaffected.
+# Never --no-verify.
+set -euo pipefail
+ROOT="$(git rev-parse --show-toplevel)"
+PYTHONPATH="$ROOT/src" "$ROOT/bin/gideon-python" -c 'import sys; from pathlib import Path; from gideon.dev import machinegate as MG; sys.exit(MG.precommit_check(Path(sys.argv[1])))' "$ROOT"

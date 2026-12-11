@@ -1,0 +1,245 @@
+# Deals · "I want to buy X" -> cheapest actionable path: registry. Design docs: docs/design/deals-buy.md /
+# deals-buy-plan.md / deals-buy-track.md; loaded by src/gideon/deals/buy.py (load). Points valuations live elsewhere:
+# the single source of truth is config/deals_portals.toml [[points]].
+#
+# Goal: for a purchase the owner plans ("I'm buying an iPhone 17 Pro Max soon"), combine every stackable discount
+# across all sources and return the cheapest path that can be acted on now. Read-only: never order, activate or buy cards.
+# This file holds (a) structure the code needs and (b) background facts with citations: every fact carries `sources`
+# (links) and `checked` (date verified). Facts older than [registry] stale_days are flagged "needs re-check" in the DM.
+# Volatile facts (which merchants a gift card swaps to, points promos) defer to official pages / latest forum posts;
+# cite a source when editing.
+# Data values below (names, use/risks/where/notes) are fed into owner-facing Chinese answers, so they stay Chinese.
+
+[registry]
+stale_days = 120            # facts not re-verified for this many days -> flagged "needs re-check" in the DM
+
+[ask]
+# Country keywords (Chinese by design: parsed from the owner's questions). English = whole word, case-insensitive;
+# Chinese = substring. Do not treat ".com" as US: portal comparison splits by domain, this asks where the buyer shops.
+countries = { CA = ["加拿大", "加国", "canada", "多伦多", "加拿大站"], US = ["美国", "美区", "usa", "美版", "美国站"], CN = ["中国", "国内", "大陆", "国行", "京东", "天猫", "拼多多"] }
+country_names = { CA = "加拿大", US = "美国", CN = "中国" }
+# "No preference" words: budget / channel answered with one of these = unrestricted
+any_words = ["不限", "都行", "都可以", "随便", "无所谓", "没要求", "不挑"]
+# Channel words (display name = aliases): channels the owner accepts
+channels = { "官网" = ["官网", "apple store", "苹果店", "直营"], "Best Buy" = ["best buy", "bestbuy", "百思买"], "Costco" = ["costco", "好市多"], "运营商" = ["运营商", "合约", "携号转网", "rogers", "bell", "telus", "freedom", "fido", "koodo", "virgin"], "Amazon" = ["amazon", "亚马逊"], "Walmart" = ["walmart", "沃尔玛"], "开箱 / 翻新" = ["开箱", "open box", "翻新", "refurbished", "二手", "官翻"], "海淘 / 代购" = ["海淘", "代购", "转运"] }
+
+[track]
+per_run = 2                 # max due subscriptions per hourly run (each queries all sources + calls the model)
+drop_abs = 10.0             # final price must drop at least this much vs. last push (local currency)...
+drop_pct = 0.01             # ...or at least this fraction (whichever is larger) to count as "cheaper"
+max_fail = 3                # consecutive failures before deferring to the next cycle
+sub_deadline_s = 600        # time budget per subscription per run (query + model + push)
+
+# ---------------------------------------------------------------- Products (match product / spec / candidate merchants)
+# id, name, aliases (English whole word case-insensitive, Chinese substring), spec (products with variants must ask):
+# label = how to ask (Chinese, shown to the owner), re = case-insensitive spec regex, examples = examples shown when asking;
+# merchants.<country> = candidate merchant domains for portal comparison / merchant prices (must be in deals_portals.toml
+# [[merchant]] or derivable from the domain); kb_nodes = related knowledge-base nodes (carrier contract phones live under
+# telecom); price_query = search term for merchant price APIs ({item} = item name from the question).
+
+[[product]]
+id = "iphone"
+name = "iPhone"
+aliases = ["iphone", "苹果手机"]
+spec = { label = "容量", re = "(?<![0-9])(64|128|256|512)\\s*(?:g|gb|g版)\\b|(?<![0-9])([12])\\s*(?:t|tb)\\b", examples = "256GB / 512GB / 1TB / 2TB" }
+merchants = { CA = ["bestbuy.ca", "costco.ca", "walmart.ca", "amazon.ca"], US = ["bestbuy.com", "costco.com", "target.com", "amazon.com", "walmart.com"], CN = [] }
+kb_nodes = ["telecom", "cashback"]
+
+[[product]]
+id = "ipad"
+name = "iPad"
+aliases = ["ipad"]
+spec = { label = "容量", re = "(?<![0-9])(64|128|256|512)\\s*(?:g|gb)\\b|(?<![0-9])([12])\\s*(?:t|tb)\\b", examples = "128GB / 256GB / 512GB" }
+merchants = { CA = ["bestbuy.ca", "costco.ca", "walmart.ca", "amazon.ca"], US = ["bestbuy.com", "costco.com", "target.com", "amazon.com", "walmart.com"], CN = [] }
+kb_nodes = ["cashback"]
+
+[[product]]
+id = "mac"
+name = "Mac"
+aliases = ["macbook", "mac mini", "imac", "mac studio", "macbook air", "macbook pro"]
+spec = { label = "配置(芯片 / 内存 / 硬盘)", re = "(?<![0-9])(8|16|24|32|36|48|64|96|128)\\s*(?:g|gb)\\b.{0,12}(?:256|512|1|2|4|8)\\s*(?:g|gb|t|tb)\\b|\\bm[1-9]\\s*(?:pro|max|ultra)?\\b", examples = "M5 / 16GB / 512GB" }
+merchants = { CA = ["bestbuy.ca", "costco.ca", "amazon.ca"], US = ["bestbuy.com", "costco.com", "amazon.com"], CN = [] }
+kb_nodes = ["cashback"]
+
+[[product]]
+id = "airpods"
+name = "AirPods"
+aliases = ["airpods"]
+merchants = { CA = ["bestbuy.ca", "costco.ca", "walmart.ca", "amazon.ca"], US = ["bestbuy.com", "costco.com", "target.com", "amazon.com", "walmart.com"], CN = [] }
+kb_nodes = ["cashback"]
+
+[[product]]
+id = "other"
+name = "其他商品"
+aliases = []
+merchants = { CA = ["bestbuy.ca", "costco.ca", "walmart.ca", "amazon.ca"], US = ["bestbuy.com", "costco.com", "target.com", "amazon.com", "walmart.com"], CN = [] }
+kb_nodes = ["cashback"]
+
+# ---------------------------------------------------------------- Merchant prices (read directly by code; unreadable ones are reported as "not checked" by name)
+# kind = bestbuy_ca_json: Best Buy Canada's site-search JSON (the HTML search page returns 403; this endpoint returns 200 with
+# sku / name / regularPrice / salePrice / saleEndDate / isMarketplace / productUrl). Other merchants (Costco / Walmart / Apple)
+# need JS or block bots -> pending.
+[[price_source]]
+id = "bestbuy-ca"
+name = "Best Buy 加拿大站价格"
+country = "CA"
+kind = "bestbuy_ca_json"
+url = "https://www.bestbuy.ca/api/v2/json/search?query={q}&lang=en-CA"
+product_base = "https://www.bestbuy.ca"
+status = "connected"
+
+[[price_source]]
+id = "apple-ca"
+name = "Apple 加拿大官网价格"
+country = "CA"
+kind = "pending"
+url = "https://www.apple.com/ca/shop/buy-iphone"
+status = "pending"
+why = "页面只有各系列起价"
+
+[[price_source]]
+id = "costco-ca"
+name = "Costco 加拿大站价格"
+country = "CA"
+kind = "pending"
+url = "https://www.costco.ca"
+status = "pending"
+why = "搜索页要脚本"
+
+# ---------------------------------------------------------------- Extra sources this feature queries beyond the shared source list
+[[extra_source]]
+id = "portals"
+name = "返利网比价"
+
+[[extra_source]]
+id = "prices"
+name = "商家价格"
+
+[[extra_source]]
+id = "registry"
+name = "礼品卡和卡 offer 登记"
+
+# ---------------------------------------------------------------- Tax (final price is after tax; never hard-code a rate in code)
+# Canada: home province (home_region). US: varies by state -> not computed, DM says "tax extra". China: list price includes tax.
+[tax]
+home_region = "BC"
+note_US = "美国各州税率不同,税另计"
+note_CN = "标价含税"
+
+[[tax.rate]]
+country = "CA"
+region = "BC"
+rate = 0.12
+label = "BC 省 GST 5% + PST 7%"
+source = "https://www2.gov.bc.ca/gov/content/taxes/sales-taxes/pst/publications/small-business-guide"
+checked = "2026-12-01"
+
+# ---------------------------------------------------------------- Gift card registry (background facts, cited)
+# kind = merchant (single-merchant card) / multi (multi-brand card, swapped on the issuer's site for a single-brand e-card);
+# swap = merchants confirmed swappable (cited only); not_seen = not in the known swap list (not proof it can't be swapped;
+# confirm on the issuer page); bought_at = where to buy + common promos; risks = limits / risks.
+
+[[giftcard]]
+id = "apple-ca"
+name = "Apple 礼品卡(加拿大)"
+country = "CA"
+kind = "merchant"
+use = "apple.com/ca、Apple Store App、Apple 零售店都能用来买硬件(2021 年起 iTunes 卡并进 Apple 礼品卡)"
+bought_at = "Shoppers Drug Mart / No Frills / Loblaws 等 PC Optimum 店常有「每买 $50 Apple 礼品卡送 5,000 PC Optimum 点」(约 10%)的活动,Best Buy 也卖"
+risks = "PC Optimum 活动常是定向的(App 里没有就拿不到);2025-04 那期每人每单最多 $500;积分最多 3 周到账;PC Optimum 点不能买礼品卡"
+sources = ["https://www.iphoneincanada.ca/2025/04/19/here-are-apple-gift-card-deals-in-canada-for-april-2025/", "https://www.iphoneincanada.ca/2024/01/26/apple-gift-card-deal-january-2024/", "https://apple.com/ca/shop/help/gifting"]
+checked = "2026-12-01"
+
+[[giftcard]]
+id = "bestbuy-ca"
+name = "Best Buy 礼品卡(加拿大)"
+country = "CA"
+kind = "merchant"
+use = "Best Buy 加拿大实体店和 BestBuy.ca 买商品 / 服务都能用;不能用来买别的礼品卡"
+bought_at = "Best Buy 自己卖;Zift / AnyCard 之类多品牌卡有没有 Best Buy 要在发行方页面看"
+risks = "不能转换成别家礼品卡"
+sources = ["https://www.bestbuy.ca/en-ca/help/paying-and-purchasing/gift-cards-and-egift-cards"]
+checked = "2026-12-01"
+
+[[giftcard]]
+id = "one4all-ultimate"
+name = "One4all Ultimate(加拿大)"
+aliases = ["one4all", "one 4 all", "ultimate"]
+country = "CA"
+kind = "multi"
+use = "多品牌卡:到 redeem.giftcards.ca 换成单一品牌电子礼品卡(A&W、Air Canada、Cineplex、Indigo、Hudson's Bay、Old Navy、Skip the Dishes、DoorDash、Dollarama 等)"
+swap = []
+not_seen = ["Apple", "Best Buy"]
+bought_at = "Shoppers / Loblaws 系超市、Canada Post 等货架;常配 PC Optimum 加倍积分活动"
+risks = "可换品牌会变,买前在 redeem.giftcards.ca 看清;不能提现、不能充值"
+sources = ["https://www.giftcards.ca/en/pages/one4all", "https://www.giftofchoice.ca/en/giftcard/one4all-ultimate/"]
+checked = "2026-12-01"
+
+[[giftcard]]
+id = "anycard"
+name = "AnyCard 多品牌卡(加拿大)"
+aliases = ["anycard", "anycards", "any card"]
+country = "CA"
+kind = "multi"
+use = "多品牌卡:到 anycard.ca/choice 换成参与品牌的电子礼品卡(100 多个品牌,如 Boston Pizza、Nintendo、H&M)"
+swap = []
+not_seen = ["Apple"]
+bought_at = "Best Buy 加拿大站卖电子版(AnyCard Multi-Brand eGift)"
+risks = "可换品牌看库存;没查到能换 Apple"
+sources = ["https://bestbuy.ca/en-ca/product/18585183", "https://www.bitrefill.com/ca/en/gift-cards/anycard-canada/"]
+checked = "2026-12-01"
+
+[[giftcard]]
+id = "zift"
+name = "Zift Zillions(加拿大)"
+aliases = ["zift", "zillions"]
+country = "CA"
+kind = "multi"
+use = "多品牌卡(Peoples Trust 发行):只能在 ZillionsGift.ca 换成参与品牌的电子卡,换完马上发;不同卡面(各店卖的颜色版)能换的品牌不一样,买了才看得到"
+swap = []
+not_seen = ["Apple"]
+bought_at = "Walmart、Circle K 等;Walmart 有过「买 $50 Zift 送 $10 Walmart 电子卡」"
+risks = "RFD 有人一段时间内只能兑 2–3 张、兑太快被封卡,常见建议一周兑一张;品牌列表常变,先看 RFD 礼品卡讨论帖的可换表"
+sources = ["https://forums.redflagdeals.com/zift-zillion-2788039/", "https://forums.redflagdeals.com/walmart-buy-50-zift-zillions-gc-get-bonus-10-walmart-egc-starting-apr-30-2810712/", "https://forums.redflagdeals.com/gift-card-general-discussion-2396898/392/"]
+checked = "2026-12-01"
+
+# ---------------------------------------------------------------- Card offers (not readable by code: state which app screen the owner should check)
+[[card_offer]]
+id = "amex-offers-ca"
+name = "Amex Offers(加拿大卡)"
+country = "CA"
+where = "Amex 加拿大 App → Offers(网页版在首页 Home 最下面的 Amex Offers)→ 找商家名(如 Best Buy / Apple)→ 有就点「Register your Card」,登记后再用这张卡付"
+note = "定向的,每张卡不一样;登记前的消费不算;附属卡登记不了;用礼品卡付就刷不到这张卡的 offer"
+sources = ["https://www.americanexpress.com/ca/en/benefits/amex-offers/amex-offers-faqs.html"]
+checked = "2026-12-01"
+
+[[card_offer]]
+id = "amex-offers-us"
+name = "Amex Offers(美国卡)"
+country = "US"
+where = "Amex 美国 App → Offers 标签 → 搜商家 → Add to Card"
+note = "定向的;多数要先加再刷"
+sources = ["https://www.americanexpress.com/en-us/benefits/offers/"]
+checked = "2026-12-01"
+
+[[card_offer]]
+id = "chase-offers"
+name = "Chase Offers(美国卡)"
+country = "US"
+where = "Chase App 或 chase.com → Chase Offers(多张卡先在顶上选卡)→ 点 offer「Add to card」,再用同一张卡付"
+note = "定向的,按卡不同;只有主卡人能看能加;加了不能删"
+sources = ["https://www.chase.com/personal/merchant-offers/faqs"]
+checked = "2026-12-01"
+
+[[card_offer]]
+id = "rbc-offers"
+name = "RBC Offers"
+country = "CA"
+where = "RBC 网银 Accounts Summary 页的「Offers for You」(或 RBC App)→ 有的商家要先把卡和对方会员号绑定(如 Petro-Canada),绑定最多 2 个工作日"
+note = "要登录网银看;RBC 美元卡 / 商务 Visa 不参加"
+sources = ["https://www.rbcroyalbank.com/rbcoffers/faq.html"]
+checked = "2026-12-01"
+
+# ---------------------------------------------------------------- Owner's cards (set by the owner; empty = unknown, answers phrase it as "if you have")
+[wallet]
+cards = []

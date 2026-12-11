@@ -1,0 +1,121 @@
+# Gmail watcher config. Owner: gideon-dev; reader: services/gmail_watch/watch.py.
+# Sender / domain / keyword lists can be edited at any time without code changes. Every mail goes through the
+# "is this an ad / does Alex need to act" judgment. Child-related mail is routed two ways:
+#   [child.school] the school (EXS / Klasso / school calendar) -> the "EXS" family group (category gmail.child);
+#   [child.course] Mia's extracurricular classes (dance / piano / art / swimming providers) -> the "Mia courses"
+#   group (category gmail.course).
+# Senders outside the lists are classified by the model as school / course / other; only a clear school / course goes
+# to a group, other / uncertain goes to Alex only. Whether to write the family calendar is decided by child relevance,
+# independent of routing. Non-child mail goes to Alex only.
+# Note: Chinese values below (keywords, preference text, reminder title/text) are model input or family-facing
+# output and are Chinese by design.
+
+[child]
+# Keywords in sender display name / subject (lowercase substrings; only hints for the model, they do not decide routing)
+keywords = ["mia", "examplecity christian", "Example Dance", "example music school", "piano", "ballet", "钢琴", "芭蕾"]
+
+[child.school]
+# Sender domain suffixes (lowercase, no @) / full addresses
+domains = ["exampleschool.example", "exampleschool.example", "klasso.example"]
+addresses = []
+
+# EXS newsletters / announcements are mass-mailed through the school-management platform, sender
+# noreply@schoolportal.example (display name = the school / "Department, EXS" / the teacher). School department names
+# are listed so code decides the route; individual teachers are not listed and are left to the model (school).
+[[child.school.platform]]
+domain = "schoolportal.example"
+name = "Example Christian School"
+
+[[child.school.platform]]
+domain = "schoolportal.example"
+name = "Administration, EXS"
+
+[[child.school.platform]]
+domain = "schoolportal.example"
+name = "Admissions, EXS"
+
+[[child.school.platform]]
+domain = "schoolportal.example"
+name = "Communications, EXS"
+
+[[child.school.platform]]
+domain = "schoolportal.example"
+name = "Board Clerk, EXS"
+
+[child.course]
+domains = ["exampledance.example", "exampledance.example", "examplemusic.example"]
+addresses = ["teacher.jamie@example.org"]   # a course teacher's address
+
+# Course providers mass-mail through third-party scheduling platforms (the sender address belongs to the platform):
+# both the platform domain and the sender display name (case-insensitive exact match) must match. Matching the domain
+# alone would also capture other providers on the same platform.
+[[child.course.platform]]
+domain = "classportal.example"
+name = "The Example Dance Centre"
+
+# Ticketing / parking platforms Alex orders from himself: even for an event with the child, and even if the model
+# says child-related, these go to Alex only (the model's child_group is ignored); calendar judgment is unchanged.
+# The child lists ([child.school] / [child.course]) take precedence.
+# Rationale: an ice-show ticket purchase was once classified as child-related and landed in the school group.
+[alex_only]
+domains = ["stubhub.com", "paclive.com", "ticketleader.ca", "ticketmaster.com", "ticketmaster.ca", "paybyphone.com"]
+addresses = []
+
+[known_orgs]
+# Domains of organizations Alex has signed up with (strong "not an ad" signal; extend as needed)
+domains = ["cityoval.example", "city.example", "klasso.example"]
+
+# ---- Cross-source dedup for Klasso notification mail: sender domain matches and the mail has a message / post link
+# -> check klasso-watch for the same item; if already handled, do not push. If it cannot be matched, wait grace_min;
+# if still unmatched, the mail path pushes it once as a fallback (docs/design/gmail-watch.md step 9).
+[klasso]
+domains = ["klasso.example"]
+grace_min = 60
+
+[limits]
+max_per_run = 12         # Max new mails processed per run (the rest wait for the next run). ~22-30 s per mail on
+                         # the local model; 12 mails ~ 6 min, inside the 10-minute cycle. watch.lock prevents overlap.
+max_images = 4
+baseline_days = 3        # When UIDVALIDITY changes, backfill this many recent days
+
+# ---- Never-push list: a hit is only recorded (skipped_mute), no model call.
+# Order: mute -> child lists -> agent judgment.
+[mute]
+addresses = []
+domains = ["bclaconnect.ca"]
+names = ["BCLA"]
+
+# ---- PayPower prepaid-card routine transactions: "debit $1,000" / "credit $500" are Alex's normal payment / top-up,
+# not pushed. Any other PayPower mail (other amounts such as a $1.95 fee, other directions, unrecognized formats) is
+# pushed. Code decides from the transaction sentence in the body + the Transaction Amount line (never the balance),
+# no model call; exception keywords (failed / declined ...) still push. routine entries are "direction:amount",
+# direction debit / credit, compared exactly to the cent.
+[paypower]
+domains = ["paypower.ca"]
+routine = ["debit:1000.00", "credit:500.00"]
+
+# ---- Alex's preferences (verbatim, model input): the agent reads the whole mail and decides push / quiet against
+# them (when unsure, push). Add new preferences as new entries.
+[[preference]]
+text = "ExampleBroker 每周二定投成功的成交确认不用推;定投失败 / 资金不足 / 被拒,以及 ExampleBroker 其它任何通知(入金、税表、账户安全、登录、文件等)都要推。"
+
+# Exception keywords for preference muting: a hit in subject / body -> always push, overriding the model
+[preference_exceptions]
+keywords = ["failed", "declined", "insufficient", "unsuccessful", "失败"]
+
+# ---- Weekly reminder: if no mail from this domain arrives on the expect day (0=Mon ... 6=Sun; default Tuesday),
+# push Alex once after remind_hour on remind_weekday (Wednesday). title / text are sent to Alex (Chinese by design).
+[[expect]]
+name = "examplebroker-weekly"
+domain = "broker.example"
+weekday = 1
+remind_weekday = 2
+remind_hour = 7
+title = "本周定投没看到成交确认"
+text = "周二没收到 ExampleBroker 的定投成交确认邮件,请去 ExampleBroker 看一下定投有没有执行。"
+
+# ---- Recurring-buy trade ledger: matching mail (sender domain + trade keyword) is parsed into trades and written to
+# the NAS table gideon.invest_trade. Runs before mute / preference muting, so muted confirmations are still recorded.
+[invest]
+domains = ["broker.example"]
+keywords = ["filled", "executed", "bought", "sold", "purchase", "order", "recurring", "trade", "buy", "sell", "成交", "买入", "卖出", "定投"]

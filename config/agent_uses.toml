@@ -1,0 +1,413 @@
+# Registry of agent call sites (single source of truth).
+#
+# Design rule: the most basic and hardest gate in gideon-dev -- solve with code whatever code can solve; use an agent
+# only when code can't, and even then wrap it in hard gates. This registry is that gate's data: every place calling
+# gideon.agents.runner.run_agent (or legacy files like alex_agent.py that were justified in
+# tests/test_agent_gate.py::ALLOW and still hand a whole flow to an agent) must be described here. Scanner
+# src/gideon/dev/agentuse.py; machine gates tests/test_agent_uses.py (unregistered / fields too short -> red)
+# + src/gideon/dev/commitgate.py (a commit adding a call site must carry an `Agent-Use: <id>` trailer; no n/a escape
+# hatch -- this is not "tests / docs not written yet", it is "can this step be code?" and must be thought through).
+#
+# Fields (all required; fewer than 10 chars counts as boilerplate and the test goes red):
+#   id            unique id; referenced by the `Agent-Use: <id>` commit trailer
+#   file          file containing the call site (repo-relative), one entry per site
+#   code_part     which function / section is deterministic and what the code already does
+#   agent_part    the single step handed to the model: what exactly the agent is asked to do
+#   why_not_code  why this step cannot be deterministic code
+#   output_check  how code validates the model output
+#   fallback      what happens when all three agent tiers fail
+#
+# Who may edit: entries resolve file -> feature card -> expert; a domain session registers call sites of its own files in
+# the same commit; entries for other people's files, or files without a covering card, are blocked
+# (src/gideon/dev/regowner.py::FILE_OWNED).
+#
+# Per-call-site re-evaluation of chain / reasoning tier / timeout / caps for the local model:
+# docs/design/local-model-eval.md. Runner default reasoning tier: background tool-less work thinking.BATCH (high),
+# someone waiting thinking.WORK (medium); a call site's explicit think wins.
+
+[[use]]
+id = "dev-review"
+file = "src/gideon/dev/review.py"
+code_part = "Fetch the diff (staged or base..HEAD), filter by changed code paths, truncate if too long, parse JSON and check findings is list[dict] and verdict is the pass/concerns enum, persist the result (save_record) -- run() is entirely deterministic code"
+agent_part = "[Order exception: strong-model review, owner decision] chain REVIEW_CHAIN=codex (tier table codex.review, seed gpt-6.1-terra/high) -> claude (claude.review, seed claude-opus-5-5), skipping Qwen; other call sites keep Qwen -> Codex -> Claude. Read the filtered diff, judge whether the change introduces bugs or can be simplified, return a verdict and findings"
+why_not_code = "Whether code has logic defects is a semantic judgment requiring understanding of intent; no enumerable rules can replace reading the code"
+output_check = "res.ok tells whether all tiers failed; data.findings must be list[dict] and verdict in pass/concerns; malformed output counts as failure and is not persisted (never pretends a review happened)"
+fallback = "All tiers failing only returns Verdict(False, ...) and does not block the commit; commitgate records a review-debt backlog item and does not rerun the model automatically"
+
+[[use]]
+id = "netsec-triage"
+file = "services/home_network_monitor/triage.py"
+code_part = "Device names (devices.py matches router custom_clientlist / leases / ARP by MAC), outbound target ownership (netowner.py IP ranges + Cymru ASN), deleting 'which device is this' questions (drop_ask_device), merging same device + pattern within 6 hours (split_merged), queue collection (process()), evidence dirs (evidence_dir.collect), Bark sending (push_plan text, bark_notify.gideon_sender) and persisting decisions are all deterministic code"
+agent_part = "Read this batch of logs and evidence and judge whether it is a real security incident (verdict/summary/action per incident), not hard-coded keyword rules; alerts the first pass is unsure about get an independent re-review of the same evidence dir by a second model (review_chain: Codex -> Claude -> Qwen, the first-pass tier moved last)"
+why_not_code = "Whether something is anomalous requires understanding log content and context (normal ops and real intrusions often look alike); there is no exhaustive rule base"
+output_check = "expect=json requires the incidents key; decide() validates each field again, a verdict outside real/uncertain/benign falls back to uncertain; the raw model text is never trusted directly"
+fallback = "On result.ok=False push_plan() still pushes the incidents as-is, marked '⚠ not reviewed by AI, pushed by the original rules' -- better to over-notify than miss one, never pretending it was judged; if the re-review failed, merge_review keeps the first-pass uncertain verdict, pushes it and notes the re-review did not run"
+
+[[use]]
+id = "alex-agent"
+file = "services/android_checkin/auto_checkin/autocheckin/alex_agent.py"
+code_part = "The whole check-in flow (autocheckin run) is deterministic code and runs first; the supervisor is called only when the flow fails / times out. Pre-run supervisor-chain self-check (check_chain/chain_usable), success criteria (_has_success_marker requires the success word on its own line, _phase_side_effect_succeeded checks the last_share timestamp advanced; already published = no rerun), timeout kill and Bark when the chain is unavailable are code"
+agent_part = "After a flow failure, diagnose the stuck point per the prompt (look at screenshots, recalibrate coordinates, finish ADB steps manually if needed) via gideon.agents.runner.run_agent, Qwen -> Codex -> Claude with Gideon's own account rotation"
+why_not_code = "The two check-in apps change popups and layouts from time to time; the flow's coordinate / text locators occasionally break, and fixing that requires judging screenshots; no enumerable rules"
+output_check = "expect=marker requires the success word on its own line; without it, check whether the last_share timestamp advanced (phase1); neither = not done -- the agent's own claim of success is not trusted"
+fallback = "The flow runs first, so a dead supervisor chain does not affect the success path; flow failure + supervisor failure -> non-zero exit, the wrapper sends a failure Bark, never pretends the check-in succeeded"
+
+[[use]]
+id = "say-route"
+file = "src/gideon/gateway/say.py"
+code_part = "Candidate experts are computed by code (candidate_experts() searches the catalog, sorts by score/status, dedupes); the model's answer is accepted only within candidate ids ∪ {\"none\"}, ids outside count as unselected (checked in route()), ⛔ not trusted just because the prompt says 'pick from the list'; final dispatch (ask_fn), fallback-reply triggers and assembling SayResult are code"
+agent_part = "Two semantic judgments: (1) among candidate experts from the catalog search, decide which one this message should go to (or none); (2) when there are no candidates / the model says none fits, answer the message directly from common sense and suggest whether to open a backlog item / add an expert"
+why_not_code = "'Which expert owns this message' and 'how to answer it' both require semantic understanding; catalog search only narrows candidates (keyword hits), no rule can deterministically pick the right one, nor answer open questions"
+output_check = "The routing call uses expect=json with an expert key, then re-checks against the code-computed candidate set; anything outside (including invented ids) is treated as \"none\", ⛔ the model's raw string never starts a session; the reply call uses expect=text, empty = failure"
+fallback = "Routing tiers all fail or output is invalid -> treated as no expert selected, continuing down the same fallback path (semantic reply); if the reply also fails on all tiers -> SayResult.ok=False telling the caller 'model temporarily unavailable', ⛔ no invented answers, no pretending an expert was dispatched"
+
+[[use]]
+id = "intake-split"
+file = "src/gideon/dev/intake.py"
+code_part = "Candidate experts are computed by code (reusing gateway.say.candidate_experts); the model's answer is accepted only within a code-enforced structure -- kind=feature always has expert gideon-dev (not model-chosen), kind=ops must name a candidate expert (_route check); when both are opened, depends_on wiring and notes are assembled by code; an invalid structure (neither opened / expert outside candidates / missing title) rejects the whole intake and writes nothing"
+agent_part = "Two semantic judgments: (1) does this one-line request need a card changing Gideon code (needs_code), and/or a card changing target-system config (needs_ops, and which candidate expert or none); (2) the title / acceptance criteria wording for each"
+why_not_code = "Whether a one-line request needs code or target-system config changes requires understanding its meaning; no keyword rule can separate them (the same 'add xxx to HA' may be pure config or need code first to have data)"
+output_check = "expect=json requires needs_code/needs_ops; _route() re-checks expert against the code-computed candidates, outside/none = unselected; neither opened or a missing title = 'no actionable items' and rejected, ⛔ never guesses a structure into the backlog"
+fallback = "All tiers fail -> IntakeResult.ok=False reporting 'splitting model temporarily unavailable', ⛔ nothing written, no pretend structure; the caller (main session / CLI) uses detail to `backlog add` by hand or retries intake later"
+
+[[use]]
+id = "calendar-fallback"
+file = "src/gideon/connectors/calendar_fallback.py"
+code_part = "Code first detects four situations it cannot handle (calendar.py ha.call exceptions / detect_time_drift, school.py unrecognized_campus_marker / conflicts, watch.py possibly_closure_event) -- judge() only builds the prompt, calls the runner, checks for non-empty output and, when all tiers fail, pushes one Bark via executor_push (request_id from name+situation+day, deduplicated)"
+agent_part = "Read a piece of evidence (HA exception text / drifting times / unrecognized campus marker / new wording that looks like a closure), judge what most likely happened and on what basis, and answer in a short Chinese paragraph"
+why_not_code = "Why a source fails, whether a new marker really means a campus change, whether new wording counts as a closure all require contextual understanding; code can only detect 'something is wrong here', not what it is"
+output_check = "expect=text requires a non-empty string for judged=True; empty / ok=False count as all tiers failed, ⛔ an empty answer is never a successful judgment; the verdict is returned as-is and callers don't cherry-pick"
+fallback = "All tiers fail -> judged=False with an honest 'cannot judge' verdict, one Bark to Alex via executor_push (equivalent to notify.owner_push), request_id dedupe prevents spam; callers (calendar.events/day_status/watch.py) put this structure into output or the exception message as-is, never inventing a conclusion"
+
+[[use]]
+id = "bin-gideon-agent-run"
+file = "src/gideon/cli.py"
+code_part = "Argument parsing (--name/--prompt-file/--expect/--keys/--marker/--tools/--timeout/--cwd) into an AgentTask; the status/sync subcommands read runner state directly -- all deterministic, passing through AR.run_agent results (ok/backend/data/attempts) without extra judgment"
+agent_part = "The task is entirely defined by the prompt the caller passes; this CLI presets no semantic judgment"
+why_not_code = "A debugging entry for a human to manually test how a prompt behaves across the tiers; it maps to no fixed business flow, so 'should an agent be used' doesn't arise -- it is the developer's tool for choosing to call a model"
+output_check = "Validation follows the specific task (run_agent expect/required_keys); this CLI just prints the result"
+fallback = "ok=False prints the attempts detail and exits non-zero; no automatic retry -- a manual debugging tool, a human handles failures"
+
+[[use]]
+id = "session-distill"
+file = "src/gideon/sessions/distill.py"
+code_part = "Taking only Alex's own messages from personal sessions (user_texts), watermarking by file size to avoid reprocessing, persisting candidates with session_id provenance, word-overlap dedupe against knowledge cards and existing candidates (is_duplicate), and field validation are code"
+agent_part = "Read Alex's messages and pick out conventions / decisions / facts worth remembering long term, giving title, summary, category and the source quote"
+why_not_code = "Telling long-lived conventions / decisions from one-off instructions is a contextual semantic judgment; no enumerable keyword rules"
+output_check = "expect=json with a candidates array; each title / summary non-empty, kind in a fixed enum, invalid entries dropped; a non-array is a failure and the watermark is not advanced"
+fallback = "All tiers fail -> recorded as failed in the report, watermark not written, retried next round; ⛔ no invented candidates, and candidates never go straight into knowledge/ (a human reviews before knowledge add)"
+
+[[use]]
+id = "klasso-watch"
+file = "services/klasso_watch/watch.py"
+code_part = "Scraping three Klasso text areas via ssh tunnel + CDP, parsing into items, stable dedupe keys, selecting only new items, rendering push text, persisting pushes and read state, retries and alerts are code"
+agent_part = "Read teacher messages / class posts and attached images (Qwen reads images first; on degradation images go temporarily to Codex / Claude), write a Chinese summary, a caption per image, what parents / the child must do, deadlines, calendar suggestions; when code recognizes family members in a photo it also writes a guess of what they are doing / expression / action"
+why_not_code = "Which sentence is a parent to-do, where the deadline is and how to resolve relative dates are natural-language semantic judgments; no enumerable sentence patterns"
+output_check = "expect=json with title / summary; the number of image captions must equal the number of images or the whole set is discarded; invalid = failure; chain is the runner default Qwen -> Codex -> Claude"
+fallback = "Qwen unavailable / invalid output: text-only items are not pushed raw, not marked read, the round exits 1 for service-health and retries next round; image items push only 'N new images could not be read' (no raw text or images) and are marked read; ⛔ no invented summaries"
+
+[[use]]
+id = "klasso-image-text"
+file = "services/klasso_watch/imgtext.py"
+code_part = "Downloading images, fingerprint dedupe, truncating the transcription, writing it into the school content cache and storing originals on the Synology over ssh are code"
+agent_part = "A vision model transcribes the text / tables in an image line by line into plain text (OCR-style)"
+why_not_code = "Laid-out text / tables in images need a vision model; no usable pure-code OCR"
+output_check = "expect=text non-empty; truncated at 6000 chars; empty = unreadable, not cached"
+fallback = "Whole chain unavailable returns an empty string: monitoring and pushes are not blocked, the log records the failed transcription; ⛔ no invented transcription"
+
+[[use]]
+id = "exs-watch"
+file = "services/exs_watch/watch.py"
+code_part = "Read-only POST /graphql inside the EXS tab via ssh tunnel + CDP, parsing notices, id dedupe, HTML to text, PDF text extraction (pypdf), allowlisted attachment downloads, rendering pushes, sending to Alex + Sam separately with read-back, retries and alerts are code"
+agent_part = "Read school notice bodies / PDF text / attached images (Qwen reads images first, degrading to Codex / Claude), write a Chinese summary, parent to-dos, deadlines, whether it deserves a family-calendar entry, and a caption + informativeness flag per image"
+why_not_code = "Which sentence is a parent to-do, where deadlines and event dates are, and whether it belongs in the calendar are natural-language semantic judgments; no enumerable patterns"
+output_check = "expect=json with title / summary; caption count must equal image count or the set is discarded; chain is the runner default Qwen -> Codex -> Claude"
+fallback = "Qwen unavailable / invalid output: nothing raw is pushed, not marked read, the round exits 1 for service-health and retries; ⛔ no invented summaries"
+
+[[use]]
+id = "gmail-watch"
+file = "services/gmail_watch/watch.py"
+code_part = "Read-only IMAP of new headers and bodies, dedupe by Message-ID + UID, the child-institution list and known institutions / bulk headers / prior-correspondence signals, web search terms for unknown senders (sender domain only), the calendar write gate (only high confidence + complete fields + date in window, written via the executor, no duplicate events), rendering pushes, per-recipient sending and resends, login-failure alerts are code"
+agent_part = "Read the mail body / image attachments (Qwen reads images first, degrading to Codex / Claude), judge whether it is an ad, whether Alex must act, whether it concerns the child (school vs extracurricular for senders outside the list), write in Chinese who it is from / what it says / key points / to-dos / deadline / links, plus a calendar suggestion with confidence"
+why_not_code = "Whether an unknown sender's mail is marketing or needs action, who it concerns, and which parts are time / place / deadline are natural-language judgments; no enumerable rules"
+output_check = "expect=json with kind / title / summary; kind outside ad / action / info becomes info (prefer pushing); mail from listed child institutions is pushed even if judged an ad, tagged as a possible ad; routing of child mail: list first, then child_group school -> EXS group, course -> class group, other / missing -> Alex only; ticketing / parking platforms ([alex_only]) go to Alex only regardless of the model; calendar creates must pass the code gate or become suggestions; datecheck verifies every date in the summary against the original (years per original, relative phrases made absolute; not found -> ask once more, still failing -> drop the deadline, downgrade the calendar item, flag the push); caption count mismatch = treated as useful; chain is the runner default; reasoning explicitly medium, body 12000 chars, 12 mails per round (medium takes 21-30 s per mail; high is 2-3x slower with no better judgment, see docs/design/local-model-eval.md)"
+fallback = "Qwen unavailable / invalid output: nothing raw pushed, not marked read, UID not advanced, the round exits 1 for service-health and retries the same mail; ⛔ no invented summaries"
+
+[[use]]
+id = "invest-extract"
+file = "src/gideon/invest/extract.py"
+code_part = "Candidate detection by sender domain + trade keywords, skipping already-booked message_ids, field normalization (account type / currency / side / time), symbols and numbers must actually appear in the mail body or are nulled and flagged, amount consistency checks, code-extracted excerpts, idempotent ON CONFLICT writes to the Synology DB with read-back, backfill deduped by message_id are code"
+agent_part = "Read an ExampleBroker mail body, decide whether it is a trade confirmation, and if so extract each fill's time, account type, symbol, side, quantity, price, amount, currency and fee"
+why_not_code = "The mail is HTML-turned-text whose layout changes with product redesigns (recurring / manual orders / combined fills); there is no stable enumerable template to extract fields reliably"
+output_check = "expect=json with is_trade; every field goes through normalize: symbols must match the ticker format and appear in the body, quantity / price / amount / fee must appear in the body, enum values outside the allowlist are nulled, incomplete extractions keep NULL with flags; is_trade without rows writes a shell row + excerpt"
+fallback = "Model unavailable / invalid output: nothing booked, not marked read, gmail-watch exits 1 for service-health and retries the same mail; the backfill script reports failed counts and a rerun fills them; ⛔ no invented fields"
+
+[[use]]
+id = "capability-gap-plan"
+file = "services/feishu_bot/gapwatch.py"
+code_part = "Recording, deduping, daily caps, who may approve, creating backlog items on approval and replying in the thread when done are all code (gaps.py / gapwatch.propose·progress); the capability list and expert table given to the model are assembled from the registry by plan_prompt; the proposal DM text is assembled by compose"
+agent_part = "Read the gap's original words and the existing capability / expert lists, propose the capability id to add, read or write, owning expert, authorization steps Alex must do, risks (privacy / internet / spending); and recognize whether the gap was already closed by a completed backlog item (already_done)"
+why_not_code = "'What capability is missing, which expert owns it, what risks it has' is an open judgment on a natural-language need; no rule can derive a capability design from one sentence"
+output_check = "parse_plan checks: already_done is accepted only for backlog ids code verified as done; otherwise title required, capability_id must have the expert.action shape and not exist yet, kind only read/write, the expert must be registered (else gideon-dev); invalid = no proposal"
+fallback = "Chain is the runner default Qwen -> Codex -> Claude (family content is not special-cased); without a valid proposal it queues a retry (PLAN_WAIT=30 minutes), and only after timeout sends a code-assembled short template stating 'full proposal to follow' and 'not model-evaluated'; Alex can still approve or reject"
+
+[[use]]
+id = "high-review"
+file = "src/gideon/agents/high.py"
+code_part = "Round cap (MAX_ROUNDS), who drafts and who reviews (drafting qwen->codex->claude, reviewing only codex->claude, hard-coded chains), scrub_for_cloud before sending to the cloud, pass only when verdict is exactly pass, how to set the verdict when all reviewers fail / it doesn't converge, and writing high.jsonl each round are deterministic code"
+agent_part = "Qwen drafts a plan with xhigh reasoning and revises it per the reviewers' verbatim comments; Codex / Claude only read the plan and return pass or concerns with comments, never acting"
+why_not_code = "Whether a plan holds up (factual basis, risks, omissions) is a semantic judgment; no enumerable rules can replace reviewing or drafting"
+output_check = "Review uses expect=json with verdict; anything but pass counts as concerns; drafting uses expect=text, non-empty; non-convergence never passes, verdict=unconverged hands the disagreement to the caller as-is"
+fallback = "All reviewers fail -> reviewer_unavailable; Qwen unavailable -> drafter_unavailable; the caller (Feishu system bot) honestly says 'not reviewed / no plan', nothing is approved or executed"
+
+[[use]]
+id = "runner-consult"
+file = "src/gideon/agents/consult.py"
+code_part = "Session.handle is all code: tool name / parameters / one of four types (jargon / confusing / search / judgment) / question and text length / whole-task outsourcing (outsourcing_problem: too long, contains this task's required JSON keys or completion marker, phrases like 'output JSON per the task') are rejected and never sent to the cloud; jargon is looked up in the glossary first and answered on a hit; per-task consult cap (AgentTask.consults, default MAX_CONSULTS), over it -> over_limit and the runner escalates the whole task; each consult's time limit = the tier's remaining time minus an answer margin, skipped if insufficient; scrub_for_cloud before sending; CONSULT_CHAIN tiers share the time limit; one consult.jsonl line per consult"
+agent_part = "The piece the local model got stuck on while doing the main task: answer one concrete question (what a jargon term / abbreviation means, how to reconcile contradictory material, a web fact it can't find, an uncertain judgment), searching the web if needed; chain Codex (codex.default) -> agy (agy.default, logged-in agy on rusty / friday) -> Claude (claude.default), read-only, no file tools, returning only answer / sources / confident JSON (jargon also term / meaning / aliases / context)"
+why_not_code = "Jargon the local model can't read, confusing phrasing and facts it can't find are open questions; no word list or rules can be prepared in advance; the glossary is the part code can manage (look up first, ask only on a miss, write answers back)"
+output_check = "expect=json with a non-empty answer; writing back to the glossary requires confident=true, the answered term equal (normalized) to the asked one or among aliases, meaning 2-300 chars, sources only http(s) links, otherwise reference-only; answers truncated to 1500 chars, noting who answered, sources, and low confidence"
+fallback = "All three fail / time out -> the tool result tells the local model 'consult failed, answer from what you have and mark uncertainty'; the main task still finishes locally and the runner validates per expect; over the consult cap -> the tier records consult_limit and the whole task escalates Qwen -> Codex -> Claude"
+
+[[use]]
+id = "moments-posted-check"
+file = "services/android_checkin/auto_checkin/autocheckin/moments_check.py"
+code_part = "Waking / unlocking the phone, opening WeChat Moments, scrolling up, screenshots, verdict-word parsing, the three states (posted / not_posted / unknown), treating already-posted as success and back-filling last_share, and no-repost + Bark when unknown are deterministic code; read-only throughout, never taps Post"
+agent_part = "Read the Moments screenshot and decide whether the phone owner already posted today's check-in post for the app (recognizing the post's link / poster and the 'X hours ago' relative time)"
+why_not_code = "WeChat blocks uiautomator (dump is empty); post ownership and time in the screenshot can only be read visually; there is no enumerable text to parse"
+output_check = "expect=text; the verdict word must be on its own line and exactly POSTED_TODAY / NOT_POSTED_TODAY / UNKNOWN, otherwise unknown"
+fallback = "Image reading fails / phone won't wake / any exception -> unknown: treated as possibly posted, no repost, Bark alert to Alex"
+
+[[use]]
+id = "elsa-system-fallback"
+file = "services/feishu_bot/fallback.py"
+code_part = "Detecting rate limits / unavailability (LLMUnavailable), splitting system vs family threads, treating both alike (Qwen busy -> degrade to cloud), scrub_for_cloud before sending and the plain-language text when everything fails are deterministic code; chain hard-coded codex->claude (no longer waits only for Qwen)"
+agent_part = "When Qwen is rate limited / unavailable (system or family threads), Codex / Claude read the notification context and the user's question and answer in plain Chinese (text only, no tools)"
+why_not_code = "Answering 'what is this system notification about' requires understanding it and composing language; no rule can replace that; when Qwen is limited code can only switch model tiers"
+output_check = "expect=text non-empty; the say() exit still passes the leaks_tool_call gate, text with tool-call traces is not sent"
+fallback = "All cloud tiers fail -> a plain reply that neither local nor cloud answered and to ask again in ten minutes, no class names"
+
+[[use]]
+id = "sysbot-plain"
+file = "src/gideon/plainout.py"
+code_part = "The three-part format / line cap / internal-process words / GHSA·PYSEC·path·function-name checks are all code in problem(); valid replies pass through, only invalid ones are rewritten, escalating model by model (Qwen -> Codex -> Claude once each), and if still invalid a code template is filled with the real content"
+agent_part = "Rewrite an overly technical system-thread reply into three plain parts: conclusion / what happened / what you need to do (jargon replaced)"
+why_not_code = "Translating a technical diagnosis into plain language requires understanding it; no rule table covers every term's plain wording"
+output_check = "The rewrite goes through the same problem() checks (three parts, one-sentence conclusion, no internal words or technical identifiers, <=8 lines) + facts_problem + the caller's check (dispatch-done notice donenotice.check_for); failures are retried with the next tier, all three failing -> code template"
+fallback = "All runner tiers fail / invalid rewrite -> code template (the caller's plain card, e.g. device / event / count / verdict / action for network scans; otherwise the de-identified original in three parts); ⛔ never a placeholder like 'not posting for now / ask me again', ⛔ never the raw technical reply to Alex"
+
+[[use]]
+id = "idle-research"
+file = "src/gideon/idle/research.py"
+code_part = "Query building (build_queries), web search (gather, via local_llm web_search), comparable-price verification (verify_comps: URL must come from the search results, the price must appear in that result's title/snippet, source category by domain, currency converted to CAD at the day's rate) and the suggested price (pricing.suggest) are deterministic code"
+agent_part = "Two steps: (1) from photos and text, identify the item's brand / model / Marketplace category; (2) read prices stated in the titles or snippets of same-model search results"
+why_not_code = "Identifying a model from photos and judging whether a search result is the same item are visual and semantic understanding; no fixed rules cover every brand's model naming"
+output_check = "Identification needs model and category keys; comparables must be a comps list, each re-checked by verify_comps, invented URLs / prices dropped and counted; final price numbers come only from code"
+fallback = "Either step failing on all tiers raises ResearchError; the item state is unchanged (no advance, no invented price) and the job retries next round with an error log; if refresh_market for keep-alive repricing (re-reads prices only, no re-identification) fails, the pre-listing research is reused and the card says so"
+
+[[use]]
+id = "idle-draft"
+file = "src/gideon/idle/draft.py"
+code_part = "Price / range / floor come from the research pricing; condition, pickup location, chosen photos and category are filled by code; the copy passes privacy and missing-info checks; card structure and buttons are assembled by code"
+agent_part = "Write only the listing's English title, English description and a matching Chinese summary"
+why_not_code = "Natural, fluent second-hand listing copy needs wording tailored to model and condition; templates read stiffly"
+output_check = "title/description_en/description_zh must be non-empty strings and pass the privacy gate together (street address / postal code / phone / email / at home / family names), any hit discards them"
+fallback = "Model failure or a privacy-gate hit falls back to a code template (one line of model + condition), and the card notes the template was used"
+
+[[use]]
+id = "idle-revise"
+file = "src/gideon/idle/revise.py"
+code_part = "Recognizing which draft a reply targets (thread / parent message = the clicked card id, or the only old draft + revision signal words), Alex only, accepting a price only if the number appears in Alex's comment, scrub.check on the copy, state transitions with read-back, and assembling / replacing old and new cards are code"
+agent_part = "Rewrite the listing's English title, English description and Chinese summary per Alex's natural-language revision comments"
+why_not_code = "Revision comments are free-form ('shorter', 'stress that all accessories are included'); only a model can understand and rewrite accordingly"
+output_check = "title/description_en/description_zh must be non-empty; price_cad is accepted only if the number appears in the comment; the combined text must pass the privacy gate, any hit discards it"
+fallback = "All tiers fail / missing fields / privacy hit -> the draft stays in revising and Alex is told the revision failed and can send the comment again"
+
+[[use]]
+id = "coord-analyze"
+file = "src/gideon/coord/analyze.py"
+code_part = "Thread text / notification evidence / open-backlog summary / dispatch state / field evidence (field_evidence: tail of dispatch-state logs + named item details, pre-read by code since the read tier cannot see outside the repo) are gathered into the prompt by code; output is validated by parse_plan (non-empty conclusion, proposals with title and acceptance, priority / kind / queue position within enums, invalid proposals dropped, max 5); rendering proposals in plain language and creating / queueing items after Alex confirms are coordbot code, the model never touches the backlog"
+agent_part = "[Order exception: strong-model root-cause analysis, owner decision] chain REVIEW_CHAIN=codex->claude (each with account rotation), skipping Qwen; read-only tools over repo code (logs and item details pre-injected by code), together with what Alex said in the thread, determine the root cause of 'why xxx' and propose which items to create (title / acceptance / queue position)"
+why_not_code = "Root causes require causal judgment over logs, code and conversation context, different each time; no enumerable rules; system content contains no family data"
+output_check = "Used only if res.ok; required_keys conclusion and proposals; parse_plan validates each field; an empty conclusion = no analysis (honestly says so, invents nothing, creates nothing)"
+fallback = "Both strong tiers fail -> analyze returns None, coordbot says neither strong model produced a usable analysis, creates nothing; Alex asks again later"
+
+[[use]]
+id = "fix-session"
+file = "services/feishu_bot/fixsession.py"
+code_part = "Who may trigger (only Alex's 「修」 (fix) confirmation), notification context and thread text assembled into the prompt by code, one start per thread, results validated by parse into four states (fixed must carry read-back evidence, need_code must say what to change), need_code / failure files a backlog item for gideon-dev by code, the three-part reply assembled by render; model output never directly becomes backlog items or replies"
+agent_part = "[Order exception: fix session, owner decision] chain claude->codex (each with account rotation), skipping Qwen (it lacks the ssh / browser tooling); like the main session: ssh into machines, use backlog / dispatch, flip console switches in the dedicated browser, read logs, find the root cause, fix and read back"
+why_not_code = "Each stuck point differs (console switches, service config, a blocked backlog item...), requiring on-site judgment before choosing tools; no enumerable script can replace it; system content contains no family data"
+output_check = "Used only if res.ok; required_keys status and conclusion; parse validates the status enum, non-empty conclusion, evidence for fixed, code_change for need_code; invalid = not fixed"
+fallback = "All tiers fail / invalid output -> back to the original flow: code files a backlog item for gideon-dev and the thread says honestly the fix session didn't work and it was scheduled; need_alex replies with the one thing he must do, no item created"
+
+[[use]]
+id = "school-know-extract"
+file = "src/gideon/connectors/school_know.py"
+code_part = "Cache search, on-the-spot image fetch, cache write-back, weekday conversion (parse_weekday / resolve_day), filtering by the child's class, school-closure computation, timetable storage with read-back, priority of family confirmations and conflict hints, evidence assembly are code; model output is validated item by item by parse_extract"
+agent_part = "Extract the weekly recurring arrangements (specialist classes, bring-something days) from school notices / image transcriptions / parents' words into JSON: subject, weekday, class, notes"
+why_not_code = "Notices are free English text / table transcriptions whose layout varies by teacher (several classes per line, combined K1/K4 notation, mixed languages); no enumerable pattern reliably extracts subject + weekday + class"
+output_check = "parse_extract: must parse as JSON; items with unknown weekday or empty / overlong subject are dropped, max 40; nothing extracted = not found and the family is told so, ⛔ guesses are never stored"
+fallback = "All tiers fail, runner_ask returns empty -> 0 items: routine honestly returns searched and Elsa asks the family directly; their answer is recorded by learn_from_message; ⛔ nothing invented"
+
+[[use]]
+id = "elsa-ask-expert"
+file = "src/gideon/gateway/expertask.py"
+code_part = "ask_expert: expert name normalized via Registry.resolve_expert aliases, only mode=specialist allowed, prompt assembled (expert definition + original words + read-only constraints), time limit, output checked by check_answer -- all deterministic code"
+agent_part = "The expert reads its own knowledge cards and read-only capabilities (bin/gideon run read-class, logs), judges the state of HA alerts / Synology / router issues and answers in plain language"
+why_not_code = "Alert causes and conclusions require reading unstructured logs plus expert knowledge; no enumerable rules; building a capability per item would duplicate the expert's existing knowledge"
+output_check = "res.ok across the tiers; the answer must be >= 6 chars and must not claim restarts / changes (experts are read-only); invalid returns failed so Elsa honestly says nothing was found"
+fallback = "All tiers fail -> status=failed; Elsa tells the user honestly nothing was found, invents nothing, never retries writes"
+
+[[use]]
+id = "convo-cal"
+file = "services/convo_cal/watch.py"
+code_part = "Collecting the whole exchange (Gmail All Mail threads by X-GM-THRID, quotes trimmed, our side / their side by address; Klasso conversations by display name), skipping the model when a thread hasn't changed, the 'is it settled' criteria (core.gate: an announcement must come from the other side; an agreement needs a proposal then acceptance from different sides; quotes / dates / new times must really be in those messages; date within window), finding the target event (keywords + that day + original time, changed only if unique, ⛔ never school-day blocks), dedupe, request_id by event identity, executor write + read-back, idempotent state, notification routing and resends are all code"
+agent_part = "Read a whole teacher / institution exchange and list every schedule change (cancellation / time change / new session) with its current state (decided by them / agreed by both / pending / withdrawn / unsure), pointing to the proposing and settling messages and quoting one sentence verbatim"
+why_not_code = "Whether an exchange is settled and on which day and time requires reading conversational semantics (a bulk cancellation 'no classes from 1 pm', offered options, we pick one, they reply 'See you then'); no enumerable patterns"
+output_check = "expect=json with items; each goes through parse_items (unknown status -> unsure) and the core.gate code gate; failing = not written, just one question asked; the target event is found by code, not found / not unique = not written; new sessions are created only when agreed; reasoning tier=review, Qwen think=xhigh"
+fallback = "All runner tiers fail / invalid output: the thread signature isn't updated, nothing written or pushed, exit 1 for service-health, the same exchange is re-judged next round; ⛔ never writes based on a single mail or keywords"
+
+[[use]]
+id = "elsa-mail-draft"
+file = "services/feishu_bot/mailreply.py"
+code_part = "Whether to reply on his behalf (intent: Alex only + reply phrasing), which mail (notify_ctx.mail -> gmail.read_thread), recipient / in_reply_to (pinned by code; ConfirmGate.fill overrides the model), when to fall back (Qwen busy / still no draft after one rejection), holding for confirmation and sending only after Alex confirms are code"
+agent_part = "Write only the English reply body: read Alex's intent in the thread, the original thread and his past replies to this person, and draft the whole mail in his voice (greeting to sign-off)"
+why_not_code = "Turning 'I pick the December 6 option, in my usual tone' into a proper English reply is natural-language generation; no template covers every incoming mail and his phrasing habits"
+output_check = "expect=json required key body; code then checks non-empty, <= MAX_BODY (= gmail.MAX_BODY), no Chinese, contains English letters; invalid = no draft. Once held, Alex reads the full text and it is sent only after 「做」 (do it)"
+fallback = "Uses the runner default chain when Qwen is available, codex->claude when Qwen is busy (LLMUnavailable); all fail / invalid -> code honestly says no draft was produced and no mail was sent, naming the original mail it read; ⛔ never asks for the email address or claims Gmail is disconnected"
+
+[[use]]
+id = "sysbot-agent"
+file = "services/feishu_bot/sysagent.py"
+code_part = "Whose messages enter (system bot only; the coordinator only takes named items / dispatch / queue / ticket numbers; 修 / 做 (fix / do) recognized by code first), when to escalate (qwen_escalates: Qwen unsure / asks for material / asks a question without using tools), device hints (lanhint: router device table + daily scan summary), readable dirs (repo / state dir minus credentials and workspaces / pm2 logs / network-scan data / evidence dirs registered by notifications), which capabilities can be run on its behalf (enabled read only, incl. web.search), running them (executor), the exit gate (problems: conclusion + evidence; asking for material is invalid; unsure must list sources checked + best guess + one verification step), escalation on rejection with one more rejection at the last tier, rewriting 'let Alex do it manually' into fix, handing fix to the fix session / backlog, and assembling the three-part reply are all code"
+agent_part = "Tiers 2 and 3 of the investigation chain (first Qwen, then Codex, then Claude; tier 1 is the Qwen tool loop in bot.py): codex->claude read-only inspect tier, like the main session reads logs, screenshots, code / git, network-scan data, runs web.search, finds the root cause, and gives conclusion, evidence, best guess and whether to fix"
+why_not_code = "Every alert / problem is stuck somewhere different (a popup in the way, a wrong tap coordinate, some computer running a speed test...), requiring reading live logs and data and looking things up; no enumerable rules; system content contains no family data"
+output_check = "expect=json with conclusion; sysagent.problems exit gate: non-empty conclusion, at least one evidence item, no asking Alex for material, unsure requires checked + best_guess + verify; invalid escalates to the next tier (one more rejection at the last); capabilities to run must be enabled read, max 4"
+fallback = "No tier produces a valid result -> sysagent.honest states how much was checked and that no root cause was established (a confident Qwen answer is still sent); Qwen unavailable escalates straight to Codex -> Claude, and if those fail too, a plain reply to ask again in ten minutes"
+
+
+[[use]]
+id = "elsa-investigate"
+file = "services/feishu_bot/elsainv.py"
+code_part = "Which messages enter investigation (wants: Alex only, registered notification threads only, root cause / look into it / file it, or why + a problem word; negations excluded), preselected sources (sources: services.toml logs + code next to the entry point + HINT_CODE, Gmail original via gmail.read_thread), the local tier's pre-read material and secret rules (readable: readable dirs / deny list / files whose name or content looks secret are skipped, prompts redacted), verbatim evidence checks (evcheck), escalating when unsure / unverifiable, candidate items and dedupe (candidates + thread records + the model's named item must be a candidate), backlog.add / note / queue.add via the executor with fixed request ids and read-back, risky items created but not queued, and the three-part reply with file:line are all code"
+agent_part = "Tier 1 of Elsa's investigation: Qwen reads code-pre-read log excerpts / code (with line numbers) to find the root cause behind a notification, giving conclusion, verbatim evidence, whether to fix, item title / acceptance, and whether an existing item covers it; invalid escalates to sysagent.investigate (Codex -> Claude read-only inspect tier, same as the system bot's investigation)"
+why_not_code = "Each notification's underlying problem differs (empty FETCH after a mail is archived, portal login expired, misclassification...), requiring causal understanding of logs and code; no enumerable rules; sources are system logs / code, no raw family private text (the Gmail original only in Alex's thread, read-only via the executor)"
+output_check = "expect=json with conclusion + evidence; sysagent._gate: non-empty conclusion, at least one code-verifiable evidence item (file + verbatim line / verbatim result of a run), fixes require file evidence, no asking for material; local tier sure=false / 'unsure' also escalates; existing must be among the code-provided candidate ids; backlog writes count only with executor succeeded receipts"
+fallback = "No tier valid / runner fails entirely -> elsainv.honest states which material was read, invents no root cause, files nothing, and asks Alex to try again in a few minutes; if the investigation itself crashes -> back to Elsa's normal dialog"
+
+[[use]]
+id = "elsa-deep-answer"
+file = "services/feishu_bot/deepanswer.py"
+code_part = "Detecting 'uncertain' and 'sources not exhausted' (gateway/exhaust.py), rejection counts, when to escalate (still uncertain after rejection, not a mail reply, no pending write, not a system thread), which read-only capabilities to run (enabled reads among school.* / calendar.events / web.search via the executor, max 6), quote verification and reply assembly are code; chain hard-coded codex->claude (the Qwen tier was just tried in the tool loop)"
+agent_part = "When Elsa's Qwen tool loop still says uncertain after two rejections, Codex / Claude read the question, thread context and results so far, request more read-only data via reads, and answer with reasoning (quotes + source + date); if unsure, say what couldn't be found and give the best guess"
+why_not_code = "'Does invited mean mandatory', 'which day does this notice mean' require reading the teacher's wording and reasoning; questions and sources vary endlessly; no enumerable rules"
+output_check = "expect=json with answer; deepanswer.parse checks non-empty answer, every evidence quote must really appear in content read this round (unverifiable dropped), sure needs verified evidence, unsure needs best_guess; invalid moves to the next tier"
+fallback = "Both tiers invalid / runner fails -> Qwen's original reply plus a code summary of sources and keywords checked (exhaust.searched_summary), never a bare 'not sure'"
+
+[[use]]
+id = "idle-sell"
+file = "src/gideon/idle/sell.py"
+code_part = "One-message selling: whether it is a sell request; whether a message means consent / vague / postpone / withdraw / revise; extracting price and floor from Alex's words; downloading photos locally; registration and state flow; category and condition into fixed enums; ASCII and privacy gates; assembling the full preview; version numbers and content fingerprints; binding consent to the latest sent version -- all code"
+agent_part = "Two places: (1) from photos and his words, write the English listing title / description and a Chinese short name, and pick category and condition from enums (idle-sell-compose); (2) revise the English copy per Alex's natural-language comments, extracting a pickup address and new photo order from his words when needed (idle-sell-revise)"
+why_not_code = "What the item is, its model and condition need visual understanding; copywriting and free-form revision comments ('shorter', 'stress battery health') can only be handled by a model"
+output_check = "title/description_en non-empty, ASCII-convertible and passing privacy and missing-info checks by default; revision exceptions are checked field by field against Alex's words and logged; prices are extracted by code; photos must be a duplicate-free subset of existing indexes"
+fallback = "Copywriting fails on all tiers -> the item stays chatting with todo=compose, no preview and no consent possible; idle-run rewrites next round and tells Alex honestly; revision failure -> draft and version unchanged, reply that it didn't work and he can say it again; consent detection never depends on the model"
+
+[[use]]
+id = "deals-answer"
+file = "services/deals_kb/live.py"
+code_part = "Deals live-search background job: query each source in the source list (forum tag RSS / locally stored community posts / web / KB), filter and rank leads, read forum first posts + latest replies, number every piece of material 〔n〕, strip numbers and family names from the question, assemble the DM (conclusion / coverage naming / steps / data points / source dates and links), exit gate, push and records -- all code (gather / read_threads / answer.material / answer.render / answer.problem / run_job)"
+agent_part = "[Order exception: strong-model chain, owner decision: analysis goes to Codex (gpt-6.2-sol xhigh) -> Claude] make_agent walks REVIEW_CHAIN (codex.review -> claude.review) skipping Qwen, tools=none: read the numbered thread material, judge the most workable approach right now, write a conclusion, 1-5 steps, success / failure data points (post number + verbatim quote + path) and open questions, returning one JSON"
+why_not_code = "Which approach still works now, whether replies overturned the first post's method, which replies count as success / failure data points requires reading forum slang and jargon (DP / MS / ticket resale) and comparing claims over time; no enumerable rules"
+output_check = "answer.check validates each tier separately (failing drops to the next): keys present, every cited 〔n〕 is a provided number, DP quotes appear verbatim in that post author's own words, amounts appear in the cited source, no links, length and count caps; the answer.problem exit gate re-checks the whole text for missing parts / unsourced claims / sources without links or dates"
+fallback = "Both tiers invalid / failing / out of time (must push within 15 minutes of claiming) -> a degraded DM: the conclusion says no workable approach was assembled yet + a plain reason + coverage of the source list + dated links for every lead; ⛔ no invented methods, recorded analysis=false"
+
+[[use]]
+id = "deals-buy"
+file = "services/deals_kb/buy.py"
+code_part = "Deals 'want to buy -> cheapest path' background job and scheduled watches: recognizing the question / extracting conditions / asking for missing ones (buy.py), querying each source (merchant prices via the Best Buy API, cashback-portal comparison, gift-card and card-offer registry, KB, methods library, forum tags, stored community posts, deals mailbox, raw text on the Synology, web search), numbering material, checking (buyplan.check), net price and per-layer arithmetic (buyplan.compute), ranking, DM text and exit check (buyplan.render / problem), push, writing back to deals_raw, and whether a watch should push (buytrack.should_push) -- all code"
+agent_part = "Local first (owner decision: use local wherever possible): make_agent walks runner.CHAIN (local on friday -> Codex -> Claude), tools=none: read the numbered material, judge which methods stack (gift cards / cashback portals / card rewards / card offers / sign-up bonuses), design 1-3 paths, each layer filled only with numbers present verbatim in the cited material plus what Alex must confirm himself, returning one JSON"
+why_not_code = "Which gift card works at which merchant, which portal excludes phones, whether a card offer and gift-card payment can both apply, whether a forum / group method described in jargon still works -- requires reading each source's slang and terms and combining them; no enumerable rules"
+output_check = "buyplan.check validates each tier (failure reasons are fed back for one retry in the same tier, then escalate): keys present, 1-3 paths, exactly one priced layer, every number (amount with currency / percentage with % / points) appears in its cited material, legal combinations (gift-card layers only when paying by gift card; merchant card offers only when paying by card directly), points have a registered value, every step cites 〔n〕 and has no link paths; the net price is computed by buyplan.compute, ⛔ never the model's price"
+fallback = "All tiers invalid / failing / out of time -> buyplan.fallback_plan: code builds a baseline path from structured material (lowest merchant price + that merchant's highest cash-back portal, both sourced), and the DM says no stacked plan was assembled yet; with no merchant price at all, the DM says no path with a computable net price was found; in watch rounds a baseline path counts as unchanged, ⛔ not a reason to push"
+
+[[use]]
+id = "deals-digest"
+file = "services/deals_watch/watch.py"
+code_part = "Per-thread deep summaries for trending deals pushes: which threads are trending, which to push (at most DIGEST_PER_PUSH per message), reading threads (thread RSS: first post + latest 25 replies, read-only https on the same host, spaced out), HTML to text and separating each post author's own words, truncation and 'posts #2-#10 not read' notes, the prompt (raw text fenced), checking (digest.check), assembling push text and degradation, storing summaries with content for pending pushes, and digests.jsonl -- all code (watch.make_digest / make_agent, digest.py, topic.py). The same make_agent also judges each new Hotmail message: storing mail / pending queue / body cleaning (HTML entities, zero-width chars, links replaced with 〔链接〕) / account-security mail (subjects like codes / passwords / receipts / bills) never sent to the model / masking addresses, numbers and codes / prompt / checking (mailjudge.check) / writing verdicts back to 0600 stored mail / pushing only worthwhile ones (at most MAIL_PER_PUSH per message, MAIL_PUSH_DAY_MAX per day, failed re-pushed, unknown not) / offers dropped into the KB inbox -- all code (watch.run_mail_judge, mailjudge.py)"
+agent_part = "Local first (owner decision: use local models wherever possible): make_agent walks runner.CHAIN (local on friday -> Codex codex.default -> Claude claude.default), tools=none: (1) read a thread's first post and replies, understand jargon and data points, write one line on what it is, 1-4 steps, risks, how the discussion is trending, 1-3 verbatim quotes from replies and unresolved claims; (2) read a full marketing mail, judge whether it is a concrete offer / generic ad / not a deal and whether it deserves a dedicated alert to Alex (unsure = not worth it), write what / how / deadline (quoted) / caveats / 1-3 verbatim quotes; each returns one JSON"
+why_not_code = "Which offer / method a thread is about, who succeeded or was rejected in the replies, what jargon (DP / SUB / MS / dummy booking) means, and how to turn slang into actionable steps and risks require context; no enumerable rules. Whether a mail really has a concrete reward, how high the bar is and whether it is worth interrupting him cannot be judged by keywords: clickbait subjects such as 'up to 60% off' / '130% Cash Back' dominate the stored mail"
+output_check = "The runner first accepts JSON with required keys (summary what/how/risk/evidence/unsure; mail verdicts add kind/worth/why/deadline); digest.check / mailjudge.check validate each tier (failure reasons fed back for one retry, then the next tier): fields present, types right, length and count caps, quotes verbatim in the source (threads: in that post author's own words, and at least one from replies when replies were read), amounts present in the source, no links; mail verdicts additionally: kind one of three, worth true only for offers, deadline either 'not stated in the mail' or verbatim from it; re-checked once more after return"
+fallback = "Threads: no valid result on any tier / time up for a thread or round -> push the title + original link + stats, stating it could not be summarized, ⛔ nothing invented; failure to read a thread skips the model and says so; unsummarized pushes are not back-filled (next trend pushes normally). Mail: unjudged mail stays in the pending queue for next round (out-of-time rounds don't count); 3 failed judgments -> give up (no push, not added to the KB, mail stays stored locally); mail without a body or code / receipt / bill types never calls the model"
+
+[[use]]
+id = "deals-extract"
+file = "src/gideon/deals/extract.py"
+code_part = "Deals KB extraction pipeline: collecting messages (deals-watch trending inbox + RFD feed first posts matching keywords), storing raw text in deals_raw on the Synology, numbering material 〔n〕 (first post / each reply with permalinks), cloud_safe redaction and WeChat member-name scrubbing (redact_members) before sending to the cloud, the catalog node table and existing entries, reading links in posts / web search to fill gaps (public https hosts only), replacing field sources with links, writing 'not found' for missing fields, KB.put and status records -- all code (extract.thread_materials / check / check_fills / to_put, services/deals_kb/ingest.py)"
+agent_part = "[Order exception, owner decision: deals content analysis -- reading WeChat group / community / forum conversations in context, understanding jargon, working out the concrete steps and researching heavily on the web -- skips Qwen and goes Codex (codex.default = gpt-6.2-sol / xhigh with web search) -> Claude fallback; Qwen is kept for light work such as polishing push text. Reason: hard and research-heavy] make_agent walks REVIEW_CHAIN (codex.default -> claude.default) skipping Qwen, tools=none (code currently reads links / searches the web and numbers the results for it): (1) read numbered thread material, identify concrete offers, their catalog node, whether one already exists in the KB, extract merchant / reward / conditions / start-end dates / six operating steps, each field citing material numbers; (2) a fill-in pass using only newly read pages / search results for missing fields"
+why_not_code = "Which offer a thread is about, whether replies overturned the first post's method, what jargon (SUB / MS / DP / YMMV / ticket resale) means operationally, how to turn slang into apply / spend / payout steps, and whether it is the same campaign already in the KB all require context; no enumerable rules"
+output_check = "extract.check validates each tier (failure reasons fed back for a retry in the same tier, then the next): keys present, offers <= 3, node in the catalog, same_as among provided existing entries, real dates with start <= end, every filled field (incl. steps.<key>) cites an existing material number, amounts with units (gate.money) and dates (gate.dates_in) appear in the cited material, reward_cad is a CAD amount from the cited material, lookups only https URLs appearing verbatim in the material; check_fills only allows filling previously missing fields citing newly provided material"
+fallback = "First extraction invalid / failing on both tiers -> recorded failed (tries + 1) and retried next round, at [extract] max_tries recorded gave_up with a log line, ⛔ never stores code-guessed fields; a failed fill-in still stores the first-pass result, with 'not found' for missing sources and steps"
+
+[[use]]
+id = "deals-node-page"
+file = "src/gideon/deals/nodepage.py"
+code_part = "Deals KB node overviews: finding nodes whose entries changed (pending, entry hash as in KB._items_hash), assembling material (entries: currently active entries + six steps + source dates + field change history, scrub_for_cloud before cloud), checking the model's output (check), code-rendered sections 'active entries and deadlines' / 'recent updates' / 'recently expired' (render), writing deals_node.page with read-back (KB.write_page), reusing the last checked result when material is unchanged, and serving it to Elsa only if the entry hash still matches (KB.summary_view) -- all code"
+agent_part = "[Order exception, same owner decision as deals-extract: deals content analysis skips Qwen and goes Codex (codex.default) -> Claude; node overviews are the same kind of analysis] make_agent walks REVIEW_CHAIN (codex.default -> claude.default) skipping Qwen, tools=none (material is KB-verified entries provided by code): group a node's active entries by method (different sources / rounds of the same campaign merged), write method name, gain amount / gain percentage, how to do it, caveats and risks, conflicting claims (two or three versions with dates) and a one-line summary, returning one JSON"
+why_not_code = "Which entries are the same method (sources name and price the same campaign differently), which differences are conflicts, how to compute gains (reward minus annual fee, reward as a share of the spend threshold), and how to turn raw steps into followable steps require reading entry text and jargon; no enumerable rules"
+output_check = "nodepage.check validates each tier (failure reasons fed back, then next tier): keys present, methods <= 5, refs only this node's active entries and each entry assigned to one method, cited numbers belong to that method, amounts with units appear in cited entries (or reward - fee = net, percentage = reward / spend or deposit threshold; ⛔ no sums, ⛔ no arbitrary differences), each clause checked only against the entries it names, dates are start / end / seen / source / change dates of those entries, a date next to 'deadline' is the entry's end date, referral codes appear in the source, no links or relative times, not-yet-started offers can't be described as available now, per-field and total length caps; each conflicting claim checked against that entry's text and change history"
+fallback = "Both tiers invalid / failing -> no model overview stored; Elsa keeps reading the code-assembled overview (kb.render_summary); the batch records page_tries, stops at [node_page] max_tries and retries only when entries change; if entries change / expire after storing (hash mismatch at read time) it also falls back to the code overview"
+
+[[use]]
+id = "deals-methods"
+file = "src/gideon/deals/mextract.py"
+code_part = "Deals methods / techniques library: taking raw deals_raw messages not yet mined for methods (newest first), numbering material 〔n〕 (same numbering as extract, each with chat time), cloud_safe redaction before cloud (redact_members for WeChat group member names once connected), pre-filtering messages that mention no method-catalog topic / channel words without calling the model, giving it the catalog and existing methods of related nodes, checking output (mextract.check), converting to MethodKB.put arguments (sources = every mentioning / feedback message with link + time + quote), progress in deals_method_raw (extracted / unknown / done), status derived from feedback by methods.derive, daily review (MethodKB.sweep) -- all code"
+agent_part = "[Order exception, same owner decision as deals-extract: deals content analysis skips Qwen and goes Codex (codex.default) -> Claude; method mining is the same kind of analysis] make_agent walks REVIEW_CHAIN (codex.default -> claude.default) skipping Qwen, tools=none (material read and numbered by code): synthesize several messages in a thread / group chat, recognize reusable methods being discussed (not time-limited offers), assign a catalog node, detect whether it is an existing method (same_as), write what it is / prerequisites / detailed steps / risks / gains, each field citing material numbers, and mark per message who reported it working / dead / cut / account closed / blacklisted (with verbatim quotes)"
+why_not_code = "Which method a group chat or reply discusses, what jargon (MS / GC / cycling / cash-out / BL'd / cut) means operationally, whether later replies overturn or add, how to classify 'worked again yesterday' / 'doesn't work anymore' / 'account closed', how to turn slang into followable steps, and whether it is an existing method all require context; no enumerable rules"
+output_check = "mextract.check validates each tier (failure reasons fed back, then next tier): keys present, methods <= 3, node in the methods catalog, same_as among provided existing methods and in the same node, no duplicates; every filled field (incl. steps) cites existing material numbers, amounts with units / dates / URLs appear in the cited material (extract.text_problem); mentions / feedback cite existing numbers, verdict in works/dead/cut/ban/blacklist, quotes 4-120 chars appearing verbatim (NFKC, whitespace removed) in the named message; at least one source conversation"
+fallback = "Both tiers invalid / failing -> the raw message is recorded failed (tries + 1) and retried next round, at deals_methods.toml [extract] max_tries recorded gave_up with a log line, ⛔ never stores code-guessed methods; Elsa's methods queries keep using only what is in the library (status derived by code from source conversations)"
+[[use]]
+id = "feishu-model-turn"
+file = "services/feishu_bot/modelturn.py"
+code_part = "Verify sender, thread, version and confirmation, and execute actions only through existing controlled entry points"
+agent_part = "Choose internal actions and their order from Alex's message and the thread context"
+why_not_code = "A negation in one sentence may apply to a single photo only; keywords cannot reliably resolve the action order of the whole sentence"
+output_check = "Check the action allowlist, order, current target and authorization in his words; report a result only after a real receipt"
+fallback = "When the model chain is unavailable, restore the registered simplified handling and say so in the Feishu reply"
+
+[[use]]
+id = "mistakebook-audit"
+file = "src/gideon/agents/mistakebook.py"
+code_part = "Sampling 10-15 online Qwen4 positive samples from the last 7 days not yet blind-reviewed out of samples.jsonl (already force-redacted locally and re-verified), permanently capping the reasoning tier at high, validating the blind-review JSON verdict enum, and persisting blind_audit samples and the audited.json dedupe watermark are all deterministic code"
+agent_part = "[Order exception: offline blind review (same convention as dev-review's strong-model review)] via REVIEW_CHAIN (Codex -> Claude, through the model_accounts pool with claude_effort/codex_effort permanently capped at high), review redacted Qwen4 online conversation traces offline, judge whether answers are factually wrong / fabricated / off-topic / missing steps, and output verdict (ok/wrong), reason and better_answer"
+why_not_code = "Qwen4 answers that passed online but are semantically wrong, off-topic or miss implicit needs are an open semantic-quality judgment; no fixed keywords or deterministic regexes can enumerate them"
+output_check = "expect=json with verdict; code re-checks verdict is in the closed ok/wrong enum; invalid output or call failure is recorded as failed and not written to audited.json"
+fallback = "Both cloud tiers fail or output is invalid -> only counted as failed in the report; no fabricated verdict, nothing written to the mistake book, not marked reviewed; retried by the next scheduled run"
+
+[[use]]
+id = "muse-popup"
+file = "src/gideon/connectors/musepopup.py"
+code_part = "After musechat._ready launches Meta AI it checks for the chat input; if absent and not a login page / approval sheet / photo picker, the program tier first looks among Meta AI's own buttons for an exact 'Later / Not now / Maybe later / Skip / Close' and taps it, then re-reads; the safe-button list (excluding enable-feature / chat / voice / authorize / send / pay / delete / login buttons and chat-page controls) is filtered by code in musepopup.candidates"
+agent_part = "When the program tier can't recognize it, tier by tier (Qwen -> Codex -> agy -> Claude, each with chain=(that tier,)) the non-chat-bubble text on screen + the code-filtered safe buttons (numbered) are given to the model to pick the button meaning decline / later, or reply none"
+why_not_code = "Meta AI's feature-intro / onboarding popup copy and button labels change with versions; hard-coded labels only match the ones already seen; recognizing which label means 'decline' in new copy is a semantic judgment"
+output_check = "expect=json with action; check_choice accepts only tap + a number from the safe list, or none; after the tap _settle must read back hatch-chat-view + the input box to count as fixed; otherwise the next tier (each tier taps at most once)"
+fallback = "No tier fixes it or all are unavailable -> as before, Alex is told via muse.down with the popup title text, buttons, each tier's result and a screenshot; the message is not sent (failed)"
+
+[[use]]
+id = "mycity-watch"
+file = "services/mycity/watch.py"
+code_part = "MyCity community-class monitoring is all code: login (login.py, ForgeRock callbacks filled by type), reading the Hotmail verification code (otpmail.py), strict key-by-key parsing of the myactivities API into courses (courses.parse; one unrecognized item = ParseError for the whole payload), snapshot diffs by course number (courses.changes), calendar reconciliation planning and execution (courses.follow_ops / watch.reconcile), three-part push text (course_message); when the API adds a wrapper layer, watch.unwrap unwraps it in code (only a single course list accepted); only when unwrapping fails and courses.parse still raises ParseError (API redesign) does _courses call agent_read_real, once per raw payload (agent_seen records hashes); before sending, watch.redact removes names / contact details / child-related keys, replaces family names (actors.toml + the previous snapshot) with 'the child', masks emails, then scrub_for_cloud"
+agent_part = "run_agent(name=mycity-watch, expect=json, tools=none, background tier, default chain Qwen -> Codex -> Claude, Qwen tier with default consults): read the redesigned 'my courses' API JSON (truncated to 30000 chars), find classes from today onward, return only {\"courses\": [{no, name, weekday, start, end, first, last, venue}]}; the result is only used to tell Alex via Elsa 'the format changed, AI read it first', ⛔ never used to write / delete calendar entries"
+why_not_code = "After an API redesign the new keys and structure are unknown in advance and the old parser can't read them; letting Alex still know the same day which classes Mia is registered in requires reading arbitrary new JSON; no enumerable rules (a stopgap until the parser is fixed)"
+output_check = "agent_lines checks each class: course number is a 4-12 digit string, start time HH:MM, first class YYYY-MM-DD, all three within the same 1500-char window around the course number in the source (⛔ no stitching fields of two classes), end / last / venue / name omitted if not in that window, classes whose last session is before today not listed, mismatched classes dropped; nothing valid = not read; max 10 classes, 80 chars per field; the calendar is not touched this round (only one explanatory push + the system bot reports the format change)"
+fallback = "All agent tiers fail / invalid output -> the push still goes out, saying the agent couldn't read the classes either, and the system bot reports that the course data format changed and calendar follow-up is paused; calendar and snapshot unchanged, reconciliation resumes next round once courses.parse is fixed"
+
+[[use]]
+id = "doctor"
+file = "src/gideon/doctor/run.py"
+code_part = "Triggering is all code: trigger.classify picks cases by wording rules (swearing / strong 'that's wrong' / didn't do as asked / repeating the request = strong; doubt / correction / confusion / rephrased re-ask = weak); process reads the thread, finds the bot reply being complained about (none = no intervention), waits for the bot to finish replying, dedupes by thread + reply, per-thread cap, daily cloud cap (store.cloud_cases_on counts the ledger by local date); read-only capabilities run via the executor as Alex (_do_reads); filing backlog items (file_backlog: kind=bug, auto, linked feature card, notes with a doctor-case marker; an open item for the same issue only gets a note; queue_add by severity to the front / end / not queued), replying in the original thread with read-back (reply) and reply text (render) are all code"
+agent_part = "Two steps: (1) weak signals first ask local Qwen (JUDGE_CHAIN=qwen, consults=0) whether the message expresses dissatisfaction with the previous reply (binary JSON); (2) cloud chain CHAIN=codex (tier codex.doctor gpt-6.2-sol high) -> agy (agy.doctor gemini-4-neon-high) -> claude (claude.doctor opus-5-5 high) reads the words, the thread, that turn's capability calls / reasoning tier, and writes a mitigation answer, root-cause category, severity, item title, what to fix, feature card, existing item id, and reads when live data is needed"
+why_not_code = "Whether a weak signal expresses dissatisfaction requires reading tone and context ('why' may just be curiosity); a mitigation answer must understand Alex's real question; root causes (off-topic / no reasoning / didn't follow instructions / capability bug / bad data) need semantic comparison of his words and the reply; no enumerable rules"
+output_check = "Review accepts only the unhappy field; cloud output goes through problems(): non-empty answer, ⛔ no asking Alex for material (exhaust.pushes_back), passes plainout.answer_problem Q&A format; cause / severity only enums; title / analysis / fix non-empty; at least one evidence item appearing verbatim in the provided material (words / thread / that turn's record / lookup results); card only real feature-card ids, existing only real open item ids; reply_ok trusted only if the bot already replied after that message; invalid output is fed back for another round, at most MAX_CALLS per case"
+fallback = "No review result on any tier -> treated as unhappy (prefer false positives); all cloud tiers fail or stay invalid -> the case is marked retry for the next scheduled run, failed after MAX_TRIES, nothing is sent (Elsa's own turn already replied), visible in doctor list; the chain order was set by the owner (codex-sol 6.2 high -> neon 4 high -> opus 5.5 high), skipping Qwen"

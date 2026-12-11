@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# gideon-dev — runs via bin/gideon-python (repo .venv, version pinned in .python-version); no pip install needed.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+if [ "${1:-}" = "hook" ] && [ "${2:-}" = "calib-gate" ]; then
+  rc=0
+  "$ROOT/bin/gideon-python" -m gideon.dev.cli "$@" || rc=$?
+  [ "$rc" -eq 0 ] && exit 0
+  exit 2
+fi
+exec "$ROOT/bin/gideon-python" -m gideon.dev.cli "$@"

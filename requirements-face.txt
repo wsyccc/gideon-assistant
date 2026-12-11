@@ -1,0 +1,6 @@
+# Dependencies for the dedicated face-inference venv (installed by `bin/gideon-face-venv ensure`; never into the repo .venv).
+# Why a separate interpreter: onnxruntime has no Python 3.15 wheel, so face inference is an approved exception to runtime.venv-only.
+numpy==2.5.4
+onnxruntime==1.31.1
+opencv-python-headless==5.0.0.93
+insightface==2.1

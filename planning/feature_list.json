@@ -1,0 +1,194 @@
+{
+  "schema_version": 2,
+  "project": "gideon",
+  "status": "implementing",
+  "current_feature": "PA-002",
+  "features": [
+    {
+      "id": "PA-000",
+      "name": "gideon-dev development foundation (runtime / rules / doc layering / placement / multi-agent)",
+      "status": "in_progress",
+      "depends_on": [],
+      "end_to_end_requires_friday": false,
+      "done_criteria": [
+        "pyenv + Python 3.15 + in-repo .venv (with pytest) on all three machines; single entry point bin/gideon-python",
+        "One rule per file + write gate (shared entry for Claude / Codex), verified blocking and allowing in a real session",
+        "AGENTS.md / REVIEW_GUIDE.md / docs/dev layering, locked by size tests",
+        "Hard block on capability runs_on + config/services.toml + deploy apply/check",
+        "Network seal for tests"
+      ],
+      "evidence": [
+        "3.15.0 installed on Mac / Rusty / server; Mac .venv 174 passed",
+        "Real claude -p session: write without reading rules was blocked, allowed after `rules read` as instructed",
+        "Verified on server: the domain-dev gate checks entry ownership of external registries and linked aliases against the actual files",
+        "Verified on server with an isolated PM2: deploy deletes only processes whose name matches exactly",
+        "Verified on server: the domain-dev gate blocks cross-domain handlers and verify entries in capability registration via feature cards"
+      ],
+      "remaining": "SSH authorization from server to HA (pending owner); Friday machine setup"
+    },
+    {
+      "id": "PA-001",
+      "name": "Assistant dev entry point, separate private repo and personal profile",
+      "status": "in_progress",
+      "depends_on": [],
+      "end_to_end_requires_friday": false,
+      "done_criteria": [
+        "Fixed cwd and project identity for the personal project",
+        "Separate role adapters and capability list; unsupported hooks never pose as hard gates",
+        "New ideas and implementation progress resumable across sessions",
+        "Work context and credentials never leak into the personal entry point automatically",
+        "Dev repo separate from the release runtime directory; private Git remote declared and verified"
+      ],
+      "evidence": [
+        "Separate private repo your-github/Gideon with AGENTS.md / CLAUDE.md dev entry point",
+        "config/experts.toml generates .claude/agents/gideon-*.md + drift test",
+        ".claude/settings.json hooks: session-context / pre-bash (blocks --no-verify) / post-edit (auto-regenerate)",
+        "githooks/pre-push full test suite + bin/bootstrap",
+        "gideon-dev relay rate-limit babysitter resumes sessions",
+        "Real claude -p session in the repo: SessionStart hook injection works (the model answered the enabled capability count from the injection)"
+      ],
+      "remaining": "Left: separate runtime directory and release on Friday (waiting for Friday)"
+    },
+    {
+      "id": "PA-002",
+      "name": "Personal session archive, search and restore",
+      "status": "in_progress",
+      "depends_on": [
+        "PA-001"
+      ],
+      "end_to_end_requires_friday": false,
+      "done_criteria": [
+        "Real sessions synced incrementally to transcripts/personal; work and unknown-ownership sessions are not indexed",
+        "Full manifest with SHA256 verification; catch-up after network loss and abnormal exit",
+        "Raw sessions and summaries layered; restore drill states runtime limits explicitly",
+        "Historical mixed sessions only produce a candidate list; no data reclamation in phase one"
+      ],
+      "evidence": [
+        "gideon-dev sessions sync/find/install-launchd; ownership by cwd, watermark recorded only when SHA256 matches, source never deleted",
+        "A real session archived to nas:~/transcripts/personal/claude/mac/..., SHA256 identical on both ends",
+        "MacBook launchd every 15 minutes, first run exit 0"
+      ],
+      "remaining": "Full-text search, restore, Friday/Rusty install, live drill of offline catch-up"
+    },
+    {
+      "id": "PA-003",
+      "name": "Deterministic capability execution core",
+      "status": "in_progress",
+      "depends_on": [
+        "PA-001"
+      ],
+      "end_to_end_requires_friday": false,
+      "done_criteria": [
+        "Typed Intent, capability registry, policy and necessary clarification",
+        "Real identity binding, resource versions, idempotency and mutual exclusion",
+        "Read-back after write; business and archive state kept separate",
+        "Registry generates CLI / agent tool descriptions and checks they agree"
+      ],
+      "evidence": [
+        "src/gideon/core: parameter validation, principal->actor, idempotent request_id, write-capability lock and read-back, no re-run on unknown, re-classification of running records left by crashes",
+        "SQLite receipt store (~/.local/state/gideon/gideon.db)",
+        "bin/gideon caps/run/receipts",
+        "Feishu: the model picks an action first, writes bind to a read-back preview or confirmed target; three isolated replays each for Elsa and system notifications passed on server"
+      ],
+      "remaining": "Left: PG (gideon schema in the personal DB) implementing the same Store interface; node jobs (gideon node run)"
+    },
+    {
+      "id": "PA-004",
+      "name": "Friday Qwen gideon and voice entry point",
+      "status": "in_progress",
+      "depends_on": [
+        "PA-002",
+        "PA-003"
+      ],
+      "end_to_end_requires_friday": true,
+      "done_criteria": [
+        "Actual model and engine profile defined, real Chinese-language evaluation passed",
+        "The daily model holds no raw SSH or admin tokens",
+        "Identity, timeout, no-capability, retry and clarification return real results",
+        "Siri / HA dictation and TTS tested on device; in-car output limits recorded honestly"
+      ],
+      "evidence": [
+        "Gateway skeleton: tools generated from the registry (enabled only), OpenAI-compatible client, speaker from the authenticated principal, write request_id = message id + params hash, 4-round cap; 8 fake-LLM tests",
+        "Design doc docs/design/gateway.md",
+        "bin/gideon say: candidate experts from the capability catalog search, run_agent (Qwen->Codex->Claude) picks one candidate and dispatches a real session (same as bin/gideon-dev ask), or replies directly when none fits; live runs covered dispatch success / dispatch to another expert / direct reply, all with real read-backs (see docs/design/say.md)"
+      ],
+      "remaining": "Qwen service and gateway.toml on Friday; real Chinese-language evaluation; gideon-api (HA -> Friday entry); repoint the Siri shortcut; bin/gideon say is CLI-only so far"
+    },
+    {
+      "id": "PA-005",
+      "name": "Family calendar end-to-end updates",
+      "status": "in_progress",
+      "depends_on": [
+        "PA-003",
+        "PA-004"
+      ],
+      "end_to_end_requires_friday": true,
+      "done_criteria": [
+        "Keep the existing iCloud calendars, muting and sharing; do not restore the old Google calendar",
+        "speaker / subject / executor / creator kept separate",
+        "Single / future / whole-series edits with correct EXDATE / ETag handling",
+        "Reminders that currently go only to the owner upgraded to owner-of-task routing with no duplicates"
+      ],
+      "evidence": [
+        "calendar.create_event / cancel_occurrence / move_occurrence / update_series implemented (disabled): CalDAV runs via HA so the password never leaves HA; UID derived from request_id + If-None-Match; edits use If-Match ETag; read-back verification; no VALARM",
+        "Live read-only run: REPORT on 10 resources; cancel/reschedule ICS drill over 22 recurring occurrences in the next 7 days all correct, zero writes",
+        "update_series: 13 offline tests (split + new series, new-series DTSTART keeps TZID instead of baking UTC, refuses to guess when the original RRULE has UNTIL/COUNT, second-step failure recorded as unknown, idempotent replay); fixes a timezone-baking issue, pending live acceptance with the owner present",
+        "Design doc and acceptance steps: docs/design/calendar-write.md"
+      ],
+      "remaining": "Enable after live acceptance with the owner present (including applying update_series to the affected real series); natural-language parsing (waiting for Qwen); owner-of-task reminder routing"
+    },
+    {
+      "id": "PA-006",
+      "name": "Domain experts and household service capabilities",
+      "status": "in_progress",
+      "depends_on": [
+        "PA-002",
+        "PA-003"
+      ],
+      "end_to_end_requires_friday": false,
+      "done_criteria": [
+        "Read-only health checks for HA / NAS / Ubuntu with verifiable knowledge sources",
+        "Prefer mature existing integrations; record version and maintenance evidence for community solutions",
+        "ChargePoint move-the-car reminders based on real sessions and pricing rules",
+        "Write actions (service update / restore / delete) each get a configured policy and a live rollback"
+      ],
+      "evidence": [
+        "nas.health: RAID / volumes / load / PG port, distinguishing the NAS system partition's 16 slots; tested live",
+        "ubuntu.containers: read-only docker ps, missing / unhealthy resident containers / leftover stopped containers; tested live",
+        "deals-watch verified on server: three push modes recover interrupted batches from executor receipts",
+        "deals-watch isolated test on server: failed trending posts re-queued and failed-receipt recovery both persist at most 50 posts",
+        "Executor check on server: public pickup point for idle listings passes, ordinary outbound of a deal address is blocked",
+        "Isolated Elsa replay on server: wrong conclusions about expired offers are blocked, code-generated valid-count conclusions pass; production Feishu service redeployed",
+        "Isolated Elsa replay on server: drill-down steps for expired offers are exempt only in their original position; moving them into suggestions or adding text to the original is rejected; code answers pass",
+        "Isolated Elsa replay on server: claims about reverse contracts and annual fees are blocked; code answers pass and keep deadlines and source links"
+      ],
+      "remaining": "Hyper Backup task status (needs a DSM API account), ChargePoint, Tesla, Nest / lighting, scheduled inspection summary"
+    },
+    {
+      "id": "PA-007",
+      "name": "gideon-android and integration with the existing check-in services",
+      "status": "in_progress",
+      "depends_on": [
+        "PA-001",
+        "PA-003"
+      ],
+      "end_to_end_requires_friday": false,
+      "preparation_status": "read_only_inventory_completed",
+      "design": "docs/android-automation-design.md",
+      "implementation": "docs/implementation-plan.md",
+      "done_criteria": [
+        "Read-only adapter for the existing Rusty service with explicit state source and observation time; no new check-in schedules",
+        "Write capabilities enabled only after device-level locking, per-stage idempotency, gate claim recovery and result read-back are verified",
+        "Reuse and version the existing autocheckin code with credentials and state external; keep the original service until cut-over acceptance",
+        "Compatibility verified for isolating the model supervisor's dev-harness tool dependencies; existing failover not removed directly",
+        "Code path and optional Friday host migration reconciled and accepted separately; rollback never restores stale business state",
+        "Uploaded / pending review / approved / reward credited recorded separately; never re-run a whole flow when business state is unknown"
+      ],
+      "evidence": [
+        "evidence/android-service.json",
+        "android.checkin_status read-only adapter (Rusty state file + log notify markers + launchd + phone power), tested live"
+      ],
+      "remaining": "Left C-F: gate reservation claim order, device-level locking, moving code into the repo"
+    }
+  ]
+}

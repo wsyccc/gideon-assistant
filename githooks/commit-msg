@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Gideon commit-msg: code changes need tests, behavior changes need updated docs (src/gideon/dev/commitgate.py). Never --no-verify.
+set -euo pipefail
+ROOT="$(git rev-parse --show-toplevel)"
+PYTHONPATH="$ROOT/src" "$ROOT/bin/gideon-python" -c 'import sys; from pathlib import Path; from gideon.dev import commitgate as G; sys.exit(G.check(Path(sys.argv[1]), Path(sys.argv[2])))' "$ROOT" "$1"

@@ -1,0 +1,41 @@
+{
+  "host": "0.0.0.0",
+  "port": 8443,
+  "log_level": "info",
+  "json_log_enable": true,
+  "namespace": "tesla",
+  "reliable_ack": false,
+  "monitoring": {
+    "prometheus_metrics_port": 9090
+  },
+  "rate_limit": {
+    "enabled": true,
+    "message_interval_time": 30,
+    "message_limit": 1000
+  },
+  "records": {
+    "V": [
+      "mqtt"
+    ],
+    "connectivity": [
+      "mqtt"
+    ],
+    "alerts": [
+      "logger"
+    ],
+    "errors": [
+      "logger"
+    ]
+  },
+  "tls": {
+    "server_cert": "/etc/fleet-telemetry/certs/server.crt",
+    "server_key": "/etc/fleet-telemetry/certs/server.key"
+  },
+  "mqtt": {
+    "broker": "mosquitto:1883",
+    "client_id": "fleet-telemetry",
+    "topic_base": "tesla",
+    "qos": 1,
+    "retained": true
+  }
+}

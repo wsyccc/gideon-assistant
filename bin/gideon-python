@@ -1,0 +1,24 @@
+#!/usr/bin/env sh
+# The only interpreter entry point for Gideon: bin/gideon, bin/gideon-dev, pre-push and cron / launchd all go through here.
+# Order: GIDEON_PYTHON -> repo .venv. There is deliberately NO fallback to python3 on PATH: PATH versions differ per
+# machine (3.9 under non-interactive ssh on one host), and a fallback silently runs the wrong version. Unresolvable / wrong version -> exit 3 with a fix.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+WANT="$(cut -d. -f1,2 "$ROOT/.python-version")"
+PY="${GIDEON_PYTHON:-$ROOT/.venv/bin/python}"
+# A git worktree (created outside the repo by dispatch; .git is a file) has no .venv of its own -> use the main worktree's (same repo, same .python-version)
+if [ -z "${GIDEON_PYTHON:-}" ] && [ ! -x "$PY" ] && [ -f "$ROOT/.git" ]; then
+  COMMON="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+  if [ -n "$COMMON" ] && [ -x "$(dirname "$COMMON")/.venv/bin/python" ]; then
+    PY="$(dirname "$COMMON")/.venv/bin/python"
+  fi
+fi
+if [ ! -x "$PY" ]; then
+  echo "gideon-python: $PY not found. Fix: cd $ROOT && bin/gideon-venv ensure" >&2
+  exit 3
+fi
+GOT="$("$PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)"
+if [ "$GOT" != "$WANT" ]; then
+  echo "gideon-python: $PY is Python $GOT, this repo requires $WANT (.python-version). Fix: cd $ROOT && bin/gideon-venv ensure" >&2
+  exit 3
+fi
+exec "$PY" "$@"

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Gideon post-commit: clear just-committed paths from the claims ledger (src/gideon/dev/claims.py, the other half of the commit-hygiene gate).
+# A claim only means "whose uncommitted change is this"; without clearing, a later session committing the same file gets falsely blocked. Failure never affects the commit.
+ROOT="$(git rev-parse --show-toplevel)"
+PYTHONPATH="$ROOT/src" "$ROOT/bin/gideon-python" -c 'import sys; from pathlib import Path; from gideon.dev import claims as C; sys.exit(C.post_commit(Path(sys.argv[1])))' "$ROOT" </dev/null || true

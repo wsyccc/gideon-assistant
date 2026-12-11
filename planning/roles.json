@@ -1,0 +1,83 @@
+{
+  "schema_version": 2,
+  "status": "proposed_not_registered",
+  "enforcement_implemented": false,
+  "roles": [
+    {
+      "id": "assistant",
+      "name": "gideon",
+      "mode": "daily_gateway",
+      "responsibility": "Receive natural language, bind the authenticated identity, propose calls to existing capabilities, ask necessary clarifications and reply",
+      "host": "friday",
+      "model_profile": "qwen_private_gateway_pending_verification",
+      "shell_access": "none"
+    },
+    {
+      "id": "harness_dev",
+      "name": "gideon-dev",
+      "mode": "coding_session",
+      "responsibility": "Take new ideas, maintain the personal backlog, implement the core and connectors, verify and release",
+      "host": "mac_now_friday_later",
+      "model_profile": "coding_runtime_selected_at_launch",
+      "shell_access": "development_only"
+    },
+    {
+      "id": "ha",
+      "name": "gideon-ha",
+      "mode": "on_demand_specialist",
+      "responsibility": "HA integrations, entities, MQTT, automations, Nest, lighting, Tesla and ChargePoint home integration",
+      "host": "friday",
+      "model_profile": "on_demand_specialist",
+      "shell_access": "none"
+    },
+    {
+      "id": "synology",
+      "name": "gideon-nas",
+      "mode": "on_demand_specialist",
+      "responsibility": "DSM, volumes, shares, Drive, media, backups and the existing PG service",
+      "host": "friday",
+      "model_profile": "on_demand_specialist",
+      "shell_access": "none"
+    },
+    {
+      "id": "ubuntu_services",
+      "name": "gideon-ubuntu",
+      "mode": "on_demand_specialist",
+      "responsibility": "Containers, reverse proxy, app services, logs and update/rollback on Ubuntu4 and server6",
+      "host": "friday",
+      "model_profile": "on_demand_specialist",
+      "shell_access": "none"
+    },
+    {
+      "id": "calendar",
+      "name": "gideon-calendar",
+      "mode": "on_demand_specialist",
+      "responsibility": "iCloud events, classes, holidays, leave, pickup owner, departure prep and voice reminders",
+      "host": "friday",
+      "model_profile": "on_demand_specialist",
+      "shell_access": "none"
+    },
+    {
+      "id": "hosts_network",
+      "name": "gideon-hosts",
+      "mode": "on_demand_specialist",
+      "responsibility": "Machine capabilities, resources, SSH paths, network, Unraid and VM dependencies, background processes",
+      "host": "friday",
+      "model_profile": "on_demand_specialist",
+      "shell_access": "none"
+    },
+    {
+      "id": "android",
+      "name": "gideon-android",
+      "mode": "on_demand_specialist",
+      "responsibility": "Android devices, ADB, app automation, check-in app automation, screenshot evidence and failure recovery; gideon-dev implements the code",
+      "host": "friday_later_mac_now",
+      "execution_host": "rusty_existing_service",
+      "model_profile": "on_demand_specialist",
+      "shell_access": "none",
+      "initial_capabilities": "read_only_legacy_adapter_planned",
+      "existing_service_deployed": true,
+      "new_harness_integration_deployed": false
+    }
+  ]
+}

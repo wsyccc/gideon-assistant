@@ -1,0 +1,300 @@
+# Deals knowledge base: offer catalog (index). Design doc docs/design/deals-kb.md; read by src/gideon/deals/catalog.py.
+#
+# Design decision: both knowledge bases have an index, and Elsa must not free-search the store; the expert designs the
+# catalog and registers it here (changes go through a commit so they leave a record).
+# Two levels: [[category]] -> [[category.node]]; node id = <category id>/<node id> (lowercase letters, digits, hyphens).
+#   Every category must have a node with id = "other" (for items that fit no specific node); checked at load time.
+#   aliases: a question containing one of these routes to that node / category (English whole-word, case-insensitive;
+#   Chinese as substring).
+#   stale_days: an offer without an end date that has no new corroborating source for this many days becomes stale
+#   (no longer answered as a valid offer).
+#   Before deleting a node or changing its id, move its items out (deals-kb sweep alerts on nodes missing from the catalog).
+#   Category / node titles and aliases are shown to / typed by the family, so they stay Chinese by design.
+# [gate] keywords: a question matching these (or a merchant name together with a word of the same category) is a deals
+# question; the answer must come only from the knowledge base and pass the exit gate (src/gideon/deals/gate.py).
+# Word lists for "the source says it ended / was cut" (-> expired) and "may not work" (YMMV, -> annotate only), plus
+# negation handling, live in src/gideon/deals/kb.py (ENDED_RE / YMMV_RE).
+
+# Word lists below are matched against family questions (Chinese by design).
+[gate]
+# Only words that clearly signal a deals question. A merchant or category word alone (Rogers, 酒店 hotel, 旅行 travel) does not count
+# ("Rogers 账单" bill / "旅行订酒店" book a hotel are not deals questions); a merchant plus a same-category word
+# ("Rogers 手机套餐" phone plan) does.
+# Too broad and everyday questions get pulled into the exit gate and answered from the knowledge base.
+keywords = ["撸毛", "羊毛", "offer", "offers", "优惠", "特价", "开卡奖励", "开户奖励", "开卡", "返现", "返利", "cashback", "cash back",
+            "promo", "promotion", "deal", "deals", "推荐码", "referral", "welcome bonus", "sign-up bonus", "signup bonus", "携号转网",
+            "新户奖励", "新客奖励", "新用户奖励"]
+# reward_words: count as a deals question only together with a merchant name (node aliases). Rationale: "Amex 新户奖励多少" (how big
+# is the Amex new-customer bonus) matches neither the keywords above nor a category word and would otherwise bypass the knowledge base and exit gate.
+# Alone, or only with a category word, they do not count ("Mia 得了什么奖励" what award did Mia get,
+# "我在酒店捡到一张礼卡" I found a gift card at the hotel).
+# Do not add single characters ("送" give would pull in "Amazon 送货" delivery) or "首年"
+# first year ("Amex 首年年费哪天扣", when is the first-year fee charged, is a billing question).
+reward_words = ["奖励", "奖金", "新户", "新客", "新用户", "新人", "bonus", "礼卡", "赠送", "白送", "免费送", "优惠码", "优惠券",
+                "折扣码", "coupon", "红包", "返点", "积分奖励", "里程奖励"]
+# personal_words: with merchant + reward word, these mean the question is about the user's own account / bill
+# ("我的 Amex 奖励积分什么时候到账" = when do my Amex points post) and must not be treated as a deals question.
+# Only applies to the "merchant / category + reward word" path; a keywords hit ("开卡奖励" card sign-up bonus) still counts.
+personal_words = ["我的", "我账户", "账户里", "账单", "扣款", "扣的", "扣了", "余额", "还款", "到账了吗", "年费是哪天", "对账"]
+
+# Extraction pipeline (docs/design/deals-extract.md; code services/deals_kb/ingest.py + src/gideon/deals/extract.py):
+# raw messages from each source are stored on the NAS in deals_raw -> Codex -> Claude extract offers (code verifies
+# provenance) -> missing facts filled from links in the post / web search -> KB.put. Silent ingest, never pushed.
+[extract]
+max_per_run = 3            # max items sent to the model per round (every 30 min): Codex xhigh takes 1–3 min each and quota is limited; backlog carries over
+max_tries = 3              # max rounds per item before gave_up (logged)
+# deals.toml sources with kind = discourse_heat: threads deals-watch judges as heating up go to the inbox; here the
+# first post + latest 25 replies are read and extracted
+heat_sources = ["uscardforum-wanka"]
+# deals.toml sources with kind = feed whose feed carries the full first post (including sources no longer pushed):
+# ingested only if the title matches "the source's own keywords + keywords below"
+feed_sources = ["rfd-hotdeals"]
+# deals.toml sources with kind = hotmail and judge = true: mails the model judged to be offers (with content) go to the
+# inbox and are stored and extracted here (links in mail are replaced with 〔链接〕 "link"; enrichment uses web search only and
+# never follows unsubscribe / tracking links)
+mail_sources = []            # none registered in the public config
+# Site-wide hot threads are mostly product deals (not catalog offers); only ingest card / account sign-up, cashback and
+# points offers. English whole-word case-insensitive, Chinese substring (same as deals-watch).
+keywords = ["credit card", "welcome bonus", "sign up bonus", "sign-up bonus", "signup bonus", "referral", "cashback", "cash back",
+            "Amex", "American Express", "TD", "RBC", "CIBC", "BMO", "Scotiabank", "Scotia", "Tangerine", "Simplii", "EQ Bank",
+            "ExampleBroker", "Rakuten", "Aeroplan", "Marriott", "Bonvoy", "Hilton", "chequing", "savings account", "GIC",
+            "PC Optimum", "Scene+", "Air Miles", "points"]
+
+# Node summaries are synthesized by a model (docs/design/deals-node-page.md; code src/gideon/deals/nodepage.py): at the
+# end of each deals-kb-ingest round, nodes whose items changed get a one-page write-up from Codex -> Claude (grouped
+# methods / payoff / how-to / risks / conflicting reports); it lands in deals_node.page only after code checks pass.
+# On rejection / failure the code-generated summary is used. Ops: bin/gideon-python services/deals_kb/kbctl.py summarize [--node N] [--force] [--dry-run]
+[node_page]
+max_per_run = 2            # max nodes rewritten per round (Codex xhigh 1–3 min each, shares quota with extraction); 0 = disabled
+max_tries = 2              # max attempts for the same item set (not written / failed checks); after that the code summary is used until items change
+
+[[category]]
+id = "telecom"
+title = "电信"
+stale_days = 30
+aliases = ["电信", "运营商", "手机套餐", "套餐", "携号转网", "转网", "iphone", "苹果手机", "port-in", "byod", "phone plan", "data plan"]
+
+[[category.node]]
+id = "rogers"
+title = "Rogers"
+aliases = ["rogers", "罗杰斯"]
+
+[[category.node]]
+id = "bell"
+title = "Bell"
+aliases = ["bell"]
+
+[[category.node]]
+id = "telus"
+title = "Telus"
+aliases = ["telus"]
+
+[[category.node]]
+id = "freedom"
+title = "Freedom Mobile"
+aliases = ["freedom", "freedom mobile"]
+
+[[category.node]]
+id = "fido"
+title = "Fido"
+aliases = ["fido"]
+
+[[category.node]]
+id = "koodo"
+title = "Koodo"
+aliases = ["koodo"]
+
+[[category.node]]
+id = "virgin"
+title = "Virgin Plus"
+aliases = ["virgin", "virgin plus"]
+
+[[category.node]]
+id = "public-mobile"
+title = "Public Mobile"
+aliases = ["public mobile"]
+
+[[category.node]]
+id = "fizz"
+title = "Fizz"
+aliases = ["fizz"]
+
+[[category.node]]
+id = "other"
+title = "其他运营商"
+aliases = ["chatr", "lucky mobile", "lucky", "videotron", "eastlink"]
+
+[[category]]
+id = "card-bonus"
+title = "信用卡开卡奖励"
+stale_days = 60
+aliases = ["信用卡", "开卡", "开卡奖励", "credit card", "sub", "welcome bonus", "首年免年费"]
+
+[[category.node]]
+id = "amex"
+title = "American Express"
+aliases = ["amex", "american express", "运通"]
+
+[[category.node]]
+id = "td"
+title = "TD"
+aliases = ["td"]
+
+[[category.node]]
+id = "rbc"
+title = "RBC"
+aliases = ["rbc"]
+
+[[category.node]]
+id = "cibc"
+title = "CIBC"
+aliases = ["cibc"]
+
+[[category.node]]
+id = "bmo"
+title = "BMO"
+aliases = ["bmo"]
+
+[[category.node]]
+id = "scotiabank"
+title = "Scotiabank"
+aliases = ["scotiabank", "scotia"]
+
+[[category.node]]
+id = "chase"
+title = "Chase"
+aliases = ["chase"]
+
+[[category.node]]
+id = "citi"
+title = "Citi"
+aliases = ["citi", "citibank"]
+
+[[category.node]]
+id = "capital-one"
+title = "Capital One"
+aliases = ["capital one", "c1"]
+
+[[category.node]]
+id = "other"
+title = "其他发卡行"
+aliases = ["national bank", "desjardins", "rogers bank", "pc financial", "neo", "tangerine", "simplii", "wells fargo", "us bank", "discover", "bilt"]
+
+[[category]]
+id = "bank-bonus"
+title = "银行开户奖励"
+stale_days = 60
+aliases = ["开户", "开户奖励", "银行账户", "支票账户", "储蓄账户", "chequing", "checking", "savings", "bank account"]
+
+[[category.node]]
+id = "td"
+title = "TD"
+aliases = ["td"]
+
+[[category.node]]
+id = "rbc"
+title = "RBC"
+aliases = ["rbc"]
+
+[[category.node]]
+id = "cibc"
+title = "CIBC"
+aliases = ["cibc"]
+
+[[category.node]]
+id = "bmo"
+title = "BMO"
+aliases = ["bmo"]
+
+[[category.node]]
+id = "scotiabank"
+title = "Scotiabank"
+aliases = ["scotiabank", "scotia"]
+
+[[category.node]]
+id = "tangerine"
+title = "Tangerine"
+aliases = ["tangerine"]
+
+[[category.node]]
+id = "simplii"
+title = "Simplii"
+aliases = ["simplii"]
+
+[[category.node]]
+id = "eq-bank"
+title = "EQ Bank"
+aliases = ["eq bank", "eq"]
+
+[[category.node]]
+id = "examplebroker"
+title = "ExampleBroker"
+aliases = ["examplebroker", "ws"]
+
+[[category.node]]
+id = "other"
+title = "其他银行"
+aliases = ["chase", "national bank", "desjardins", "alliant", "sofi"]
+
+[[category]]
+id = "cashback"
+title = "返利 / 购物"
+stale_days = 30
+aliases = ["返利", "返现", "购物", "cashback", "cash back", "礼品卡", "gift card", "黑五", "black friday"]
+
+[[category.node]]
+id = "rakuten"
+title = "Rakuten"
+aliases = ["rakuten"]
+
+[[category.node]]
+id = "costco"
+title = "Costco"
+aliases = ["costco"]
+
+[[category.node]]
+id = "amazon"
+title = "Amazon"
+aliases = ["amazon", "亚马逊"]
+
+# apple / bestbuy: merchant promos / gift-card events written back by the "want to buy X -> cheapest path" flow land here
+[[category.node]]
+id = "apple"
+title = "Apple 官网 / Apple 礼品卡"
+aliases = ["apple store", "苹果官网", "apple 礼品卡", "苹果礼品卡", "apple gift card", "apple gift cards"]
+
+[[category.node]]
+id = "bestbuy"
+title = "Best Buy"
+aliases = ["best buy", "bestbuy", "百思买"]
+
+[[category.node]]
+id = "other"
+title = "其他返利 / 购物"
+aliases = ["topcashback", "paypal", "walmart", "canadian tire", "dollarama", "shoppers"]
+
+[[category]]
+id = "travel"
+title = "旅行"
+stale_days = 60
+aliases = ["旅行", "机票", "酒店", "里程", "travel", "flight", "hotel", "airline", "points transfer", "转点"]
+
+[[category.node]]
+id = "aeroplan"
+title = "Aeroplan / Air Canada"
+aliases = ["aeroplan", "air canada", "加航"]
+
+[[category.node]]
+id = "marriott"
+title = "Marriott Bonvoy"
+aliases = ["marriott", "bonvoy", "万豪"]
+
+[[category.node]]
+id = "hilton"
+title = "Hilton Honors"
+aliases = ["hilton", "希尔顿"]
+
+[[category.node]]
+id = "other"
+title = "其他旅行"
+aliases = ["westjet", "hyatt", "ihg", "avion", "scene+"]

@@ -1,0 +1,101 @@
+# Per-room announcements (read by src/gideon/connectors/sayroom.py; spec: docs/design/say-room.md).
+# room -> presence sensors (any "on" = occupied) -> speaker. Empty speaker = no usable speaker in that room.
+# Design decision: the living room shares the kitchen HomePod; nobody present, or the occupied room has no
+# speaker -> all Google speakers in [fallback] play together.
+# Default Chinese voice = [voice] (Azure SSML, synthesized on HA by node/ha_say.py); only if Azure fails do we fall
+# back to HA's built-in tts.microsoft_say (no speaking style).
+max_chars = 200
+# Speakers not yet verified on hardware to actually play: the room mapping stays, but plan treats them as absent
+# (fallback). The HomePod cannot read back playback state; remove it from here once verified to restore it for the
+# living room / kitchen. Must never also appear in [fallback] (locked by a test).
+unverified_speakers = ["media_player.kitchen_homepod"]
+
+# Default Chinese voice (chosen by listening on the bedroom speaker): Xiaoxiao, "affectionate" style.
+# Change the voice here only. The secret is referenced by key name only (secret_key in HA /config/secrets.yaml);
+# the node script reads it on HA and it never leaves HA.
+[voice]
+name = "zh-CN-XiaoxiaoNeural"
+lang = "zh-CN"
+style = "affectionate"
+styledegree = 2
+pitch = "+6%"
+rate = "-8%"
+region = "westus"                          # Azure Speech resource (West US, F0 tier: 500k chars/month)
+secret_key = "microsoft_tts"
+output_format = "audio-24khz-96kbitrate-mono-mp3"
+dir = "/config/www/gideon_tts"             # HA /local/gideon_tts/ is unauthenticated and externally readable -> random filenames + delayed delete
+url_base = "http://10.0.1.252:8123/local/gideon_tts/"
+keep_files = 5                             # keep at most this many recent files
+delete_after_s = 300                       # delete this long after playback
+
+# Announcement tone is kept gentle (sayroom.sweeten runs over every ha.say_room text): harsh words softened,
+# exclamation marks dropped, and a sentence-final particle (哦 "oh") appended when missing. Deterministic replacements
+# only: never change meaning or lower urgency (立刻 / 立即 / 警告 = "right now" / "immediately" / "warning" are left alone).
+# The particle and replacement word lists below act on Chinese speech text (Chinese by design).
+[tone]
+particles = ["哦", "呀", "啦", "呢", "吧", "嘛", "哈", "喔", "噢", "嗯", "~", "～"]
+end_particle = "哦"
+[tone.replace]
+"赶紧" = "快"
+"赶快" = "快"
+"必须" = "要"
+"不许" = "不要"
+"不准" = "不要"
+
+# Room display names are what the family says/hears (Chinese by design).
+[[room]]
+id = "bedroom"
+name = "主卧"
+sensors = ["binary_sensor.bedroom_fp1_presence", "binary_sensor.bedroom_human_motion"]
+speaker = "media_player.bedroom"          # bedroom Google speaker group (bedroom_1 + bedroom_2)
+
+[[room]]
+id = "mia"
+name = "Mia房"
+sensors = ["binary_sensor.mia_room_human_motion"]
+speaker = "media_player.mia"
+
+[[room]]
+id = "master_bathroom"
+name = "主卫"
+sensors = ["binary_sensor.master_bathroom_human_motion"]
+speaker = "media_player.master_bathroom"
+
+[[room]]
+id = "kitchen"
+name = "厨房"
+sensors = ["binary_sensor.kitchen_human_motion"]
+speaker = "media_player.kitchen_homepod"
+
+[[room]]
+id = "living_room"
+name = "客厅"
+sensors = ["binary_sensor.livingroom_fp1_presence", "binary_sensor.living_room_human_motion"]
+speaker = "media_player.kitchen_homepod"
+
+[[room]]
+id = "working_room"
+name = "工作室"
+sensors = ["binary_sensor.working_room_human_motion"]
+speaker = ""                              # Echo cannot speak Mandarin TTS (see design doc); fallback until verified
+
+[[room]]
+id = "laundry"
+name = "洗衣房"
+sensors = ["binary_sensor.laundry_human_motion"]
+speaker = ""
+
+[[room]]
+id = "closet"
+name = "衣帽间"
+sensors = ["binary_sensor.closet_human_motion"]
+speaker = ""
+
+[[room]]
+id = "second_bathroom"
+name = "小卫"
+sensors = ["binary_sensor.second_bathroom_human_motion"]
+speaker = ""
+
+[fallback]
+speakers = ["media_player.bedroom", "media_player.mia", "media_player.master_bathroom"]

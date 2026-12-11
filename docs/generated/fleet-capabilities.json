@@ -1,0 +1,31 @@
+{
+  "machines": {
+    "mac": {
+      "capabilities": null,
+      "error": "",
+      "last_probe_attempt": null,
+      "last_probe_ok": null,
+      "last_seen": null,
+      "probed_from": null
+    },
+    "server": {
+      "capabilities": {
+        "adb": false,
+        "claude": true,
+        "codex": true,
+        "codex_hooks": "mixed:untrusted=2",
+        "initdb": true,
+        "psql": true,
+        "python": "Python 3.12.3",
+        "venv_detail": "venv 就绪:/home/alex/Personal/Gideon/.venv(Python 3.15.1)",
+        "venv_ok": true
+      },
+      "error": "",
+      "last_probe_attempt": "2026-11-01T22:47:45Z",
+      "last_probe_ok": true,
+      "last_seen": "2026-11-01T22:47:45Z",
+      "probed_from": "server"
+    }
+  },
+  "schema": 2
+}

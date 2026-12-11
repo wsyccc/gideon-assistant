@@ -1,0 +1,62 @@
+# Source registry for the deals expert (gideon-deals): scheduled read-only fetch -> dedupe (push only new) ->
+# keyword filter -> Elsa DM to Alex.
+# Sources with kind = "discourse_heat" are not pushed per new post; only threads that are heating up (many replies in
+# the last N hours) are pushed. Thresholds live in [source.heat].
+# Rules and limits live in code, services/deals_watch/watch.py (minimum interval, items per run, size cap, how many
+# failed rounds before a "site layout changed" alert); this file only registers sites and words.
+# Design doc: docs/design/deals.md. To add a site: add a [[source]], first run
+#   bin/gideon-python services/deals_watch/watch.py --source <id> --peek
+# to check the parsed items, then set enabled = true. kind = "feed" / "discourse_heat" are for public RSS / Atom that
+# needs no login. The code also supports logged-in read-only kinds (kind = "zsxq", "hotmail"; credentials only in the
+# secret store); none are configured in this public config. Other login-only sources (Xiaohongshu, WeChat groups)
+# each need their own approach (design doc, "Source approaches").
+
+[defaults]
+user_agent = "Mozilla/5.0 (X11; Linux x86_64) Gideon-deals/0.1 (personal read-only)"
+interval_min = 60          # minimum minutes between two fetches of the same site (code also enforces MIN_INTERVAL_MIN)
+
+# Global watch words: items from any source whose title / category matches are starred and sorted first. Sources with
+# match = "keywords" only push items matching these or the source's own keywords. English words match whole-word,
+# case-insensitive (Bell does not match Barbell); Chinese words match as substrings.
+# Items matching exclude are never pushed. The expert adds words when the owner provides them.
+[filter]
+keywords = []
+exclude = []
+
+[[source]]
+id = "uscardforum-wanka"
+title = "美卡论坛 · 玩卡"    # push title shown to the family: "US card forum · card play"
+# Design decision: for this forum only watch the "玩卡" (card play) category, and do not push new posts; push only threads with
+# many recent replies (heating up), each thread at most once.
+# Category RSS = /c/rewards/12.rss (includes sub-categories 信用卡 / 银行账户 = credit cards / bank accounts; ordered by post time, ~25 threads ≈ one
+# day; description carries "N 个帖子 - M 位参与者" = N posts - M participants). Threads older than a day roll out of the category RSS, so the
+# site-wide hot.rss / top.rss?period=daily are also read, keeping only threads in these categories.
+# /latest.json, /c/rewards/12/l/top.rss and /c/.../l/hot.rss are all blocked by a Cloudflare challenge (403).
+kind = "discourse_heat"
+url = "https://www.uscardforum.com/c/rewards/12.rss"
+extra_urls = ["https://www.uscardforum.com/hot.rss", "https://www.uscardforum.com/top.rss?period=daily"]
+categories = ["玩卡", "信用卡", "银行账户"]   # forum category names matched against feed content (Chinese by design)
+interval_min = 60          # cron fires at :07 and :37; 60 minutes ≈ one snapshot per hour
+enabled = true
+
+[source.heat]
+# Heating up = new posts in the last window_hours ≥ min_new_posts, OR new participants ≥ min_new_participants.
+# Reference measurements: the category gets ~25 threads a day, mostly 1–12 posts each; a hot thread reached
+# 73 posts / 53 participants in 8 hours.
+window_hours = 6
+min_new_posts = 20
+min_new_participants = 15
+
+[[source]]
+id = "rfd-hotdeals"
+title = "RedFlagDeals · Hot Deals"
+kind = "feed"
+url = "https://forums.redflagdeals.com/feed/forum/9"
+match = "keywords"         # high-volume site-wide feed: only push keyword matches
+# Categories of interest: Canadian carrier offers (plans, free / discounted iPhone on contract, port-in).
+keywords = ["Rogers", "Bell", "Telus", "Freedom Mobile", "Fido", "Koodo", "Virgin Plus", "Chatr", "Public Mobile",
+            "Lucky Mobile", "Fizz", "iPhone", "port-in", "BYOD"]
+interval_min = 30
+# Design decision: RFD and other forum sources are not pushed. The entry stays registered so the deals knowledge base
+# can ingest it silently.
+enabled = false

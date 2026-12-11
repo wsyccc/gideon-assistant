@@ -1,0 +1,40 @@
+# Registry of browser-automation call sites (rule workflow.api-before-browser). Order of preference: official API ->
+# the site's own JSON/GraphQL -> reading the page -> clicking the page. Every file using cdp.owned_tab / pg.evaluate /
+# pg.click registers one entry; scanner src/gideon/dev/browseruse.py, test tests/test_browser_uses.py. Fields: id, file,
+# api_checked (APIs checked), why_no_api (why they can't be used), followup (optional: backlog id that could move it to an API).
+
+[[use]]
+id = "klasso-watch"
+file = "services/klasso_watch/watch.py"
+api_checked = "Klasso has no public API; the site's own ss2_gql GraphQL responses are intercepted to read messages / attachments; posts come from api/person/parent/feed + multi-page posts api/item_v2 (ss2_gql has no feed query); parsing in klasso_api.py"
+why_no_api = "The login session exists only in the friday browser (⛔ no reading cookies to send requests ourselves), so a tab must navigate and let the page issue these requests; page text is read only when the post API fails; notifications and opened conversations are still read from the page"
+
+[[use]]
+id = "school-search"
+file = "src/gideon/connectors/school_search.py"
+api_checked = "Klasso has no public API; now read-only interception of the site's own API responses: api/person/parent/feed (posts), api/person/parent/notifications (notices), ss2_gql conversations / conversation (previews + the auto-opened full conversation); parsing in klasso_api.py"
+why_no_api = "The login session exists only in the friday browser (⛔ no reading cookies to send requests ourselves), so a tab still navigates and lets the page issue these requests; no innerText reads, no clicks"
+
+[[use]]
+id = "exs-watch"
+file = "services/exs_watch/watch.py"
+api_checked = "The EXS portal GraphQL (/graphql) is used directly, no page scraping; no public API"
+why_no_api = "GraphQL depends on the browser login cookie; owned_tab is used only to send requests with the session and detect expired logins"
+
+[[use]]
+id = "exs-portal-session"
+file = "services/exs_portal/session.py"
+api_checked = "The EXS portal has only a web login form + in-page GraphQL, no token / key-based login API"
+why_no_api = "Logging in requires filling the form and clicking the login button in the page to get the cookie; it cannot be done purely via API"
+
+[[use]]
+id = "fix-session-ego"
+file = "services/feishu_bot/egotool.py"
+api_checked = "The Lark developer console (card callback switches etc.) has open-platform admin APIs, but they need an app-admin token; the bot's app token lacks that permission"
+why_no_api = "The fix session has to click settings for Alex in the logged-in console; the session exists only in the dedicated browser on friday, with no usable API credentials"
+
+[[use]]
+id = "klasso-reply"
+file = "src/gideon/connectors/klasso_reply.py"
+api_checked = "Klasso has no public API; conversation / members / canReply / own id are all read by intercepting the site's ss2_gql responses (conversation / conversationsSearch / person), no innerText; the send mutation is undocumented"
+why_no_api = "The login session exists only in the friday browser (⛔ no reading cookies to send requests ourselves), and we don't build undocumented mutations; sending means typing the text into the conversation input, reading the input back, clicking Send, then reading back via the intercepted API"

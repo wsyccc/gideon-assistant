@@ -1,0 +1,22 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.venv/
+# Local state / secrets never enter the repo
+.local/
+secrets*.toml
+*.secret
+.DS_Store
+.rules-gate/
+# Check-in service runtime data (legacy layout fallback; the real runtime dir is ~/services/android-checkin, outside the repo)
+services/android_checkin/auto_checkin/state/
+services/android_checkin/auto_checkin/shots/
+services/android_checkin/auto_checkin/run.log
+services/android_checkin/auto_checkin/alex/claude_env.sh
+# The backlog source of truth is the gideon DB on the Synology; this is only each worktree's local cache
+planning/backlog/
+# The knowledge-card source of truth is the gideon DB on the Synology (like the backlog); this is only each worktree's local cache
+knowledge/

@@ -1,0 +1,380 @@
+# Notification category table: tier and destination of every notification category.
+# All pushes to Alex go only through the executor capability notify.owner_push (request_id, 24h dedup, receipt);
+# callers only state a category. Switching outlets = change [channel].mode below; callers stay untouched.
+#   mode = "bark"   : tier maps to a Bark level pushed to Alex's phone;
+#   mode = "feishu" : sent per category feishu_to / thread; categories with also_bark=true also go to Bark.
+
+[channel]
+mode = "feishu"
+
+# Two Lark bots (same tenant):
+#   system = "Gideon System" (cli_example01), send-only, system alerts, Alex only;
+#   elsa   = the conversational bot (Elsa), chat and child-related messages, Alex + Sam.
+# open_id is per-app: Elsa's Alex / Sam ids live in actors.toml; the system bot's Alex id is set below (empty = refuse, never guess).
+# group_chat_id: chat_id of the "Gideon" group under that bot (empty = group categories fall back to DMing Alex, result carries fallback=dm).
+[bot.system]
+app_id = "cli_example01"
+secret_name = "lark.gideon_sys.app_secret"
+alex_open_id = ""
+alex_union_id = "on_example01"   # shared across apps; preferred over open_id
+group_chat_id = ""
+
+[bot.elsa]
+app_id = "cli_example02"
+secret_name = "lark.gideon.app_secret"
+group_chat_id = ""
+
+# tier -> Bark level (passive = silent / active = normal / timeSensitive = urgent)
+[tier.urgent]
+bark_level = "timeSensitive"
+[tier.daily]
+bark_level = "active"
+[tier.ops]
+bark_level = "passive"
+
+# kind (required): life = everyday reminders (charging, check-in success, marketplace, school, child email...) -> bot = "elsa";
+#   system = security, Gideon software / service failures, vulnerabilities, dispatch -> bot = "system" (the default). A category without kind fails to load.
+# feishu_to: dm = DM Alex (urgent); group = per-thread topics in the "Gideon" group.
+# also_bark: also push to Bark in feishu mode. notify_sam: also send to Sam (default Alex only).
+# thread values are state keys and topic labels shown in Feishu ("运维" = ops; Chinese by design).
+[[category]]
+id = "checkin.failed"
+tier = "urgent"
+expert = "gideon-android"
+kind = "system"
+feishu_to = "dm"
+also_bark = true
+title = "Check-in failed / skipped / supervisor chain unavailable"
+evidence_paths = ["~/services/android-checkin/state", "~/services/android-checkin/shots"]
+
+[[category]]
+id = "phone.offline"
+tier = "urgent"
+expert = "gideon-android"
+kind = "system"
+feishu_to = "dm"
+also_bark = true
+title = "Check-in phone offline / unplugged / low battery"
+evidence_paths = ["~/services/android-checkin/state"]
+
+[[category]]
+id = "netsec.risk"
+tier = "urgent"
+expert = "gideon-hosts"
+kind = "system"
+feishu_to = "dm"
+also_bark = true
+title = "Confirmed real risk from network patrol"
+evidence_paths = ["~/services/home-network-monitor/latest.json", "~/services/home-network-monitor/cache", "~/services/home-network-monitor/reports"]
+
+[[category]]
+id = "mcpgw.alert"
+tier = "urgent"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "dm"
+bark_fallback = true    # used only when the one-tap kill card definitely did not go out: one Feishu DM; Bark only if nothing reached Feishu. No also_bark (would send twice)
+title = "Public MCP gateway alert (fallback when the one-tap kill card cannot be sent)"
+evidence_paths = ["~/.local/state/gideon/mcpgw/audit.jsonl"]
+
+[[category]]
+id = "mcpgw.alert.bark"
+tier = "urgent"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "dm"
+channel = "bark"        # card failed before sending = Feishu itself is unusable (secret / token / recipient): fall back to Bark only, do not touch Feishu again
+title = "Public MCP gateway alert (Bark fallback when Feishu is unusable)"
+evidence_paths = ["~/.local/state/gideon/mcpgw/audit.jsonl"]
+
+[[category]]
+id = "host.overheat"
+tier = "urgent"
+expert = "gideon-hosts"
+kind = "system"
+feishu_to = "dm"
+also_bark = true
+title = "Machine persistently overheating"
+evidence_paths = ["~/.local/state/gideon/health"]
+
+[[category]]
+id = "swscan.risk"
+tier = "urgent"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "dm"
+also_bark = true
+title = "Software scan found critical / high vulnerabilities (with paste-ready remediation commands)"
+evidence_paths = ["~/.local/state/gideon/swscan/fleet.json"]
+
+[[category]]
+id = "checkin.ok"
+tier = "daily"
+expert = "gideon-android"
+kind = "life"
+bot = "elsa"            # everyday reminders always go via Elsa
+feishu_to = "group"
+thread = "gideon-android"
+title = "Check-in succeeded"
+evidence_paths = ["~/services/android-checkin/state", "~/services/android-checkin/shots"]
+
+[[category]]
+id = "klasso"
+tier = "daily"
+expert = "gideon-calendar"
+kind = "life"
+feishu_to = "group"
+# Design decision: child-school messages (Klasso belongs to the child's school) go to the "EXS" family group like exs, not DMs
+chat_id = "oc_example_family_group"
+bot = "elsa"
+channel = "feishu"      # always direct to Feishu regardless of the global switch; dedicated groups have no bark_fallback (group send failure = failed, retried next round)
+title = "Klasso posts / conversations (to the EXS family group)"
+
+[[category]]
+id = "face.enroll"
+tier = "daily"
+expert = "gideon-calendar"
+kind = "life"
+feishu_to = "dm"        # enrollment collages contain other children's / passers-by's faces: DM Alex only (enroll.propose re-checks in code before sending)
+bot = "elsa"            # naming works by Alex replying with numbers in the DM thread, which Elsa receives
+channel = "feishu"
+title = "Family face enrollment: name face-cluster collages (Alex only)"
+
+[[category]]
+id = "exs"
+tier = "daily"
+expert = "gideon-calendar"
+kind = "life"
+feishu_to = "group"
+# Design decision: everything EXS-related goes to the EXS family group instead of DMs.
+# Dedicated group = the "EXS" family group (Elsa, Alex and Sam are members); nobody is DMed; read back by message_id after sending.
+# chat_id matches the [[group]] in config/school_cache.toml; portal login / scrape failures go to klasso.ops (Alex only).
+chat_id = "oc_example_family_group"
+bot = "elsa"
+channel = "feishu"      # no bark_fallback: group send failure = failed, exs-watch keeps it unread and retries (a Bark fallback would look like group delivery)
+title = "EXS school announcements / portal content (to the EXS family group)"
+
+[[category]]
+id = "gmail"
+tier = "daily"
+expert = "gideon-dev"
+kind = "life"
+feishu_to = "group"
+thread = "gideon-calendar"
+bot = "elsa"            # Alex only (non-child email); child / school email goes to the EXS family group via gmail.child below
+channel = "feishu"
+bark_fallback = true
+title = "Gmail important-email digest (no ads; non-child email, Alex only)"
+
+[[category]]
+id = "gmail.child"
+tier = "daily"
+expert = "gideon-dev"
+kind = "life"
+feishu_to = "group"
+# Design decision: child / school email goes to the EXS family group like exs, no DMs to Alex / Sam
+chat_id = "oc_example_family_group"
+bot = "elsa"
+channel = "feishu"
+title = "Gmail child / school email digest (to the EXS family group)"
+
+[[category]]
+id = "gmail.course"
+tier = "daily"
+expert = "gideon-dev"
+kind = "life"
+feishu_to = "group"
+# Design decision: all of the child's extracurricular-class email (dance, music school, ...) goes to the course-notice group.
+# chat_id was read by listing Elsa's groups (the system bot lacks im:chat scope); read back after sending, nobody is DMed.
+chat_id = "oc_example_course_group"
+bot = "elsa"
+channel = "feishu"      # no bark_fallback: group send failure = failed, retried next round
+title = "Gmail extracurricular-course email digest (to the course-notice group)"
+
+[[category]]
+id = "gmail.private"
+tier = "daily"
+expert = "gideon-dev"
+kind = "life"
+feishu_to = "dm"        # personal links carrying credentials (payment forms / tokens): never into any group; the gmail category is a group one, so it cannot be reused
+bot = "elsa"
+channel = "feishu"      # no bark_fallback: failure = failed, gmail-watch retries with a new request_id
+title = "Personal links for Alex in school / course email (never to groups, Alex DM only)"
+
+[[category]]
+id = "idle"
+tier = "daily"
+expert = "gideon-dev"
+kind = "life"
+feishu_to = "dm"
+bot = "elsa"
+channel = "feishu"
+title = "Marketplace listing drafts awaiting review (Alex only)"
+evidence_paths = ["~/.local/state/gideon/logs/idle-run.log"]
+
+[[category]]
+id = "school"
+tier = "daily"
+expert = "gideon-calendar"
+kind = "life"
+feishu_to = "group"
+chat_id = "oc_example_family_group"     # closures / school calendar also go to the EXS family group (Elsa is a member, the system bot is not)
+bot = "elsa"
+channel = "feishu"
+title = "School closures / calendar changes (to the EXS family group)"
+
+[[category]]
+id = "calendar.issue"
+tier = "daily"
+expert = "gideon-calendar"
+kind = "system"
+feishu_to = "group"
+thread = "gideon-calendar"
+title = "Calendar issues (timezone audit, undecidable fallbacks)"
+
+[[category]]
+id = "onboard"
+tier = "daily"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "group"
+thread = "gideon-dev"
+title = "Onboarding reminders (things Alex needs to configure)"
+
+[[category]]
+id = "wifi.channel"
+tier = "daily"
+expert = "gideon-hosts"
+kind = "system"
+feishu_to = "group"
+thread = "gideon-hosts"
+title = "Wi-Fi channel change"
+evidence_paths = ["~/.local/state/gideon/wifi_channel"]
+
+[[category]]
+id = "usage.dashboard"
+tier = "ops"
+expert = "gideon-ha"
+kind = "system"
+feishu_to = "group"
+thread = "运维"
+title = "Quota dashboard credentials"
+
+[[category]]
+id = "netsec.minor"
+tier = "ops"
+expert = "gideon-hosts"
+kind = "system"
+feishu_to = "group"
+thread = "运维"
+title = "Network patrol: alert recovered / uncertain"
+evidence_paths = ["~/services/home-network-monitor/latest.json", "~/services/home-network-monitor/cache", "~/services/home-network-monitor/reports"]
+
+[[category]]
+id = "dispatch"
+tier = "ops"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "group"
+thread = "运维"
+title = "Dispatch status (blocked / killed / queue finished)"
+evidence_paths = ["~/.local/state/gideon/dispatch"]
+
+[[category]]
+id = "klasso.ops"
+tier = "ops"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "group"
+thread = "运维"
+title = "Klasso / EXS / Gmail watcher ops alerts (login expired, repeated scrape failures; Alex only, via the system bot)"
+evidence_paths = ["~/.local/state/gideon/klasso"]
+
+[[category]]
+id = "service.silent"
+tier = "ops"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "group"
+thread = "运维"
+title = "Silent service / boot-autostart reconciliation"
+evidence_paths = ["~/.local/state/gideon/health"]
+
+[[category]]
+id = "dev.session"
+tier = "ops"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "group"
+thread = "运维"
+title = "Dev session ended"
+evidence_paths = ["~/.local/state/gideon/dispatch"]
+
+[[category]]
+id = "cleanup"
+tier = "ops"
+expert = "gideon-nas"
+kind = "system"
+feishu_to = "group"
+thread = "运维"
+title = "Synology file cleanup"
+evidence_paths = ["~/.local/state/gideon/nasprune"]
+
+[[category]]
+id = "tesla.charge"
+tier = "daily"
+expert = "gideon-ha"
+kind = "life"
+bot = "elsa"            # everyday reminders always go via Elsa
+feishu_to = "dm"
+title = "Charging reminders (plugged in / full / unplug nudge 10 min before ChargePoint free period ends / post-unplug summary / ChargePoint login expired; via Elsa, Alex only)"
+evidence_paths = ["~/.local/state/gideon/tesla-charge/state.json", "~/.local/state/gideon/logs/tesla-charge-remind.log"]
+
+[[category]]
+id = "muse.down"
+tier = "daily"
+expert = "gideon-muse"
+kind = "system"
+feishu_to = "dm"
+title = "Muse unreachable / login expired / reply timeout (found by muse.chat; system bot, Alex only)"
+evidence_paths = ["~/.local/state/gideon/gideon.db"]
+
+[[category]]
+id = "deals"
+tier = "daily"
+expert = "gideon-deals"
+kind = "life"
+bot = "elsa"            # everyday reminders always go via Elsa
+feishu_to = "dm"
+channel = "feishu"      # no bark_fallback: failure = failed, deals-watch does not mark seen and re-pushes with a new request_id
+title = "Deals: new deals / keyword hits on registered sites (via Elsa, Alex only)"
+evidence_paths = ["~/.local/state/gideon/deals/state.json", "~/.local/state/gideon/deals/watch.log"]
+
+[[category]]
+id = "deals.ops"
+tier = "ops"
+expert = "gideon-deals"
+kind = "system"
+feishu_to = "dm"
+title = "Deal sources repeatedly unreachable / site redesign broke parsing (system bot, Alex only)"
+evidence_paths = ["~/.local/state/gideon/deals/state.json", "~/.local/state/gideon/deals/watch.log"]
+
+[[category]]
+id = "mycity"
+tier = "daily"
+expert = "gideon-calendar"
+kind = "life"
+bot = "elsa"            # everyday reminders always go via Elsa
+feishu_to = "dm"
+channel = "feishu"      # no bark_fallback: failure = failed, mycity-watch re-pushes next round with a new request_id (max 3 times)
+title = "Community classes (MyCity): new enrollment added to calendar / cancelled / rescheduled / relocated / room change / opening in a watched class (via Elsa, Alex only)"
+
+[[category]]
+id = "mycity.ops"
+tier = "ops"
+expert = "gideon-calendar"
+kind = "system"
+feishu_to = "dm"
+title = "MyCity repeated login failures / password rejected / course data format changed / opening page unrecognised (system bot, Alex only)"
+# state.json only holds course snapshots, calendar bookkeeping and hashes of used verification-email Message-IDs, no password / token; watch.log is written by mycity-watch (services.toml)
+evidence_paths = ["~/.local/state/gideon/mycity/watch.log", "~/.local/state/gideon/mycity/state.json"]

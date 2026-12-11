@@ -1,0 +1,378 @@
+# Cashback / points shopping portal registry. Design: docs/design/deals-portals.md; loaded by src/gideon/deals/portals.py;
+# page fetch / parse / cache in src/gideon/deals/portalread.py.
+#
+# Use case: "I'm shopping at walmart.ca - which cashback site pays the most right now?" Canadian and US sites differ
+# (some offers are for .com, not .ca). When Elsa's deals.search classifies a question as "best portal for merchant X",
+# each portal below is read live for that merchant (country decided by domain); code ranks and composes the answer,
+# and portals that are not connected / failed to read are named in the answer. Read-only: never activate or order on
+# the owner's behalf, and never fetch a portal's redirect/activation links (shop / deal / click - fetching one counts
+# as a click; page templates containing those words are rejected by validation).
+#
+# Each [[portal]]:
+#   id        unique (lowercase letters, digits, hyphens)
+#   name      short name used in answers (the exit gate checks each portal is named verbatim): no paths / underscores
+#   site      the portal's own country: CA / US
+#   markets   merchant countries it is used for (default = [site]); e.g. Capital One Shopping is a US service but has
+#             separate walmart.ca pages and rates
+#   pays      cash = cashback; points = points (converted to % via the [[points]] valuation it names; answer states the valuation)
+#   url       portal home page
+#   how       how to find a merchant's rate (specific page / field) - operator notes
+#   login     whether viewing the rate / earning the reward requires login - operator notes
+#   status    connected = code reads the portal page directly (parser = a reader in portalread.PARSERS; page = merchant page
+#             URL template, {slug} = this merchant's page name on the portal: [[merchant]] slugs first, otherwise derived by
+#             slug_rule: label = domain without TLD walmart.ca -> walmart, domain = full domain);
+#             via = original page unreadable, only relayed via an aggregator (via = aggregator portal id; listed separately
+#             as "relayed, not verified on the original page"; never ranked);
+#             pending = not connected yet. via / pending both need why = the plain-language reason shown in the answer
+#             (Chinese, <= 12 chars) and ticket = backlog item to connect it (may be empty)
+#   aggregate aggregator site (lists rates of several portals): not ranked itself, only relays for via portals
+#   max_kb    max KB read per page (default 2048; a Rakuten US page is over 2 MB)
+#   note      one plain-language line shown next to the portal name (Chinese, owner-facing), optional
+#   kind      portal (default) = cashback / points portal; card = bank / credit-card linked offer (a stacking layer: not
+#             compared or named, only mentioned via [stack])
+# Never answer a .com rate for .ca (or vice versa): merchants are split by domain; a portal whose markets exclude that
+# country is skipped; a page that cannot be matched to the merchant counts as not read.
+# Data values named in answers (name / why / note / points notes / [stack]) stay Chinese: they are owner-facing.
+
+[cache]
+fresh_minutes = 120        # reuse a cached portal x merchant result this fresh (rates can change several times a day around Black Friday)
+fetch_timeout_s = 12       # per-portal page fetch timeout (seconds)
+total_timeout_s = 20       # overall budget for one comparison (concurrent reads; late ones are recorded as "not read this time")
+
+# Points valuations (cents / point): points-portal rates are converted to % with these and the answer states it;
+# these are registry assumptions, not official redemption values
+[[points]]
+id = "c1s"
+name = "Capital One Shopping 积分"
+cents = 1.0
+note = "页面写的 % 按礼卡面值算,只能换指定商家电子礼卡、不是现金,按 1 分 / 点折"
+
+[[points]]
+id = "aeroplan"
+name = "Aeroplan 点"
+cents = 2.0
+note = "常用估值 2 分 / 点(换商务舱更高,换礼卡更低)"
+
+[[points]]
+id = "blue"
+name = "Blue Points"
+cents = 0.67
+note = "按 frugalflyer 举例 5,600 点约 37.52 加元折,约 0.67 分 / 点"
+
+[[points]]
+id = "sb"
+name = "Swagbucks 的 SB"
+cents = 1.0
+note = "1 SB 换 1 分礼卡"
+
+# The following are used by buy planning (config/deals_buy.toml) to value gift-card store points / card points; answers state the valuation
+[[points]]
+id = "pc-optimum"
+name = "PC Optimum 点"
+cents = 0.1
+note = "10,000 点换 $10(Shoppers / Loblaws 系店里抵扣;只能整 1 万点用、不能换现金),按 0.1 分 / 点折;出处 pcfinancial.ca 的 PC Optimum FAQ"
+
+[[points]]
+id = "scene-plus"
+name = "Scene+ 点"
+cents = 1.0
+note = "多数抵扣是 100 点 = $1,按 1 分 / 点折(抵信用卡账单只有约 0.7 分);出处 NerdWallet 加拿大站 Scene+ 介绍"
+
+# ---------------------------------------------------------------- Canadian sites
+
+[[portal]]
+id = "rakuten-ca"
+name = "Rakuten.ca"
+site = "CA"
+pays = "cash"
+url = "https://www.rakuten.ca"
+how = "Merchant page https://www.rakuten.ca/<slug> (static HTML, no login): main rate is in the block above See all coupons (boosts read was X%, now up to Y%); Special Conditions lists excluded categories; the '<merchant> Categories' table has per-category rates; 404 = merchant not on Rakuten.ca"
+login = "No login to view rates; to earn, log in to Rakuten.ca, click Shop Now for the merchant, then order"
+status = "connected"
+parser = "rakuten_ca"
+page = "https://www.rakuten.ca/{slug}"
+slug_rule = "label"
+
+[[portal]]
+id = "gcr"
+name = "Great Canadian Rebates"
+site = "CA"
+pays = "cash"
+url = "https://www.greatcanadianrebates.ca"
+how = "Merchant details page https://www.greatcanadianrebates.ca/details/<domain>/ (static HTML): rate is under Cash Back Rebate from GCR; Conditions lists per-category rates line by line (blank = no rebate); never fetch /shop/deal/ links (click redirects); unknown merchants get a generic page (no merchant name in the title)"
+login = "No login to view rates; to earn, log in and click Shop Now"
+status = "connected"
+parser = "gcr"
+page = "https://www.greatcanadianrebates.ca/details/{slug}/"
+slug_rule = "domain"
+
+[[portal]]
+id = "c1s"
+name = "Capital One Shopping"
+site = "US"
+markets = ["US", "CA"]
+pays = "points"
+points = "c1s"
+url = "https://capitaloneshopping.com"
+how = "Merchant page https://capitaloneshopping.com/s/<domain>/coupon (static HTML; walmart.ca and walmart.com are separate pages): the sentence Get (up to) X% back on purchases when you shop on <merchant> + exclusions apply, plus the Rewards By Categories table; page present without that sentence = no reward; 404 / 410 = merchant not listed"
+login = "No login to view rates; earning needs a Capital One Shopping account, via its browser extension or site click-through"
+status = "connected"
+parser = "c1s"
+page = "https://capitaloneshopping.com/s/{slug}/coupon"
+slug_rule = "domain"
+
+[[portal]]
+id = "aeroplan-estore"
+name = "Aeroplan eStore"
+site = "CA"
+pays = "points"
+points = "aeroplan"
+url = "https://aeroplan.rewardops.com/en-CA/home/for-you"
+how = "RewardOps single-page app; merchant rates (points per CAD) only show after Aeroplan login (page config disallows anonymous users)"
+login = "Aeroplan login required to view rates and to earn"
+status = "pending"
+why = "要登录才显示费率"
+ticket = "bl-3bc10433"
+
+[[portal]]
+id = "blue-rewards"
+name = "Blue Rewards Shops"
+site = "CA"
+pays = "points"
+points = "blue"
+url = "https://earnmore.bluerewards.ca/en"
+how = "Formerly AIR MILES Shops (AIR MILES is now Blue Rewards): each Store Info shows points per CAD 20 plus bonus multiplier and end date; the whole site redirects to login when not signed in"
+login = "Blue Rewards login required to view rates and to earn"
+status = "pending"
+why = "要登录才看得到"
+ticket = "bl-3bc10433"
+note = "你说的 bluepoint 我推定是它(Blue Points),待你确认"
+
+[[portal]]
+id = "swagbucks-ca"
+name = "Swagbucks 加拿大站"
+site = "CA"
+pays = "points"
+points = "sb"
+url = "https://ca.swagbucks.com"
+how = "Merchant page ca.swagbucks.com/shop/<merchant>-coupons; the US equivalent is JS-rendered with no rate in static HTML; the ca subdomain was unreachable when tested"
+login = "No login to view rates; earning SB requires login"
+status = "pending"
+why = "页面读不出费率"
+ticket = "bl-3bc10433"
+
+[[portal]]
+id = "rbc-offers"
+kind = "card"            # card-linked offer: a stacking layer, not compared or named; only mentioned in the stacking hint
+name = "RBC Offers"
+site = "CA"
+pays = "points"
+points = "aeroplan"
+url = "https://www.rbcrewards.com"
+how = "RBC card-linked offers (Avion points); requires online banking login, card-specific; a stacking layer, not a cashback portal"
+login = "Requires RBC online banking login"
+status = "pending"
+why = "要登录网银"
+
+[[portal]]
+id = "td-offers"
+kind = "card"            # card-linked offer: a stacking layer, not compared or named; only mentioned in the stacking hint
+name = "TD Offers"
+site = "CA"
+pays = "cash"
+url = "https://www.td.com"
+how = "TD card-linked offers (cashback or points), shown in EasyWeb, card-specific; a stacking layer, not a cashback portal"
+login = "Requires TD EasyWeb login"
+status = "pending"
+why = "要登录网银"
+
+# ---------------------------------------------------------------- US sites
+
+[[portal]]
+id = "rakuten-us"
+name = "Rakuten.com"
+site = "US"
+pays = "cash"
+url = "https://www.rakuten.com"
+how = "Merchant page https://www.rakuten.com/<domain> (redirects to /shop/<merchant>): title reads & X% Cash Back or No Cash Back; the line under Here's how much you'll earn is the main rate; 404 = merchant not on Rakuten.com; rewards can optionally be taken as Amex MR points"
+login = "No login to view rates; earning requires a Rakuten.com login"
+status = "connected"
+parser = "rakuten_us"
+page = "https://www.rakuten.com/{slug}"
+slug_rule = "domain"
+max_kb = 4096
+
+[[portal]]
+id = "cashbackmonitor"
+name = "cashbackmonitor"
+site = "US"
+pays = "cash"
+url = "https://www.cashbackmonitor.com"
+how = "US cashback aggregator: the /cashback-store/<merchant>/ page description lists the top-paying portals (e.g. Top Cashback(2% (9%*)), * = highest for some categories); the full table needs JS and is not readable"
+login = "No login required"
+status = "connected"
+parser = "cashbackmonitor"
+page = "https://www.cashbackmonitor.com/cashback-store/{slug}/"
+slug_rule = "label"
+aggregate = true
+
+[[portal]]
+id = "topcashback"
+name = "TopCashback"
+site = "US"
+pays = "cash"
+url = "https://www.topcashback.com"
+how = "Merchant page topcashback.com/<merchant>/; automated reads are blocked (403); no Canadian site (topcashback.ca redirects to .com), pays USD"
+login = "No login to view rates; earning requires login"
+status = "via"
+via = "cashbackmonitor"
+why = "网站拦了自动读取"
+ticket = "bl-3bc10433"
+
+[[portal]]
+id = "befrugal"
+name = "BeFrugal"
+site = "US"
+pays = "cash"
+url = "https://www.befrugal.com"
+how = "Merchant page befrugal.com/store/<merchant>/; static HTML cannot separate this merchant's rate from other promoted merchants, so relay via the aggregator"
+login = "No login to view rates; earning requires login"
+status = "via"
+via = "cashbackmonitor"
+why = "原页认不出费率"
+ticket = "bl-3bc10433"
+
+[[portal]]
+id = "mrrebates"
+name = "Mr. Rebates"
+site = "US"
+pays = "cash"
+url = "https://www.mrrebates.com"
+how = "Merchant page mrrebates.com/store/<merchant>; automated reads are blocked (403)"
+login = "No login to view rates; earning requires login"
+status = "via"
+via = "cashbackmonitor"
+why = "网站拦了自动读取"
+ticket = "bl-3bc10433"
+
+[[portal]]
+id = "swagbucks-us"
+name = "Swagbucks"
+site = "US"
+pays = "points"
+points = "sb"
+url = "https://www.swagbucks.com"
+how = "Merchant page swagbucks.com/shop/<merchant>-coupons; JS-rendered, no rate in static HTML"
+login = "No login to view rates; earning SB requires login"
+status = "pending"
+why = "页面读不出费率"
+ticket = "bl-3bc10433"
+
+[[portal]]
+id = "chase-offers"
+kind = "card"            # card-linked offer: a stacking layer, not compared or named; only mentioned in the stacking hint
+name = "Chase Offers"
+site = "US"
+pays = "cash"
+url = "https://www.chase.com"
+how = "Chase card-linked offers and the Shop through Chase portal; login required; a stacking layer"
+login = "Requires Chase login"
+status = "pending"
+why = "要登录网银"
+
+[[portal]]
+id = "amex-offers"
+kind = "card"            # card-linked offer: a stacking layer, not compared or named; only mentioned in the stacking hint
+name = "Amex Offers"
+site = "US"
+markets = ["US", "CA"]
+pays = "cash"
+url = "https://www.americanexpress.com"
+how = "Amex card-linked offers (US and Canadian cards have separate offers); login required; a stacking layer, not a cashback portal"
+login = "Requires Amex login"
+status = "pending"
+why = "要登录卡账户"
+
+# ---------------------------------------------------------------- Merchants (country by domain; never treat walmart.ca and walmart.com as one)
+# Each [[merchant]]: domain, name (plain name in answers, Chinese), country (CA / US), aliases (match when the question only
+# names the store; Chinese by design: English whole word case-insensitive, Chinese substring), slugs (page name per portal;
+# omitted -> derived via the portal's slug_rule). Unlisted domains still work (.ca = Canada, else US) with derived slugs;
+# a wrong guess gets a 404 and the answer says the merchant page was not found.
+
+[[merchant]]
+domain = "walmart.ca"
+name = "Walmart 加拿大站"
+country = "CA"
+aliases = ["walmart", "沃尔玛"]
+
+[[merchant]]
+domain = "walmart.com"
+name = "Walmart 美国站"
+country = "US"
+aliases = ["walmart", "沃尔玛"]
+
+[[merchant]]
+domain = "amazon.ca"
+name = "Amazon 加拿大站"
+country = "CA"
+aliases = ["amazon", "亚马逊"]
+slugs = { gcr = "Amazon.ca" }
+
+[[merchant]]
+domain = "amazon.com"
+name = "Amazon 美国站"
+country = "US"
+aliases = ["amazon", "亚马逊"]
+
+[[merchant]]
+domain = "target.com"
+name = "Target"
+country = "US"
+aliases = ["target"]
+
+[[merchant]]
+domain = "bestbuy.ca"
+name = "Best Buy 加拿大站"
+country = "CA"
+aliases = ["best buy", "bestbuy", "百思买"]
+
+[[merchant]]
+domain = "bestbuy.com"
+name = "Best Buy 美国站"
+country = "US"
+aliases = ["best buy", "bestbuy", "百思买"]
+
+[[merchant]]
+domain = "costco.ca"
+name = "Costco 加拿大站"
+country = "CA"
+aliases = ["costco", "好市多"]
+
+[[merchant]]
+domain = "costco.com"
+name = "Costco 美国站"
+country = "US"
+aliases = ["costco", "好市多"]
+
+[[merchant]]
+domain = "canadiantire.ca"
+name = "Canadian Tire"
+country = "CA"
+aliases = ["canadian tire"]
+
+[[merchant]]
+domain = "ebay.ca"
+name = "eBay 加拿大站"
+country = "CA"
+aliases = ["ebay"]
+
+[[merchant]]
+domain = "ebay.com"
+name = "eBay 美国站"
+country = "US"
+aliases = ["ebay"]
+
+# ---------------------------------------------------------------- Stacking hint (never ranked; shown as a separate owner-facing line, chosen by merchant country)
+[stack]
+CA = "信用卡自己的 offer(Amex Offers、RBC Offers、TD Offers 要登录各自账户看)能和返利网同时拿;多数返利网买礼品卡不返"
+US = "信用卡自己的 offer(Amex Offers、Chase Offers 要登录看)能和返利网同时拿;Rakuten.com 的返利能选换 Amex MR 点;多数返利网买礼品卡不返"

@@ -1,0 +1,40 @@
+# Schedule changes found in conversations -> keep the family calendar in sync (owner gideon-dev; doc docs/design/convo-cal.md)
+#
+# Each [[contact]] = one counterpart who reschedules with us (a teacher / an organisation).
+#   emails          Gmail: read every thread with these addresses (sent + received, All Mail)
+#   klasso_names    Klasso: a sender display name containing any of these = this teacher (omit = not recognised in Klasso)
+#   keywords        title keywords of this contact's events in the family calendar (cancel / reschedule only searches
+#                   these events; empty = create only, never modify)
+#   new_title       calendar title for a newly agreed (make-up) lesson (family-facing, Chinese by design)
+#   duration_min    duration when the new lesson has no stated end time
+#   location        location of the new lesson (empty = reuse the location of events with the same keyword)
+#   notify          where to notify: course = the course-notice group (gmail.course); school = the family school group (school)
+#
+# School-day time blocks (uid gideon-schoolday-*) belong to calendar.school_day_sync; never touched here.
+
+lookback_days = 45        # Gmail: only threads with activity in the last N days
+max_messages = 20         # at most this many messages per thread are fed to the model (newest first)
+msg_chars = 2500          # body truncated to this many chars per message (quoted history stripped first)
+window_days = 400         # only modify events within N days from today
+
+[klasso]
+# Senders are identified by person id only (Klasso authorId): self_ids = ids of our own accounts (register both Alex
+# and Sam); self_names only flags "looks like us but id not registered" (marked uncertain). Never identify ourselves by
+# name: after a rename our own proposals would be treated as the other side's announcement.
+# Counterpart = id not in self_ids and display name matches a [[contact]]'s klasso_names; unregistered teachers are uncertain too.
+# With no self_ids registered, everyone in Klasso is "uncertain": ask, never write. Fill in after the log reports
+# "looks like us but person id ... not registered".
+self_names = ["Alex", "Sam"]
+self_ids = []
+notify = "school"
+
+[[contact]]
+key = "piano-jamie"
+# label / keywords / new_title are family-facing (Chinese by design).
+label = "钢琴 Jamie"
+emails = ["teacher.jamie@example.org"]
+keywords = ["钢琴", "piano"]
+new_title = "钢琴补课"
+duration_min = 30
+location = ""
+notify = "course"

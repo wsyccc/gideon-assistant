@@ -1,0 +1,102 @@
+# Exhaust before answering (design: docs/design/answer-effort.md): the sources each domain must check.
+# When Elsa replies "not sure / send me materials" and the question's domain sources were not actually called -> code bounces
+# the reply naming these tools; escalation round 1 also seeds reads from here.
+#
+# How the domain is resolved (gateway/exhaust.domains_for):
+#   - the question (not the whole context) matches the domain's keywords (narrower than toolpick.toml: a match here means
+#     "must check", so overly broad keywords cause pointless bounces);
+#   - the thread root is a notification whose category (notify_ctx.category) is in categories;
+#   - the school domain has no keywords: the bot decides (srcprio.is_school_question / groups bound to the school).
+# need = "all": every source must be checked (school: teacher messages / portal / cache / calendar); "any": at least one.
+# english = true: Chinese questions must be searched with English originals and >=2 phrasings (school content is mostly English).
+# files: domain data that exists only in files (no capability); offered to the owner via read_evidence_file, and reading counts as checked.
+# Each source cap must be an enabled read-only capability (locked by tests/test_exhaust.py); new domain / source = one line + a test.
+# Original Gmail emails are not here: they must be pinned to the thread's email (exhaust.MAIL_SOURCE, answer-effort-mail.md);
+# without a Message-ID no arbitrary email can be read.
+#
+# keywords match Chinese family questions and name / source names appear in replies to the family: Chinese by design.
+
+[[domain]]
+id = "school"
+name = "学校"
+categories = ["klasso", "exs", "school"]
+need = "all"
+english = true
+sources = [
+  { key = "klasso", name = "Klasso 老师消息", cap = "school.klasso_search" },
+  { key = "exs", name = "EXS 门户", cap = "school.exs_search" },
+  { key = "cache", name = "学校内容缓存", cap = "school.cache_search" },
+  { key = "calendar", name = "家庭日历", cap = "calendar.events" },
+]
+
+[[domain]]
+id = "calendar"
+name = "日历"
+keywords = ["日历", "日程", "行程", "预约", "calendar", "event"]
+categories = ["calendar.issue"]
+sources = [{ key = "calendar", name = "家庭日历", cap = "calendar.events" }]
+
+[[domain]]
+id = "tesla"
+name = "特斯拉"
+keywords = ["tesla", "特斯拉", "车在", "车停", "车子", "我的车", "电量", "充电", "续航", "chargepoint"]
+categories = ["tesla.charge"]
+sources = [
+  { key = "ha_find", name = "HA 实体查找", cap = "ha.find_entities" },
+  { key = "ha_state", name = "HA 实体状态", cap = "ha.entity_state" },
+]
+
+[[domain]]
+id = "ha"
+name = "家里设备"
+keywords = ["灯", "空调", "暖气", "温度", "湿度", "窗帘", "传感器", "home assistant", "homeassistant", "在家", "在不在家"]
+sources = [
+  { key = "ha_find", name = "HA 实体查找", cap = "ha.find_entities" },
+  { key = "ha_state", name = "HA 实体状态", cap = "ha.entity_state" },
+  { key = "presence", name = "谁在家", cap = "ha.presence" },
+]
+
+[[domain]]
+id = "hosts"
+name = "网络 / 机器"
+keywords = ["wifi", "wi-fi", "路由", "信道", "网络", "主机", "ping", "巡检", "设备", "上网", "连不上", "网速", "ip 地址", "ip地址", "10.0.", "电脑", "服务器"]
+categories = ["netsec.risk", "netsec.minor", "wifi.channel", "host.overheat"]
+sources = [
+  { key = "netsec", name = "网络安全巡检", cap = "netsec.status" },
+  { key = "reach", name = "机器在线检查", cap = "hosts.reachability" },
+  { key = "overview", name = "家里设施总览", cap = "home.overview" },
+]
+# Device-name tables (router custom names + leases + ARP) exist only in audit data files with no capability: offered to the owner via read_evidence_file (within the readtools.NETSEC_READ allowlist)
+files = ["~/services/home-network-monitor/state/devices.json", "~/services/home-network-monitor/latest.json"]
+
+[[domain]]
+id = "idle"
+name = "闲置物品"
+keywords = ["闲置", "出售", "转卖", "marketplace", "二手", "上架", "卖掉", "卖出去", "卖了吗", "物品"]
+categories = ["idle"]
+sources = [{ key = "idle", name = "闲置物品登记", cap = "idle.list" }]
+
+[[domain]]
+id = "invest"
+name = "投资"
+keywords = ["定投", "投资", "成交", "股票", "基金", "etf", "examplebroker", "买入", "持仓", "投入"]
+sources = [{ key = "invest", name = "定投成交记录", cap = "invest.trades" }]
+
+[[domain]]
+id = "android"
+name = "手机打卡"
+keywords = ["打卡", "悟空", "豌豆", "adb"]
+categories = ["checkin.ok", "checkin.failed"]
+sources = [{ key = "checkin", name = "打卡现状", cap = "android.checkin_status" }]
+
+[[domain]]
+id = "nas"
+name = "群晖"
+keywords = ["群晖", "nas", "磁盘", "硬盘", "存储", "备份"]
+sources = [{ key = "nas", name = "群晖健康", cap = "nas.health" }]
+
+[[domain]]
+id = "ubuntu"
+name = "Ubuntu 服务"
+keywords = ["容器", "docker", "ubuntu", "nginx", "反代", "证书"]
+sources = [{ key = "containers", name = "Ubuntu4 容器", cap = "ubuntu.containers" }]

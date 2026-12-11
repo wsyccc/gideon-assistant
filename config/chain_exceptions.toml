@@ -1,0 +1,58 @@
+# Registry of direct model calls allowed by the model-order hard gate. Rule: every model call goes Qwen -> Codex ->
+# Claude, whether or not family content is involved. A direct local-Qwen call is allowed only because it runs Gideon's
+# own tool loop; it must be registered with system_fallback (the file that degrades to Codex -> Claude when Qwen is
+# busy / unavailable, and must really call run_agent).
+# Scanner src/gideon/dev/chainuse.py; machine gates tests/test_chainuse.py + commitgate (⛔ no n/a escape hatch).
+#   id / file        one entry per call site
+#   kind             qwen_first (direct Qwen for a tool loop) / cloud_first (order exception: Qwen moved later)
+#   reason           why it is direct / why the order differs (>= 10 chars)
+#   system_fallback  qwen_first: the degrade file (required, really calls run_agent)
+#   chain            cloud_first: full order (comma separated, must contain qwen not in first place, identical to the tuple in source)
+#   approved         cloud_first: Alex's dated quote in 「…」 and where it applies (format checked by chainuse.approved_problem:
+#                    Alex + YYYY-MM-DD + 「>=4 chars」 + 只用在 scope marker)
+# Who may edit: entries resolve file -> feature card -> expert; domain sessions may only add / change cloud_first for
+# their own files; qwen_first belongs to gideon-dev.
+
+[[exception]]
+id = "elsa-dialog-loop"
+file = "src/gideon/gateway/agent.py"
+kind = "qwen_first"
+reason = "The Elsa dialog loop needs Qwen to pick Gideon tools, run them through the executor and read back (cloud tiers lack these tools); when Qwen is rate limited the bot layer degrades to Codex -> Claude text answers"
+system_fallback = "services/feishu_bot/fallback.py"
+
+[[exception]]
+id = "elsa-bot"
+file = "services/feishu_bot/bot.py"
+kind = "qwen_first"
+reason = "Feishu threads (family and system alike) start with the Qwen tool loop; rate limit / unavailable degrades via fallback.cloud_answer (Codex -> Claude)"
+system_fallback = "services/feishu_bot/fallback.py"
+
+[[exception]]
+id = "elsa-listener"
+file = "services/feishu_bot/listener.py"
+kind = "qwen_first"
+reason = "make_llm builds the Qwen client for Feishu dialogs (interactive tier, 100 s queue cap); cloud degradation on timeout lives in the bot / fallback layer"
+system_fallback = "services/feishu_bot/fallback.py"
+
+[[exception]]
+id = "elsa-effort-wrapper"
+file = "src/gideon/gateway/escalate.py"
+kind = "qwen_first"
+reason = "Only a thin wrapper adding the xhigh reasoning tier to the Qwen client; it picks no backend itself, cloud degradation stays in the bot layer"
+system_fallback = "services/feishu_bot/fallback.py"
+
+[[exception]]
+id = "gideon-ask-cli"
+file = "src/gideon/cli.py"
+kind = "qwen_first"
+reason = "The gideon ask one-shot butler entry starts with the Qwen tool loop; when Qwen is busy / unavailable it degrades to Codex -> Claude text answers (run_agent in cli)"
+system_fallback = "src/gideon/cli.py"
+
+[[exception]]
+id = "netsec-triage-review"
+file = "services/home_network_monitor/triage.py"
+kind = "cloud_first"
+reason = "Alerts the first network-scan pass (normal chain Qwen -> Codex -> Claude) marks as uncertain get an independent re-review of the same evidence dir by a stronger model; the re-review chain REVIEW_ORDER is Codex then Claude with Qwen last, and the tier used in the first pass moves to the end"
+chain = "codex,claude,qwen"
+approved = "Alex 2026-11-12: 「这种事情如果不清楚可以再找 codex 复查一下」 (if unclear, have Codex re-check it); runner chain Codex -> Claude -> Qwen; 只用在 the triage.py re-review of first-pass uncertain alerts (只用在 = only used in)"
+system_fallback = ""

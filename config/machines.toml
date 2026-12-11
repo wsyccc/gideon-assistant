@@ -1,0 +1,80 @@
+# Machine inventory (single registry owned by gideon-hosts). probe_ports are TCP reachability probes only; no login.
+# dev_clone = true: this machine has a Gideon dev clone (~/Personal/Gideon) — bin/gideon-dev fleet probe
+# uses this to decide whom to probe (checks python/venv/psql/adb/claude/codex; remote probing needs an ssh field,
+# otherwise fleet probe must be run locally on that machine; see docs/design/fleet.md).
+
+[[machine]]
+id = "mac"
+name = "MacBook (portable)"
+ip = ""
+status = "active"
+roles = ["gideon-dev dev sessions (before Friday)", "relay watchdog", "personal session archive"]
+probe_ports = []
+dev_clone = true
+
+[[machine]]
+id = "friday"
+name = "Friday"
+ip = "10.0.1.9"
+status = "active"
+roles = ["Qwen inference (local model host)", "dedicated ego browser", "dev-harness autodev (hands off)"]
+ssh = "friday"
+usage_metrics = true        # usage exporter collects hosts.<id>.* (CPU/memory/storage/temperature) over ssh
+probe_ports = [22]
+
+[[machine]]
+id = "rusty"
+name = "Rusty (Mac mini M4 16G)"
+ip = "10.0.1.8"
+status = "active"
+ssh = "rusty"
+usage_metrics = true
+roles = ["work pods and PR-QA (priority)", "personal temporary worker"]
+probe_ports = [22]
+
+[[machine]]
+id = "server"
+name = "server (Ubuntu 3.8G)"
+ip = "10.0.1.6"
+status = "active"
+ssh = "server-remote"
+roles = ["work board and resident components", "Bark notifications", "home network sweeps"]
+probe_ports = [22]
+dev_clone = true
+dispatcher = true    # where the dispatcher runs (exactly one machine); moving to friday was evaluated and rejected, see docs/design/dispatch-friday.md
+
+[[machine]]
+id = "ubuntu4"
+name = "Ubuntu4 (Unraid VM)"
+ip = "10.0.1.4"
+status = "active"
+ssh = "alex@10.0.1.4"
+roles = ["Nginx Proxy Manager", "MongoDB", "Redis", "Watchtower"]
+probe_ports = [22, 81]
+
+[[machine]]
+id = "nas"
+name = "Synology DSM (Unraid VM)"
+ip = "10.0.1.5"
+status = "active"
+ssh = "nas"
+roles = ["personal data and session archive", "PostgreSQL 17 (personal DB)", "backups"]
+probe_ports = [5000, 5433]
+
+[[machine]]
+id = "ha"
+name = "Home Assistant (Unraid VM)"
+ip = "10.0.1.252"
+status = "active"
+ssh = "hassio@10.0.1.252"
+roles = ["home devices and automations", "family calendar reminders", "notification delivery"]
+probe_ports = [8123, 22]
+
+[[machine]]
+id = "unraid"
+name = "Unraid host"
+ip = "10.0.1.253"
+status = "active"
+ssh = "root@10.0.1.253"
+roles = ["hosts the HA / NAS / Ubuntu4 VMs (one physical host, not three failover points)"]
+probe_ports = [22, 80]

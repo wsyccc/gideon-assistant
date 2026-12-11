@@ -1,0 +1,389 @@
+{
+  "_comment": "Wandou (cn.vipthink.wonderparent.pro; X5 WebView, slow to load, wait generously). Phase 1: random time Wed 20:00-24:00, post to Moments. Phase 2 upload: random 25-29 h after posting, because the upload page requires the post to stay on Moments >= 24 h. Coordinates recorded on the MI 6 / LineageOS (1080x1920, density 480). LineageOS has no Google Photopicker: GET_CONTENT goes to com.android.documentsui -> Gallery, which accepts injected taps, so the upload is fully automatic without root. Phase-2 picking: card_upload -> upload page -> scroll up, tap_text 「立即上传」 -> picker 'Recent' sorted newest first, the fresh Moments screenshot is cell[0] = picker_first; single select returns to Wandou (no confirm step) -> tap_text 「提交审核」 (submit_review). A one-time tooltip 「左右滑动可选择模板·知道了」 appears only after a fresh install. Card order on the check-in page may rotate; verify visually on first run.",
+  "package": "cn.vipthink.wonderparent.pro",
+  "phase1_window_seconds": 14400,
+  "phase2_due": {
+    "type": "delay_after_share",
+    "min_seconds": 90000,
+    "max_seconds": 104400
+  },
+  "coords": {
+    "tab_mine": [
+      940,
+      1907
+    ],
+    "card_get_coins": [
+      785,
+      940
+    ],
+    "card_make_poster": [
+      305,
+      1360
+    ],
+    "card_upload": [
+      773,
+      1355
+    ],
+    "share_poster_home": [
+      345,
+      1305
+    ],
+    "generate_poster": [
+      540,
+      1755
+    ],
+    "share_moments": [
+      650,
+      1740
+    ],
+    "upload_now": [
+      540,
+      1770
+    ],
+    "picker_first": [
+      175,
+      1510
+    ],
+    "submit_review": [
+      712,
+      1761
+    ],
+    "home_popup_close": [
+      540,
+      1517
+    ],
+    "upload_home": [
+      680,
+      1305
+    ]
+  },
+  "_phase1_note": "Home-page redesign: a rotating top banner (check-in / ads) and the 「分享海报赢海量好礼」 card renders asynchronously (absent 10 s after cold start, y~1305 after ~20 s, sticky at y~324 after scrolling); fixed coordinates can hit the banner and open a promo landing page. Phase 1 now: cold start -> dismiss_dim_popup (home popups are drawn inside the WebView; detected by the dimmed bottom tab bar, closed via home_popup_close 540,1517) -> tap_icon_row finds the 「分享海报 | 上传截图」 row by two side-by-side orange icons (x=222/680, rgb~235,136,66) -> open_page recognises the page by the tv_title_web title: want 「分享海报赢福利」; on 「打卡有礼」 tap card_make_poster and wait; any other title (promo pages) -> screenshot wrong_page_N, cold-start and retry once, still wrong -> die (before the commit point). Carousel -> random poster -> scroll up -> generate -> re-check the title -> expect_share_buttons recognises the two green round icons 「微信好友 / 朋友圈」 by pixels (only shown once the poster is generated) -> tap the 「朋友圈」 icon share_moments (650,1740; measured icon center ~654,1720, label y~1833) -> paste and publish on the WeChat compose page.",
+  "phase1_steps": [
+    {
+      "do": "open_page",
+      "name": "打开分享海报页",
+      "entry": [
+        {
+          "do": "launch",
+          "wait": 10
+        },
+        {
+          "do": "expect_focus",
+          "pattern": "cn.vipthink",
+          "name": "启动豌豆"
+        },
+        {
+          "do": "dismiss_dim_popup",
+          "close": "home_popup_close",
+          "max": 2,
+          "wait": 3,
+          "name": "首页弹窗检查"
+        },
+        {
+          "do": "snap",
+          "name": "p1_home"
+        },
+        {
+          "do": "tap_icon_row",
+          "name": "首页分享海报入口",
+          "x": 222,
+          "pair_x": 680,
+          "rgb": [
+            235,
+            136,
+            66
+          ],
+          "tap_x": 345,
+          "tries": 10,
+          "every": 2.5,
+          "popup_close": "home_popup_close",
+          "fallback": "share_poster_home",
+          "wait": 6
+        }
+      ],
+      "want": [
+        "分享海报赢福利"
+      ],
+      "via": {
+        "打卡有礼": {
+          "coord": "card_make_poster",
+          "wait": 12
+        }
+      },
+      "tries": 10,
+      "retries": 1,
+      "_comment": "Recognise the page by its title bar (tv_title_web), not by Activity. Tapping 「分享海报」 normally lands directly on 「分享海报赢福利」; if it lands on 「打卡有礼」 first, tap card_make_poster and wait; promo landing pages or other titles -> cold-start back home and retry once."
+    },
+    {
+      "do": "snap",
+      "name": "p1_poster_carousel"
+    },
+    {
+      "do": "pick_random_poster",
+      "x1": 820,
+      "y1": 1050,
+      "x2": 260,
+      "y2": 1050,
+      "max_swipes": 8,
+      "wait_each": 0.8,
+      "wait": 1
+    },
+    {
+      "do": "swipe",
+      "x1": 540,
+      "y1": 1400,
+      "x2": 540,
+      "y2": 800,
+      "ms": 500,
+      "wait": 2
+    },
+    {
+      "do": "tap",
+      "coord": "generate_poster",
+      "wait": 6
+    },
+    {
+      "do": "snap",
+      "name": "p1_generated"
+    },
+    {
+      "do": "open_page",
+      "name": "分享前仍在分享海报页",
+      "want": [
+        "分享海报赢福利"
+      ],
+      "tries": 3
+    },
+    {
+      "do": "expect_share_buttons",
+      "name": "确认海报已生成",
+      "tap": "share_moments",
+      "x": 426,
+      "pair_x": 654,
+      "tries": 6,
+      "every": 3,
+      "_comment": "The generated page and the carousel share a title, so the title check cannot tell them apart; tap Moments only after the two green round icons 「微信好友 / 朋友圈」 are recognised by pixels (centers x 426/654, y~1720). While the poster is still rendering the icons are absent: re-check every 3 s, die after 6 tries."
+    },
+    {
+      "do": "tap",
+      "coord": "share_moments",
+      "name": "分享朋友圈",
+      "wait": 7,
+      "commit": true
+    },
+    {
+      "do": "expect_focus",
+      "pattern": "com.tencent.mm",
+      "name": "跳转微信发布页",
+      "tries": 8
+    },
+    {
+      "do": "tap",
+      "coord": "wx_text_field",
+      "wait": 1.5
+    },
+    {
+      "do": "keyevent",
+      "key": "279",
+      "wait": 1.5
+    },
+    {
+      "do": "snap",
+      "name": "p1_pasted"
+    },
+    {
+      "do": "tap",
+      "coord": "wx_publish",
+      "wait": 6
+    },
+    {
+      "do": "expect_focus",
+      "pattern": "cn.vipthink",
+      "name": "发表后跳回豌豆",
+      "tries": 8
+    },
+    {
+      "do": "snap",
+      "name": "p1_done"
+    },
+    {
+      "do": "mark_shared"
+    }
+  ],
+  "phase2_steps": [
+    {
+      "do": "require_share_age",
+      "min_seconds": 86400
+    },
+    {
+      "do": "launch_pkg",
+      "package": "com.tencent.mm",
+      "wait": 8
+    },
+    {
+      "do": "expect_focus",
+      "pattern": "com.tencent.mm",
+      "name": "启动微信"
+    },
+    {
+      "do": "tap",
+      "coord": "wx_discover",
+      "double": true,
+      "wait": 2
+    },
+    {
+      "do": "tap",
+      "coord": "wx_moments",
+      "wait": 5
+    },
+    {
+      "do": "expect_focus",
+      "pattern": "SnsTimelineUI",
+      "name": "打开朋友圈",
+      "tries": 6
+    },
+    {
+      "do": "sleep",
+      "seconds": 2
+    },
+    {
+      "do": "swipe",
+      "x1": 540,
+      "y1": 1400,
+      "x2": 540,
+      "y2": 1000,
+      "ms": 500,
+      "wait": 2,
+      "name": "上滚取景露出完整海报底部(QR+ID不被裁)"
+    },
+    {
+      "do": "system_screenshot",
+      "max_age": 180
+    },
+    {
+      "do": "snap",
+      "name": "p2_moments"
+    },
+    {
+      "do": "open_page",
+      "name": "打开上传页",
+      "entry": [
+        {
+          "do": "launch",
+          "wait": 10
+        },
+        {
+          "do": "expect_focus",
+          "pattern": "cn.vipthink",
+          "name": "启动豌豆"
+        },
+        {
+          "do": "dismiss_dim_popup",
+          "close": "home_popup_close",
+          "max": 2,
+          "wait": 3,
+          "name": "首页弹窗检查"
+        },
+        {
+          "do": "snap",
+          "name": "p2_home"
+        },
+        {
+          "do": "tap_icon_row",
+          "name": "首页上传截图入口",
+          "x": 222,
+          "pair_x": 680,
+          "rgb": [
+            235,
+            136,
+            66
+          ],
+          "tap_x": 680,
+          "tries": 10,
+          "every": 2.5,
+          "popup_close": "home_popup_close",
+          "fallback": "upload_home",
+          "wait": 6
+        }
+      ],
+      "want": [
+        "上传截图"
+      ],
+      "via": {
+        "打卡有礼": {
+          "coord": "card_upload",
+          "wait": 8
+        }
+      },
+      "tries": 10,
+      "retries": 1,
+      "_comment": "After the home redesign the old fixed-coordinate path 我的 -> card_get_coins -> card_upload landed on a promo landing page, and checking only for WebViewActivity was fooled. Same approach as phase 1: find the 「分享海报 | 上传截图」 icon row on the home page and tap the right column (lands on 「打卡有礼」), there tap step 2 card_upload (773,1355) -> title 「上传截图」; any other title -> screenshot wrong_page_N, cold-start and retry once, still wrong -> die without tapping anything on the wrong page."
+    },
+    {
+      "do": "swipe",
+      "x1": 540,
+      "y1": 1400,
+      "x2": 540,
+      "y2": 600,
+      "ms": 400,
+      "wait": 1
+    },
+    {
+      "do": "open_page",
+      "name": "点立即上传前仍在上传页",
+      "want": [
+        "上传截图"
+      ],
+      "tries": 3
+    },
+    {
+      "do": "tap_text",
+      "text": "立即上传",
+      "fallback": "upload_now",
+      "name": "立即上传(拉起选择器)",
+      "wait": 4
+    },
+    {
+      "do": "expect_focus",
+      "pattern": "PhotoPicker",
+      "name": "打开相册选择器",
+      "tries": 6
+    },
+    {
+      "do": "require_calibrated",
+      "keys": [
+        "picker_first"
+      ],
+      "snap": "p2_picker"
+    },
+    {
+      "do": "tap",
+      "coord": "picker_first",
+      "name": "选最新截图cell0",
+      "wait": 4
+    },
+    {
+      "do": "expect_focus",
+      "pattern": "WebViewActivity",
+      "name": "返回豌豆预览",
+      "tries": 8
+    },
+    {
+      "do": "tap_text",
+      "text": "提交审核",
+      "fallback": "submit_review",
+      "name": "提交审核",
+      "wait": 6,
+      "commit": true
+    },
+    {
+      "do": "snap",
+      "name": "p2_done"
+    }
+  ],
+  "phase1_start": {
+    "weekday": "Wed",
+    "hour": 20,
+    "_comment": "Local time; cron runs phase1-tick every 10 minutes to decide (replaces the old launchd StartCalendarInterval)"
+  }
+}

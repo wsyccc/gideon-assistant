@@ -1,0 +1,1616 @@
+# The single registry of capabilities. Daily gideon may only call status = "enabled" ones. Lifecycle:
+#   proposed (designed, not implemented) -> disabled (implemented, not accepted on real hardware) -> enabled (has verified evidence)
+# kind: read (read-only) / write (side effects: must have a verify read-back and be idempotent via request_id)
+# Param types: str / int / bool / date (YYYY-MM-DD, also today/tomorrow) / enum(values=[...])
+# Quoted Chinese words (「做」, 「取消」, enum values such as 学校出发, example queries) are literal family-facing tokens, kept as-is.
+
+# ---------------- gideon-hosts ----------------
+[[capability]]
+id = "hosts.reachability"
+runs_on = ["server", "mac", "rusty"]
+expert = "gideon-hosts"
+title = "Machine online check (TCP port probe, no login)"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.hosts:reachability"
+verified = "2026-10-17 tested on the MacBook, see progress.md"
+[capability.params.machine]
+type = "enum"
+values_from = "machines"
+required = false
+help = "Check only this machine; omitted = all"
+
+[[capability]]
+id = "hosts.wifi_set_channel"
+runs_on = ["server"]
+expert = "gideon-hosts"
+title = "Change the main router 2.4G channel (1/6/11 only; briefly drops 2.4G clients, nodes follow; reads back all three)"
+kind = "write"
+status = "enabled"
+handler = "gideon.connectors.hosts:wifi_set_channel"
+verify = "gideon.connectors.hosts:verify_wifi_set_channel"
+verified = "2026-10-25 on server: channel=6 via the executor succeeded, all three read back ch6"
+[capability.params.channel]
+type = "int"
+required = true
+help = "Target channel, only 1 / 6 / 11"
+
+[[capability]]
+id = "home.overview"
+runs_on = ["server", "mac"]
+expert = "gideon-hosts"
+title = "Whole-home overview (hosts online / Synology / Ubuntu4 containers / check-ins / who is home / indoor temperature: use it for \"how warm is it at home\"); one unreadable part does not fail the rest"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.overview:home_overview"
+verified = "2026-10-17 tested on the MacBook, see progress.md"
+
+[[capability]]
+id = "netsec.status"
+runs_on = ["server", "mac"]
+expert = "gideon-hosts"
+title = "Home network security scan status (server, every 5 min: SSH / firewall / router connections / risky ranges / service checks)"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.netsec:status"
+verified = "2026-10-22 read-only test on server, see progress.md"
+
+[[capability]]
+id = "hosts.pkg_upgrade"
+runs_on = ["server"]
+expert = "gideon-hosts"
+title = "Upgrade an installed package (rusty brew over ssh / server apt; try this first for upgrade tickets, involve Alex only on \"needs a human\"; major jumps need allow_major; reads back the version; Alex only)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-20 on server: rusty gh target=2.105.0 -> succeeded (already, read back 2.105.0); a rusty cask 37.0.0->37.0.1 really upgraded over ssh and read back, same request_id replay did not rerun; rusty ffmpeg 8->9 and server chrome 154->158 major jumps failed untouched; a server package outside the allowlist -> needs a human without calling sudo; cli:sam refused"
+handler = "gideon.connectors.hostupgrade:pkg_upgrade"
+verify = "gideon.connectors.hostupgrade:verify_pkg_upgrade"
+[capability.params.machine]
+type = "enum"
+values = ["rusty", "server"]
+required = true
+help = "Which machine: rusty = brew (over ssh), server = apt (local)"
+[capability.params.package]
+type = "str"
+required = true
+pattern = "[a-z0-9][a-z0-9@._+-]{0,63}"
+help = "Package name (brew formula / cask, or apt package), must already be installed"
+[capability.params.target]
+type = "str"
+required = false
+pattern = "[0-9A-Za-z.:~+_-]{1,64}"
+help = "Target version (from the upgrade ticket); no-op if installed >= it; after upgrading the read-back must be >= it"
+[capability.params.allow_major]
+type = "bool"
+required = false
+default = false
+help = "Allow a major-version upgrade (true only after Alex agreed)"
+
+# ---------------- gideon-ha ----------------
+[[capability]]
+id = "ha.entity_state"
+runs_on = ["server", "mac"]
+expert = "gideon-ha"
+title = "Read the current state of one HA entity"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.ha:entity_state"
+verified = "2026-10-22 read-only test on server, see progress.md"
+[capability.params.entity_id]
+type = "str"
+required = true
+pattern = '^[a-z_]+\.[a-z0-9_]+$'
+help = "e.g. person.alex, sensor.xxx"
+
+[[capability]]
+id = "ha.find_entities"
+runs_on = ["server", "mac"]
+expert = "gideon-ha"
+title = "Fuzzy-find HA entities by name / room / domain, returning entity_id and state (use it when the entity_id is unknown, ⛔ never guess; ⚠ for \"how warm is it at home\" use home.overview indoor_temperature: temperature sensors are mostly device / machine temperatures, not room temperature)"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.ha:find_entities"
+verified = "2026-10-25 read-only test on server, see progress.md"
+[capability.params.query]
+type = "str"
+required = false
+help = "Keywords, space-split, all must match entity_id or name, e.g. 客厅 (living room) / temperature / nest"
+[capability.params.domain]
+type = "str"
+required = false
+pattern = '^[a-z_]+$'
+help = "Entity type prefix, e.g. climate, sensor, light"
+[capability.params.device_class]
+type = "str"
+required = false
+pattern = '^[a-z_]+$'
+help = "e.g. temperature, humidity"
+
+[[capability]]
+id = "ha.presence"
+runs_on = ["server", "mac"]
+expert = "gideon-ha"
+title = "Whether family members are home (person.* entities)"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.ha:presence"
+verified = "2026-10-22 read-only test on server, see progress.md"
+
+[[capability]]
+id = "tesla.status"
+runs_on = ["server", "mac"]
+expert = "gideon-ha"
+title = "Tesla battery / range / charging / locked / at home (reads vehicle telemetry cached in HA, ⛔ never wakes the car or sends commands)"
+kind = "read"
+status = "disabled"
+handler = "gideon.connectors.tesla:status"
+note = "Implemented and tested offline; accepted on real hardware once the server fleet-telemetry -> MQTT -> HA entities exist (docs/design/tesla-telemetry.md)"
+
+[[capability]]
+id = "ha.notify"
+expert = "gideon-ha"
+title = "Send a notification to family phones (via HA notify.mobile_app_*)"
+kind = "write"
+status = "proposed"
+note = "Waits for owner routing; existing reminders only use notify.mobile_app_alex"
+
+[[capability]]
+id = "notify.owner_push"
+runs_on = ["server", "mac", "rusty"]   # rusty / mac run bark_push via ssh server-remote (used by the quiet service watchdog)
+expert = "gideon-ha"
+title = "Push a notification to Alex's iPhone (self-hosted Bark on server)"
+kind = "write"
+status = "enabled"
+handler = "gideon.connectors.notify:owner_push"
+verify = "gideon.connectors.notify:verify_push"
+verified = "2026-10-17 one passive push tested at night, bark-server returned 200/code 200"
+[capability.params.title]
+type = "str"
+required = true
+[capability.params.body]
+type = "str"
+required = false
+[capability.params.category]
+type = "str"
+required = false
+help = "Notification category ([[category]].id in config/notify.toml): tier / Bark level / Feishu destination are looked up from it; every caller must pass it"
+[capability.params.level]
+type = "enum"
+values = ["passive", "active", "timeSensitive"]
+required = false
+default = "passive"
+help = "passive = silently into Notification Center; active = normal alert; timeSensitive = alerts even in Focus mode"
+[capability.params.force]
+type = "bool"
+required = false
+default = false
+help = "Only when the same title+body really must be re-pushed (already pushed within 24h); recorded in this receipt"
+[capability.params.service]
+type = "str"
+required = false
+help = "Source service name (written into the Feishu message header for the reply channel)"
+[capability.params.mail]
+type = "str"
+required = false
+help = "Original email for mail notifications (JSON: from_addr / from_name / message_id / subject), stored in notify_ctx so \"reply for me\" in the thread can find it"
+[capability.params.klasso]
+type = "str"
+required = false
+help = "Klasso teacher-message conversation (JSON: conv_id / teacher / teacher_id), stored in notify_ctx so \"reply to the teacher\" in the thread pins it"
+[capability.params.evidence]
+type = "str"
+required = false
+help = "Evidence location (log path / command / receipt id), written into the Feishu message header"
+[capability.params.images]
+type = "str"
+required = false
+help = "Images for the Feishu channel: JSON [[local path, caption], …]; ignored by Bark"
+[capability.params.evidence_files]
+type = "str"
+required = false
+help = "This run's evidence screenshots: JSON [local path, …]; only images under the category's evidence_paths, copied as read-only snapshots + sha256 into notify_ctx; the system bot accepts only hash-matching screenshots as fix evidence; ignored by Bark"
+[capability.params.to]
+type = "str"
+required = false
+pattern = "^(alex|sam)(,(alex|sam))?$"
+help = "Feishu recipients (default per category table: Alex, plus Sam for notify_sam categories); used for per-person resends"
+[capability.params.real]
+type = "bool"
+required = false
+default = false
+help = "Dev sessions (GIDEON_DISPATCH_SESSION) only: explicitly request a real push (default dry-run); allowed once per session; production callers ignore it"
+
+# ---------------- gideon-calendar ----------------
+[[capability]]
+id = "calendar.events"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Family / school calendar events in a date range"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.calendar:events"
+verified = "2026-10-17 read-only test via HA on the MacBook, see progress.md"
+[capability.params.calendar]
+type = "enum"
+values = ["family", "school"]
+required = false
+default = "family"
+help = "family = iCloud family calendar; school = official EXS school calendar"
+[capability.params.start]
+type = "date"
+required = false
+default = "today"
+[capability.params.days]
+type = "int"
+required = false
+default = 7
+min = 1
+max = 62
+
+[[capability]]
+id = "calendar.create_event"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Add a one-off event to the family calendar"
+kind = "write"
+status = "enabled"
+handler = "gideon.connectors.calendar_write:create_event"
+verify = "gideon.connectors.calendar_write:verify_create"
+verified = "2026-10-18 accepted with Alex present: two test events succeeded with read-back ok; rerun with the same id replayed without duplicating"
+[capability.params.title]
+type = "str"
+required = true
+[capability.params.date]
+type = "date"
+required = true
+[capability.params.start]
+type = "time"
+required = true
+help = "HH:MM, family time zone (ignored when all_day=true)"
+[capability.params.end]
+type = "time"
+required = false
+[capability.params.duration_min]
+type = "int"
+required = false
+default = 60
+min = 5
+max = 1440
+[capability.params.location]
+type = "str"
+required = false
+[capability.params.arrangement]
+type = "enum"
+values = ["学校出发", "学校接人", "外出", "到达"]
+required = false
+help = "Written into the description as 「安排：…」 (plan: …); existing HA reminders rely on it"
+[capability.params.notes]
+type = "str"
+required = false
+[capability.params.force_new]
+type = "bool"
+required = false
+default = false
+help = "A duplicate check hit (same / similar title within a day) refuses to create; set true only when Alex explicitly asks for another one"
+[capability.params.all_day]
+type = "bool"
+required = false
+help = "All day (start is 00:00 and ignored)"
+[capability.params.dup_scope]
+type = "enum"
+values = ["nearby", "same_day_all_day"]
+required = false
+help = "Duplicate-check scope (⛔ no default: adding one would change the param hash of old receipts and break same-request_id replays): omitted / nearby = blocks same / similar titles within a day either side; same_day_all_day = blocks only a same / similar all-day event on the target day (for automatic school family-day writes)"
+
+[[capability]]
+id = "calendar.create_recurring"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Recurring event (RRULE / holiday shift)"
+kind = "write"
+status = "enabled"
+handler = "gideon.connectors.calendar_write:create_recurring"
+verify = "gideon.connectors.calendar_write:verify_create_recurring"
+verified = "2026-11-01 on server: created a weekly test series in 2027-01 early morning: RRULE with TZID, a 2027-01-04 school closure auto-moved to 01-06, 3 consistent read-backs, deleted after the test"
+[capability.params.title]
+type = "str"
+required = true
+[capability.params.date]
+type = "date"
+required = true
+help = "Date of the first occurrence (family tz); must match the RRULE"
+[capability.params.start]
+type = "time"
+required = true
+help = "HH:MM, family time zone (written as TZID=America/Vancouver, offset not baked in)"
+[capability.params.duration_min]
+type = "int"
+required = false
+default = 60
+min = 5
+max = 1440
+[capability.params.rrule]
+type = "str"
+required = true
+help = "e.g. FREQ=WEEKLY;BYDAY=MO / FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR / FREQ=MONTHLY;BYMONTHDAY=1; supports FREQ INTERVAL BYDAY BYMONTHDAY COUNT UNTIL"
+[capability.params.until]
+type = "date"
+required = false
+help = "Last day (inclusive); omit when the RRULE already has UNTIL / COUNT"
+[capability.params.location]
+type = "str"
+required = false
+[capability.params.arrangement]
+type = "enum"
+values = ["学校出发", "学校接人", "外出", "到达"]
+required = false
+help = "Written into the description as 「安排：…」; existing HA reminders rely on it (⛔ no VALARM, reminders go through HA)"
+[capability.params.holiday_shift]
+type = "bool"
+required = false
+default = false
+help = "Weekday occurrences on a school holiday (school.day_status open=false) move to the next school day that week; only within 180 days of the start; computed by code, not the model"
+[capability.params.force_new]
+type = "bool"
+required = false
+default = false
+help = "An existing same / similar recurring series refuses to create; set true only when Alex explicitly asks for another one"
+
+[[capability]]
+id = "calendar.delete_event"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Delete a one-off family calendar event (series instances: cancel_occurrence)"
+kind = "write"
+status = "enabled"
+handler = "gideon.connectors.calendar_write:delete_event"
+verify = "gideon.connectors.calendar_write:verify_delete"
+verified = "2026-11-01 on server (test event, deleted afterwards): deleted a one-off test event, read-back confirms it is gone"
+[capability.params.uid]
+type = "str"
+required = true
+help = "uid returned by calendar.events"
+[capability.params.start]
+type = "datetime"
+required = false
+help = "Start of this event (start from calendar.events); searched within a day either side, otherwise the next 400 days"
+
+[[capability]]
+id = "calendar.delete_series"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Delete a whole recurring series (uid + title double lock)"
+kind = "write"
+status = "enabled"
+handler = "gideon.connectors.calendar_write:delete_series"
+verify = "gideon.connectors.calendar_write:verify_delete_series"
+verified = "2026-11-10 on server (owner-requested): six reminder series imported from Google deleted one by one by uid + title, read-back confirms gone, receipts keep the pre-delete full text"
+[capability.params.uid]
+type = "str"
+required = true
+help = "uid returned by calendar.events"
+[capability.params.title]
+type = "str"
+required = true
+help = "Series title, must match the calendar exactly (second lock against a mistyped uid)"
+[capability.params.occurrence]
+type = "datetime"
+required = false
+help = "Start of any instance of the series (start from calendar.events); searched within a day either side, otherwise the next 400 days"
+
+[[capability]]
+id = "calendar.school_day_sync"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Reconcile school-day time blocks"
+kind = "write"
+status = "enabled"
+handler = "gideon.connectors.school_day:sync"
+verify = "gideon.connectors.school_day:verify_sync"
+verified = "2026-11-10 on server: real school calendar + real iCloud created 4 series (EXS grades, After school, art class) with read-back ok; calendar.events read-back for 11-10..12-04: no blocks on closure days, family day with adjusted hours; a second reconcile wrote nothing"
+[capability.params.dry_run]
+type = "bool"
+required = false
+default = false
+help = "Only compute the change list, do not write"
+[capability.params.expect]
+type = "str"
+required = false
+help = "sig from the previous dry run; if given, write only when nothing changed (otherwise failed, nothing written), so the notification equals what is written"
+[capability.params.observe]
+type = "bool"
+required = false
+default = false
+help = "Record a one-day revoke observation; passed only by the daily watch"
+
+[[capability]]
+id = "calendar.update_event"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Edit an event (location / title / notes / time; instance, series or following)"
+kind = "write"
+status = "enabled"
+handler = "gideon.connectors.calendar_write:update_event"
+verify = "gideon.connectors.calendar_write:verify_update"
+verified = "2026-11-01 on server (test events, deleted afterwards): one-off event location / notes / time changes, and a test series with series / occurrence / following scopes once each, read-back ok"
+[capability.params.uid]
+type = "str"
+required = true
+[capability.params.scope]
+type = "enum"
+values = ["occurrence", "series", "following"]
+required = false
+default = "series"
+help = "occurrence = only one instance (needs occurrence); series = whole series (also for one-off events); following = from occurrence onward"
+[capability.params.occurrence]
+type = "datetime"
+required = false
+help = "Required for scope=occurrence / following: original start of that instance (start from calendar.events)"
+[capability.params.title]
+type = "str"
+required = false
+[capability.params.location]
+type = "str"
+required = false
+help = "Empty string = clear the location"
+[capability.params.notes]
+type = "str"
+required = false
+[capability.params.start]
+type = "datetime"
+required = false
+help = "New start (family tz); for scope=series only the clock time is used"
+[capability.params.end]
+type = "datetime"
+required = false
+help = "New end; omitted keeps the original duration"
+[capability.params.notes_append]
+type = "str"
+required = false
+help = "Append a paragraph to the notes (based on the notes at write time; skipped if already present)"
+[capability.params.require_single]
+type = "bool"
+required = false
+help = "true = edit one-off events only; a recurring series is refused (failed, unchanged)"
+
+[[capability]]
+id = "calendar.cancel_occurrence"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Cancel one instance of a recurring event (absence / skip once)"
+kind = "write"
+status = "enabled"
+handler = "gideon.connectors.calendar_write:cancel_occurrence"
+verify = "gideon.connectors.calendar_write:verify_cancel"
+verified = "2026-11-01 on server (test series, deleted afterwards): cancelled the 2027-01-13 instance, EXDATE read back"
+[capability.params.uid]
+type = "str"
+required = true
+help = "uid returned by calendar.events"
+[capability.params.occurrence]
+type = "datetime"
+required = true
+help = "Original start of this instance (start from calendar.events)"
+
+[[capability]]
+id = "calendar.move_occurrence"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Change the time of one instance of a recurring event"
+kind = "write"
+status = "enabled"
+handler = "gideon.connectors.calendar_write:move_occurrence"
+verify = "gideon.connectors.calendar_write:verify_move"
+verified = "2026-10-21 on server (owner-authorized): moved a class instance 11:40->12:40, read back with duration kept, then moved back and read back consistent"
+[capability.params.uid]
+type = "str"
+required = true
+[capability.params.occurrence]
+type = "datetime"
+required = true
+[capability.params.new_start]
+type = "datetime"
+required = true
+[capability.params.new_end]
+type = "datetime"
+required = false
+
+[[capability]]
+id = "calendar.update_series"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Split a recurring series (end the old one with UNTIL + new series)"
+kind = "write"
+status = "disabled"
+handler = "gideon.connectors.calendar_write:update_series"
+verify = "gideon.connectors.calendar_write:verify_update_series"
+note = "Kept disabled; ⛔ not for the 1-hour-late bug"
+[capability.params.uid]
+type = "str"
+required = true
+help = "uid returned by calendar.events (the series to split)"
+[capability.params.until]
+type = "datetime"
+required = true
+help = "Last occurrence kept in the old series (start from calendar.events; clock time must match the series)"
+[capability.params.new_start]
+type = "datetime"
+required = true
+help = "Start of the new series' first occurrence (family-tz local time, computed with current tzdata, no stale offset baked in)"
+[capability.params.new_end]
+type = "datetime"
+required = false
+help = "End of the new first occurrence; omitted keeps the old duration"
+[capability.params.rrule]
+type = "str"
+required = false
+help = "RRULE of the new series; omitted copies the old one (must be given explicitly when the old RRULE has UNTIL/COUNT, to avoid inheriting the old ending)"
+
+[[capability]]
+id = "calendar.fix_timezone"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Replace the stale embedded VTIMEZONE of a series (iCloud does not save it)"
+kind = "write"
+status = "disabled"
+handler = "gideon.connectors.calendar_write:fix_timezone"
+verify = "gideon.connectors.calendar_write:verify_fix_timezone"
+note = "Failed on real hardware; kept disabled"
+[capability.params.uid]
+type = "str"
+required = true
+help = "uid returned by calendar.events"
+
+[[capability]]
+id = "calendar.to_utc"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Rewrite a series in UTC (fixes HA showing it 1 hour late)"
+kind = "write"
+status = "enabled"
+handler = "gideon.connectors.calendar_write:to_utc"
+verify = "gideon.connectors.calendar_write:verify_to_utc"
+verified = "2026-10-20 via HA/iCloud on the MacBook: the piano series + 8 other series PUT one by one with If-Match, iCloud read-back keeps UTC (utc_only, digest unchanged), HA November times = October times; see progress.md"
+[capability.params.uid]
+type = "str"
+required = true
+help = "uid returned by calendar.events"
+
+[[capability]]
+id = "calendar.audit_timezone"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Audit events whose embedded VTIMEZONE disagrees with tzdata (read-only)"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.calendar_write:audit_timezone"
+verified = "2026-10-20 read-only via HA on the MacBook: 12 resources, 10 embedded blocks, 9 reported diverging from 11-01; see progress.md"
+
+[[capability]]
+id = "calendar.course_find"
+runs_on = ["server"]
+expert = "gideon-calendar"
+title = "Extracurricular / community classes: search the family calendar for a day or start date"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.course_find:course_find"
+verified = "2026-12-06 on server, real family calendar via HA (one 4.8 s read of a ~10-month window) + real MyCity snapshot + read-only Gmail: answered a real question that there is no skating class this Sunday and the series starts on a later date; listed 3 MyCity community classes; a miss listed all three sources checked; see progress.md"
+[capability.params.query]
+type = "str"
+required = true
+help = "Class name (滑冰 / ballet / 钢琴 / 社区课) or the original question containing it"
+[capability.params.date]
+type = "str"
+required = false
+help = "today / tomorrow / YYYY-MM-DD / 这周日 / 下周六 / 这周末; omitted = the day in the question, or just the series range and next occurrence"
+
+[[capability]]
+id = "school.day_status"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Is Mia in school on a day (official EXS calendar, with source)"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.school:day_status"
+verified = "2026-10-20 read-only via HA on server: 2026-10-30 (Pro-D) open=false basis=[No School on Oct 30], 2026-10-20 open=true; see progress.md"
+[capability.params.date]
+type = "date"
+required = false
+default = "today"
+
+[[capability]]
+id = "school.calendar_snapshot"
+runs_on = ["server", "mac"]
+expert = "gideon-calendar"
+title = "Next 400 days of the EXS calendar (for school-calendar-watch only)"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.school:calendar_snapshot"
+verified = "2026-10-20 read-only via HA on server, see progress.md"
+
+[[capability]]
+id = "school.routine"
+runs_on = ["server"]
+expert = "gideon-calendar"
+title = "Weekday of a regular class / whether it is on a day"
+kind = "read"
+status = "enabled"
+verified = "2026-11-05 on server with the real DB + real Qwen: empty library timetable -> searched the cache -> post image transcribed on the spot -> timetable extracted and stored -> answered Tuesday with evidence; see progress.md"
+handler = "gideon.connectors.school_know:school_routine"
+[capability.params.subject]
+type = "str"
+required = true
+help = "Subject: library / PE / music / swimming / thinklab / 图书馆 / 体育 etc. (Chinese and English aliases accepted)"
+[capability.params.date]
+type = "str"
+required = false
+help = "today / tomorrow / YYYY-MM-DD; omitted = only the weekdays of this class"
+
+[[capability]]
+id = "school.cache_search"
+runs_on = ["server"]
+expert = "gideon-calendar"
+title = "School content cache search (check first; on a miss / stale search live)"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.school_cache:cache_search"
+verified = "2026-10-29 tested on server against the real Synology DB, see progress.md"
+[capability.params.query]
+type = "str"
+required = false
+help = "Keywords or question; school content is mostly English, prefer English terms (e.g. book fair); semantic search also accepts Chinese; empty = most recent"
+[capability.params.source]
+type = "str"
+required = false
+help = "klasso or exs; omitted = both"
+[capability.params.since]
+type = "str"
+required = false
+help = "Earliest publish date YYYY-MM-DD"
+[capability.params.until]
+type = "str"
+required = false
+help = "Latest publish date YYYY-MM-DD"
+[capability.params.klass]
+type = "str"
+required = false
+help = "Class / grade (substring match, e.g. Grade 5)"
+[capability.params.limit]
+type = "int"
+required = false
+default = 5
+help = "Max results (<=10)"
+
+[[capability]]
+id = "school.exs_search"
+runs_on = ["server"]
+expert = "gideon-calendar"
+title = "Read-only EXS parent-portal search of notices and PDFs"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.school_search:exs_search"
+verified = "2026-10-29 on server (CDP login on friday): 38 notices; \"concert christmas music\" matched one newsletter line only; \"sign-up registration\" matched 13; see progress.md"
+[capability.params.query]
+type = "str"
+required = true
+help = "Keywords, space separated (<=8), English, e.g. concert christmas"
+[capability.params.since]
+type = "str"
+required = false
+help = "Earliest notice publish date YYYY-MM-DD"
+[capability.params.until]
+type = "str"
+required = false
+help = "Latest notice publish date YYYY-MM-DD"
+
+[[capability]]
+id = "school.klasso_search"
+runs_on = ["server"]
+expert = "gideon-calendar"
+title = "Read-only Klasso search: posts / notices / conversations"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.school_search:klasso_search"
+verified = "2026-11-06 on server (read-only API interception over CDP on friday, no innerText read, no page clicks): refreshed=true without warning, 57 cached items, keyword hits in posts, notices and conversations; see progress.md"
+[capability.params.query]
+type = "str"
+required = true
+help = "Keywords, space separated (<=8), English"
+[capability.params.since]
+type = "str"
+required = false
+help = "Earliest item date YYYY-MM-DD"
+[capability.params.until]
+type = "str"
+required = false
+help = "Latest item date YYYY-MM-DD"
+[capability.params.refresh]
+type = "bool"
+required = false
+default = true
+help = "Read-only refresh first (default true); false searches the local cache only"
+
+[[capability]]
+id = "school.klasso_reply"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Reply to a teacher in Klasso (write, sent only after Alex confirms): posts one message in the Klasso conversation that triggered the notification (announcements go to the existing 1:1 with that teacher); Alex sees the text first and it is sent only on his 「做」, Alex only; after sending, my latest message in the conversation must read back equal to the text"
+kind = "write"
+status = "enabled"
+verified = "2026-11-17 on server (⛔ Send not clicked): rehearsal on a teacher announcement -> detected canReply=false, routed to the owner-teacher 1:1 (2 members checked), recipient matched, multi-line text typed and read back equal, Send enabled, then cleared and the local draft saved empty; verify on an earlier sent message: equal -> true, one char changed -> false. First real send awaits an owner-confirmed reply"
+handler = "gideon.connectors.klasso_reply:send_reply"
+verify = "gideon.connectors.klasso_reply:verify"
+[capability.params.conv_id]
+type = "str"
+required = true
+pattern = "conv\\.[A-Za-z0-9]{10,40}"
+help = "Klasso conversation id (conv.01M…); in a Feishu thread code pins it from the notification record, whatever the model passes is replaced"
+[capability.params.body]
+type = "str"
+required = true
+help = "Full message text (per Alex's intent, usually English; <=1500 chars); shown to Alex verbatim first, sent only after he confirms"
+[capability.params.teacher]
+type = "str"
+required = false
+help = "Teacher display name (sender in the notification record; checked against the conversation before sending)"
+[capability.params.teacher_id]
+type = "str"
+required = false
+pattern = "person\\.[0-9a-f-]{36}"
+help = "Teacher's Klasso person id (pinned in the notification record); omitted = announcement author, or the other party of a 1:1"
+
+# ---------------- gideon-android ----------------
+[[capability]]
+id = "android.checkin_status"
+runs_on = ["server"]
+expert = "gideon-android"
+title = "Wandou / Wukong check-in status (server-local, read-only: state files, log outcomes, cron, phone power)"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.android:checkin_status"
+verified = "2026-10-22 read-only test on server, see progress.md"
+[capability.params.app]
+type = "enum"
+values = ["wandou", "wukong"]
+required = false
+
+[[capability]]
+id = "android.checkin_resume"
+expert = "gideon-android"
+title = "Rerun one failed check-in phase"
+kind = "write"
+status = "proposed"
+note = "Needs the gate schedule-consumption order and device-level mutual exclusion fixed first"
+
+# ---------------- gideon-muse ----------------
+[[capability]]
+id = "muse.chat"
+runs_on = ["server"]
+expert = "gideon-muse"
+title = "Say one line to Muse (via the Meta AI app on MI 6: English only, passes the privacy gate, avoids check-in windows; reads back Muse's reply, transcript archived on the Synology; Muse unavailable / logged out is reported to Alex by the system bot; an incomplete single reply goes only to the caller, no DM; ⛔ never taps Allow for Alex)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-10 on server: sent 6 real lines from MI 6, receipts succeeded, verify read back two rows in gideon.muse_turn; a 5-part long reply stitched by scrolling; tap options listed not tapped; same request_id replay did not resend; screen read back Dozing + locked afterwards; muse.down DM delivered to Alex via the system bot"
+handler = "gideon.connectors.musechat:chat"
+verify = "gideon.connectors.musechat:verify"
+[capability.params.text]
+type = "str"
+required = true
+help = "What to say to Muse (printable English ASCII, <=1500 chars; ⛔ no address / phone / email / price concessions)"
+[capability.params.album]
+type = "str"
+required = false
+help = "Send photos too: album pushed by Gideon to MI 6 (only Gideon-<id>, under /sdcard/Pictures), attached in filename order via the system photo picker"
+[capability.params.photos]
+type = "int"
+required = false
+min = 1
+max = 10
+help = "Expected number of photos in the album (checked; mismatch = not sent); only with album"
+
+[[capability]]
+id = "muse.approve"
+runs_on = ["server"]
+expert = "gideon-muse"
+title = "Check Muse's approval sheet and tap it ourselves (via the Meta AI app on MI 6): only for the action Gideon asked Muse to do (kind=publish / renew / read lookup); a publish sheet's title / price (/ description / photo count when shown) must equal Alex's final draft item by item to tap Allow, otherwise Deny; unrecognized / other item ⛔ no tap; ⛔ never 'Always allow'; read back that the sheet disappeared"
+kind = "write"
+status = "enabled"
+verified = "2026-12-07 on server: asked Muse to edit a test listing price, a real approval sheet \"edit Marketplace listing\" appeared; muse.approve kind=publish -> succeeded, decision=skip (edit is not publish), nothing tapped; the same sheet via the real tap path tapped Deny: sheet gone, Muse replied the edit was declined, verify passed, screen off afterwards. Re-tested after 3 review rounds: same skip; real Deny read back two screens with no buttons. Allow uses the same code path; a real Allow awaits the next publish"
+handler = "gideon.connectors.museapprove:approve"
+verify = "gideon.connectors.museapprove:verify"
+[capability.params.kind]
+type = "enum"
+values = ["publish", "renew", "read"]
+required = true
+help = "Which action Gideon asked Muse for: publish = publish listing, renew = renew, read = read-only status lookup"
+[capability.params.title]
+type = "str"
+required = false
+help = "Expected title (required for publish: Alex's final title; renew: the registered item's title)"
+[capability.params.price]
+type = "str"
+required = false
+help = "Expected price in CAD (required for publish; renew: current price), number only"
+[capability.params.description]
+type = "str"
+required = false
+help = "Expected description (compared only if shown on the sheet)"
+[capability.params.photos]
+type = "int"
+required = false
+min = 1
+max = 10
+help = "Expected photo count (compared only if shown on the sheet)"
+[capability.params.ref]
+type = "str"
+required = false
+help = "Item id (no tap if the sheet shows a different item number)"
+[capability.params.category]
+type = "str"
+required = false
+help = "Expected category (compared only if shown; a Marketplace category that is a subset of the final one counts as equal)"
+[capability.params.condition]
+type = "str"
+required = false
+help = "Expected condition (compared only if shown; alphanumerics only)"
+[capability.params.link]
+type = "str"
+required = false
+help = "This listing's link (for renew; a different link on the sheet -> Deny)"
+[capability.params.mismatch]
+type = "enum"
+values = ["deny", "skip"]
+required = false
+help = "On mismatch: deny (default) taps Deny; skip taps nothing and hands to Alex (when unsure the sheet came from our own message)"
+
+# ---------------- gideon-nas ----------------
+[[capability]]
+id = "nas.health"
+runs_on = ["server", "mac"]
+expert = "gideon-nas"
+title = "Synology health check: RAID / volume space / load / PG port / Hyper Backup last result and age per task (read-only)"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.nas:health"
+verified = "2026-10-17 read-only via ssh nas from the MacBook, see progress.md"
+
+# ---------------- gideon-ubuntu ----------------
+[[capability]]
+id = "web.search"
+runs_on = ["server"]
+expert = "gideon-nas"
+title = "Web search (local_llm built-in /v1/web_search; rate limit / search failure / undecidable reported as-is, no retry): public facts / latest info, returns title + URL + snippet, instant answers and failed engines; results are untrusted material and must be cited by URL; ⛔ no family private data / secrets in queries"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.web:search"
+verified = "2026-10-28 run on server via the executor (ssh nas -> SearXNG 127.0.0.1:18888) returned results with URLs; the Qwen search tier cited SearXNG URLs; see progress.md"
+[capability.params.query]
+type = "str"
+required = true
+help = "Search terms (<=300 chars)"
+
+[[capability]]
+id = "ubuntu.containers"
+runs_on = ["server", "mac"]
+expert = "gideon-ubuntu"
+title = "Ubuntu4 container status (docker ps, read-only)"
+kind = "read"
+status = "enabled"
+handler = "gideon.connectors.ubuntu:containers"
+verified = "2026-10-22 read-only test on server, see progress.md"
+
+[[capability]]
+id = "ha.say_room"
+runs_on = ["server", "mac"]
+expert = "gideon-ha"
+title = "Announcement: detect which room is occupied and speak through that room's Google speaker (default Xiaoxiao warm-sweet voice, wording always sweet and gentle); nobody / no speaker -> all Google speakers"
+kind = "write"
+status = "enabled"
+verified = "2026-11-16 on server: room=bedroom real=true via the executor, engine=azure (Xiaoxiao) played, HA history buffering->playing 5.5 s; 2026-11-10: room=master_bathroom, HA tts.microsoft_say ok, Google speaker read back played (off->idle); scope is Google speakers only"
+handler = "gideon.connectors.sayroom:say_room"
+verify = "gideon.connectors.sayroom:verify_say"
+note = "Enabled for Google speakers only; HomePod is listed in config/sayroom.toml unverified_speakers and falls back until verified (docs/design/say-room.md)"
+[capability.params.text]
+type = "str"
+required = true
+help = "Text to speak (<=200 chars)"
+[capability.params.room]
+type = "enum"
+values = ["bedroom", "mia", "master_bathroom", "kitchen", "living_room", "working_room", "laundry", "closet", "second_bathroom"]
+required = false
+help = "A specific room skips occupancy detection (tests / explicit room); omitted = chosen by occupancy sensors"
+[capability.params.service]
+type = "str"
+required = false
+help = "Source service name (written into the Feishu message header for the reply channel)"
+[capability.params.evidence]
+type = "str"
+required = false
+help = "Evidence location (log path / command / receipt id), written into the Feishu message header"
+[capability.params.images]
+type = "str"
+required = false
+help = "Images for the Feishu channel: JSON [[local path, caption], …]; ignored by Bark"
+[capability.params.evidence_files]
+type = "str"
+required = false
+help = "This run's evidence screenshots: JSON [local path, …]; only images under the category's evidence_paths, copied as read-only snapshots + sha256 into notify_ctx; the system bot accepts only hash-matching screenshots as fix evidence; ignored by Bark"
+[capability.params.to]
+type = "str"
+required = false
+pattern = "^(alex|sam)(,(alex|sam))?$"
+help = "Feishu recipients (default per category table: Alex, plus Sam for notify_sam categories); used for per-person resends"
+[capability.params.real]
+type = "bool"
+required = false
+default = false
+help = "Dev sessions (GIDEON_DISPATCH_SESSION) only: default dry-run is silent, real=true actually plays (max 2 per session)"
+
+[[capability]]
+id = "ha.echo_announce"
+runs_on = ["server"]
+expert = "gideon-ha"
+title = "Office Echo (alexa_media) announces one English line (with chime); Echo offline -> failed with echo-offline, no fallback speaker"
+kind = "write"
+status = "enabled"
+verified = "2026-11-16 on server: really played \"Gideon test. Free parking time at the charger is over. Please unplug.\" via the executor, read back call=ok, log=unknown, Echo idle"
+handler = "gideon.connectors.echo:echo_announce"
+verify = "gideon.connectors.echo:verify_announce"
+note = "Charger unplug reminders use only this Echo; English only, Alexa does not speak Mandarin (docs/design/tesla-charge-remind.md)"
+[capability.params.text]
+type = "str"
+required = true
+help = "English text to speak (printable ASCII, <=200 chars; Alexa is silent on Chinese)"
+[capability.params.real]
+type = "bool"
+required = false
+default = false
+help = "Dev sessions (GIDEON_DISPATCH_SESSION) only: default dry-run is silent, real=true actually plays (capped per session)"
+
+[[capability]]
+id = "idle.register"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Register an item for resale: use when Alex says \"this is X, bought for N yuan / dollars\" (RMB/CAD converted at the day's rate with source; condition and floor optional; photos/videos under the Synology resale folder /volume1/家/闲置/<folder>/). A scheduled job then researches pricing and sends Alex a Marketplace draft card to review; ⛔ no need to wait in the chat"
+kind = "write"
+status = "enabled"
+verified = "2026-11-01 on server: registered one item via the executor, read-back ok (see progress.md)"
+handler = "gideon.connectors.idle:register"
+verify = "gideon.connectors.idle:verify_register"
+[capability.params.name]
+type = "str"
+required = true
+help = "What the item is (Alex's words, e.g. Sony WH-1000XM4 耳机)"
+[capability.params.folder]
+type = "str"
+required = false
+help = "Subfolder under /volume1/家/闲置/ on the Synology holding this item's photos/videos"
+[capability.params.price]
+type = "str"
+required = false
+help = "Original price (number)"
+[capability.params.currency]
+type = "str"
+required = false
+help = "Original currency RMB or CAD, default CAD"
+[capability.params.condition]
+type = "str"
+required = false
+help = "Condition: new / like new / good / fair / parts"
+[capability.params.floor_cad]
+type = "str"
+required = false
+help = "Floor price (CAD), optional"
+[capability.params.notes]
+type = "str"
+required = false
+help = "Notes (accessories, defects, etc.)"
+
+[[capability]]
+id = "idle.list"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "List resale registrations and status (registered/researched/drafted/approved/…), filterable by status (read-only)"
+kind = "read"
+status = "enabled"
+verified = "2026-11-01 on server: listed registered items via the executor"
+handler = "gideon.connectors.idle:list_items"
+[capability.params.status]
+type = "str"
+required = false
+help = "Only this status"
+
+[[capability]]
+id = "invest.trades"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Recurring-investment query: totals by month / ticker (buys, sells, net invested per currency) or trade details (booked from ExampleBroker trade-confirmation emails)"
+kind = "read"
+status = "enabled"
+verified = "2026-11-04 on server: read the real invest_trade table via the executor; monthly / ticker totals and details match the rows"
+handler = "gideon.connectors.invest:trades"
+[capability.params.month]
+type = "str"
+required = false
+help = "Only this month, YYYY-MM"
+[capability.params.symbol]
+type = "str"
+required = false
+help = "Only this ticker, e.g. XDIV"
+[capability.params.group]
+type = "str"
+required = false
+help = "month (default) / symbol / detail"
+
+[[capability]]
+id = "idle.floor_check"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Does an offer meet the floor (returns only satisfied yes / no, never the floor; used by Muse via the public MCP endpoint)"
+kind = "read"
+status = "enabled"
+verified = "2026-11-02 on server: via the executor (principal mcp:muse) against the real DB, results as expected"
+handler = "gideon.connectors.idle:floor_check"
+[capability.params.item_id]
+type = "str"
+required = true
+help = "Resale registration id"
+[capability.params.offer_cad]
+type = "str"
+pattern = "^[0-9]{1,7}(\\.[0-9]{1,2})?$"
+required = true
+help = "Buyer offer (CAD)"
+
+[[capability]]
+id = "idle.scrub_text"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Outgoing-message leak check (address / phone / email / \"I'm at home\"; code-based, returns hit categories; used by Muse via the public MCP endpoint)"
+kind = "read"
+status = "enabled"
+verified = "2026-11-02 on server: via the executor (principal mcp:muse) against real text, results as expected"
+handler = "gideon.connectors.idle:scrub_text"
+[capability.params.text]
+type = "str"
+required = true
+help = "Outgoing text to check"
+[capability.params.ask_id]
+type = "str"
+required = false
+pattern = "^ask-[0-9a-f]{8}$"
+help = "Confirmation id of an approved meetup; Muse DMs only"
+[capability.params.item_id]
+type = "str"
+required = false
+pattern = "^idle-[0-9a-f]{8}$"
+help = "Resale registration id of the approved meetup"
+[capability.params.buyer]
+type = "str"
+required = false
+help = "Full display name of the buyer of the approved meetup"
+[capability.params.buyer_thread]
+type = "str"
+required = false
+pattern = "^[A-Za-z0-9_-]{3,80}$"
+help = "Messenger conversation id currently open when sending the meetup DM"
+
+[[capability]]
+id = "ha.climate_set"
+runs_on = ["server"]
+expert = "gideon-ha"
+title = "Set the thermostat target (18-26°C, only climate.nest, never turns it on; used by Grok in the car via the public MCP endpoint)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-04 on server: ha.climate_set temp_c=24 via the executor really set climate.nest (heat_cool range 22.5-25.5 read back), original values restored afterwards"
+handler = "gideon.connectors.haset:climate_set"
+verify = "gideon.connectors.haset:verify_set"
+[capability.params.temp_c]
+type = "int"
+required = true
+min = 18
+max = 26
+help = "Target temperature (°C)"
+[capability.params.real]
+type = "bool"
+required = false
+default = false
+help = "Dev sessions (GIDEON_DISPATCH_SESSION) only: default dry-run, real=true actually acts (capped per session); not in the public MCP parameter allowlist"
+
+[[capability]]
+id = "ha.cover_set"
+runs_on = ["server"]
+expert = "gideon-ha"
+title = "Open / close the living-room curtain (only cover.living_room_curtain; used by Grok in the car via the public MCP endpoint)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-04 on server: ha.cover_set open->close via the executor on the real curtain, read back open / closed"
+handler = "gideon.connectors.haset:cover_set"
+verify = "gideon.connectors.haset:verify_set"
+[capability.params.action]
+type = "enum"
+values = ["open", "close"]
+required = true
+help = "open / close"
+[capability.params.real]
+type = "bool"
+required = false
+default = false
+help = "Dev sessions (GIDEON_DISPATCH_SESSION) only: default dry-run, real=true actually acts (capped per session); not in the public MCP parameter allowlist"
+
+[[capability]]
+id = "muse.owner_confirm"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Ask Alex about decisions Muse needs: creates a confirmation + Lark card with Approve / Decline buttons (concession / meetup time and place / price change / mark sold; below-floor is refused by code; idle-run relays the decision to Muse; used by Muse via the public MCP endpoint)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-04 on server: sent a real test card to Alex, got message_id; 2026-11-11: test item concession 90 < floor 100 -> refused by code with a card; meetup -> pending with a button card, verify read back card_mid from the DB; same request_id replay did not resend"
+handler = "gideon.connectors.muse:owner_confirm"
+verify = "gideon.connectors.muse:verify_owner"
+[capability.params.item_id]
+type = "str"
+required = true
+help = "Resale registration id"
+[capability.params.summary]
+type = "str"
+required = true
+help = "What Alex must confirm (<=300 chars)"
+[capability.params.kind]
+type = "enum"
+values = ["concession", "meetup", "price_change", "mark_sold", "other"]
+required = false
+default = "other"
+help = "concession / meetup (time and place) / price_change (listing price) / mark_sold / other"
+[capability.params.buyer]
+type = "str"
+required = false
+help = "Buyer name (optional, <=60 chars)"
+[capability.params.amount_cad]
+type = "str"
+pattern = "^[0-9]{1,7}(\\.[0-9]{1,2})?$"
+required = false
+help = "Amount in CAD (required for concession / price change / mark sold; below floor is refused by code)"
+[capability.params.pickup]
+type = "str"
+required = false
+help = "Pickup time and place (optional)"
+[capability.params.buyer_thread]
+type = "str"
+required = false
+pattern = "^[A-Za-z0-9_-]{3,80}$"
+help = "Original Messenger DM id for a meetup, used to authorize sending the actual address privately"
+[capability.params.real]
+type = "bool"
+required = false
+default = false
+help = "Dev sessions (GIDEON_DISPATCH_SESSION) only: default dry-run, real=true actually acts (capped per session); not in the public MCP parameter allowlist"
+
+[[capability]]
+id = "idle.record_sale"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Muse reports a sale: creates a \"mark sold\" confirmation for Alex (⛔ never changes status directly; only on Alex's approval: listed -> sold, buyer / price / time / pickup recorded, Muse told to mark sold, a sale card pushed; used by Muse via the public MCP endpoint)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-04 on server: test item listed->sold read back; 2026-11-11 (confirmation-only version): calling on a withdrawn test item -> failed \"only listed items can be marked sold\", no card; confirmation / card / read-back share _ask with muse.owner_confirm (verified the same day)"
+handler = "gideon.connectors.muse:record_sale"
+verify = "gideon.connectors.muse:verify_sale"
+[capability.params.item_id]
+type = "str"
+required = true
+help = "Resale registration id"
+[capability.params.price_cad]
+type = "str"
+pattern = "^[0-9]{1,7}(\\.[0-9]{1,2})?$"
+required = true
+help = "Sale price (CAD)"
+[capability.params.buyer]
+type = "str"
+required = false
+help = "Buyer name (optional)"
+[capability.params.pickup]
+type = "str"
+required = false
+help = "Pickup time and place (optional)"
+[capability.params.real]
+type = "bool"
+required = false
+default = false
+help = "Dev sessions (GIDEON_DISPATCH_SESSION) only: default dry-run, real=true actually sends the card; not in the public MCP parameter allowlist"
+
+[[capability]]
+id = "backlog.list"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "List the backlog (grouped by priority, numbered, read-only; used by the system-bot coordinator)"
+kind = "read"
+status = "enabled"
+verified = "2026-11-02 on server: bin/gideon run read the real DB P0 group"
+handler = "gideon.connectors.coord:backlog_list"
+[capability.params.priority]
+type = "str"
+required = false
+help = "Only P0/P1/P2/P3"
+[capability.params.status]
+type = "str"
+required = false
+help = "Only open/doing/blocked"
+
+[[capability]]
+id = "backlog.show"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Show a backlog item (details: acceptance / notes / recent log, read-only)"
+kind = "read"
+status = "enabled"
+verified = "2026-11-02 on server: unit tests + same read path as backlog.list"
+handler = "gideon.connectors.coord:backlog_show"
+[capability.params.id]
+type = "str"
+required = true
+help = "Backlog id bl-xxxxxxxx"
+
+[[capability]]
+id = "backlog.add"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Create a backlog item (coordinator: after Alex approves the plan, with his words + evidence)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-02 on server: bin/gideon run created a temporary item in the real DB with read-back ok, then note / drop read back ok"
+handler = "gideon.connectors.coord:backlog_add"
+verify = "gideon.connectors.coord:verify_add"
+[capability.params.title]
+type = "str"
+required = true
+help = "Title"
+[capability.params.kind]
+type = "str"
+required = false
+help = "feature/bug/chore/idea/ops"
+[capability.params.priority]
+type = "str"
+required = false
+help = "P0..P3, default P1"
+[capability.params.expert]
+type = "str"
+required = false
+help = "Domain expert, default gideon-dev"
+[capability.params.acceptance]
+type = "str"
+required = false
+help = "Acceptance criteria, separated by semicolons or newlines"
+[capability.params.notes]
+type = "str"
+required = false
+help = "Notes: Alex's words and evidence"
+[capability.params.auto]
+type = "bool"
+required = false
+help = "Auto-dispatchable"
+
+[[capability]]
+id = "backlog.note"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Note (append a note to a backlog item)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-02 on server: bin/gideon run noted a temporary item in the real DB, read-back ok"
+handler = "gideon.connectors.coord:backlog_note"
+verify = "gideon.connectors.coord:verify_transition"
+[capability.params.id]
+type = "str"
+required = true
+help = "Backlog id"
+[capability.params.text]
+type = "str"
+required = true
+help = "Note text"
+
+[[capability]]
+id = "backlog.reopen"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Reopen (reopen a done / dropped backlog item)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-02 on server: unit tests + same transition path as drop"
+handler = "gideon.connectors.coord:backlog_reopen"
+verify = "gideon.connectors.coord:verify_transition"
+[capability.params.id]
+type = "str"
+required = true
+help = "Backlog id"
+[capability.params.text]
+type = "str"
+required = false
+help = "Reason"
+
+[[capability]]
+id = "backlog.drop"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Drop (drop a backlog item; reason required)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-02 on server: bin/gideon run dropped a temporary item in the real DB, read back dropped"
+handler = "gideon.connectors.coord:backlog_drop"
+verify = "gideon.connectors.coord:verify_transition"
+[capability.params.id]
+type = "str"
+required = true
+help = "Backlog id"
+[capability.params.text]
+type = "str"
+required = true
+help = "Reason"
+
+[[capability]]
+id = "queue.status"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Show the queue (dispatch queue: human-set order + paused or not + dispatcher running, read-only; single source = dispatch order.txt)"
+kind = "read"
+status = "enabled"
+verified = "2026-11-02 on server: bin/gideon run read the real queue"
+handler = "gideon.connectors.coord:queue_status"
+
+[[capability]]
+id = "queue.add"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Enqueue (append backlog items to the dispatch queue, marking them auto-dispatchable; items involving public exposure / car control / spending / login authorization are not queued)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-02 on server: real handler + verify in an isolated state dir, order.txt read-back ok"
+handler = "gideon.connectors.coord:queue_add"
+verify = "gideon.connectors.coord:verify_queue"
+[capability.params.ids]
+type = "str"
+required = true
+help = "Backlog ids, one or more (space or comma separated)"
+
+[[capability]]
+id = "queue.insert_after"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Insert (place backlog items after another queued item)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-02 on server: real handler + verify in an isolated state dir, order read-back ok"
+handler = "gideon.connectors.coord:queue_insert_after"
+verify = "gideon.connectors.coord:verify_queue"
+[capability.params.ids]
+type = "str"
+required = true
+help = "Backlog ids to insert"
+[capability.params.after]
+type = "str"
+required = true
+help = "Insert after this item (already queued), or front = at the front"
+
+[[capability]]
+id = "queue.pause"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Pause (pause auto-dispatch via the drain switch; the current item finishes)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-02 on server: real handler + verify in an isolated state dir, drain read-back ok"
+handler = "gideon.connectors.coord:queue_pause"
+verify = "gideon.connectors.coord:verify_pause"
+
+[[capability]]
+id = "queue.resume"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Resume (resume auto-dispatch)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-02 on server: real handler + verify in an isolated state dir, drain read-back ok"
+handler = "gideon.connectors.coord:queue_resume"
+verify = "gideon.connectors.coord:verify_pause"
+
+[[capability]]
+id = "dispatch.status"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Dispatch status (dispatcher: running / current item / paused / blocked / recent results, read-only)"
+kind = "read"
+status = "enabled"
+verified = "2026-11-02 on server: bin/gideon run read the real dispatcher state"
+handler = "gideon.connectors.coord:dispatch_status"
+
+[[capability]]
+id = "feishu.recent_threads"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Read recent bot conversations (read-only, Alex only)"
+kind = "read"
+status = "enabled"
+verified = "2026-11-03 on server: Feishu API read 2 Elsa chats and 20 threads within 72h, human/bot roles labelled correctly"
+handler = "gideon.connectors.feishu_threads:recent_threads"
+[capability.params.bot]
+type = "str"
+required = false
+help = "elsa (default) or system"
+[capability.params.hours]
+type = "str"
+required = false
+help = "Look-back hours, default 48, max 336"
+[capability.params.keyword]
+type = "str"
+required = false
+help = "Keep only threads containing this keyword"
+
+[[capability]]
+id = "mcpgw.kill"
+runs_on = ["server"]
+expert = "gideon-hosts"
+title = "Close the endpoint (one-tap shutdown of the public MCP endpoint; writes a kill flag, reads back 403 from the gateway; used by a Lark card button, Alex only; reopening only via bin/gideon-mcp resume on the server)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-08 on server: real gateway 10.0.1.6:18765 running; the system bot sent a real card to Alex; Alex's union_id via handle_card_action -> executor mcpgw.kill, receipt succeeded, verify {killed:true,http:403,serving:true}, card read back \"closed\", probe --expect-closed 3/3; resumed afterwards"
+handler = "gideon.mcpgw.killswitch:kill"
+verify = "gideon.mcpgw.killswitch:verify_kill"
+[capability.params.if_not_resumed_since]
+type = "int"
+required = false
+help = "For the Feishu bot button / restart catch-up (click time in ns): skip if someone resumed on the server after it (atomic check under kill.lock)"
+
+[[capability]]
+id = "gmail.send_reply"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Reply to an email (one English reply from alex@example.com, single recipient, threaded on the original; Alex sees the draft first and it is sent only on his 「做」, Alex only; reads back the message in Sent)"
+kind = "write"
+status = "enabled"
+verified = "2026-11-09 on server: a self-test mail to alex@example.com only, receipt succeeded, Sent read back with matching recipient; same request_id replay did not resend; with a fresh state dir (receipt lost) already_sent prevented a resend. First real reply awaits Alex's confirmation"
+handler = "gideon.connectors.gmail:send_reply"
+verify = "gideon.connectors.gmail:verify_reply"
+[capability.params.to]
+type = "str"
+required = true
+pattern = "[A-Za-z0-9._%+\\-]+@[A-Za-z0-9\\-]+(\\.[A-Za-z0-9\\-]+)+"
+help = "Recipient email (exactly one; for a reply use the original sender, shown in parentheses after 「来自」 (from) in the notification)"
+[capability.params.body]
+type = "str"
+required = true
+help = "Full English body (drafted per Alex's intent; shown to Alex verbatim first, sent only after he confirms)"
+[capability.params.subject]
+type = "str"
+required = false
+help = "Subject; omit for replies (auto Re: original subject), only for new mail to a new recipient"
+[capability.params.in_reply_to]
+type = "str"
+required = false
+pattern = "<[^<>\\s\"\\\\]{3,250}>"
+help = "Message-ID of the mail being answered (like <xxx@yyy>); omitted = this person's latest message"
+
+[[capability]]
+id = "gmail.read_thread"
+runs_on = ["server"]
+expert = "gideon-dev"
+title = "Read an email thread (read-only, Alex only: find the original by Message-ID or sender, read the whole Gmail thread including Alex's sent replies, plus his past replies to this person to match his tone; used before gmail.send_reply)"
+kind = "read"
+status = "enabled"
+verified = "2026-11-11 on server: read_thread on a real message succeeded, read the whole 4-message thread (2 incoming + 2 sent by Alex, quotes stripped) + 3 earlier replies from Sent; reply pinned to the sender and her latest message"
+handler = "gideon.connectors.gmail:read_thread"
+[capability.params.message_id]
+type = "str"
+required = false
+pattern = "<[^<>\\s\"\\\\]{3,250}>"
+help = "Original Message-ID (like <xxx@yyy>; the mail.message_id stored on the notification card)"
+[capability.params.address]
+type = "str"
+required = false
+pattern = "[A-Za-z0-9._%+\\-]+@[A-Za-z0-9\\-]+(\\.[A-Za-z0-9\\-]+)+"
+help = "Sender email; without message_id, reads the thread of this person's latest message"
+[capability.params.before]
+type = "str"
+required = false
+pattern = "[0-9]{9,11}"
+help = "Address lookup only: consider only messages before this time (unix seconds, when the notification card was pushed)"
+
+[[capability]]
+id = "deals.search"
+runs_on = ["server"]
+expert = "gideon-deals"
+title = "Deals KB query (read-only; the only source for offers / sign-up bonuses / carrier promos / cashback): catalog -> node -> entries, offer=O-number / method=M-number drill-down; active offers with end date + source link, expired listed separately; code-assembled answer checked by the output gate. KB misses start a background live search over the source list (DM when done). Also: cashback-portal comparison for a merchant site, methods library (techniques), jargon table, and \"cheapest way to buy X\" (asks once for missing country / spec / budget / channel, then a background job DMs the cheapest path)"
+kind = "read"
+status = "enabled"
+verified = "2026-11-20 on server with the real DB: an offer ending 11-15 and one ending 11-30; the real sweep marked the first expired (history kept); real Qwen Elsa asked about Rogers iPhone offers -> deals.search, reply stated the expired one as expired and gave the active one with end date + source link, passed the output gate; test data deleted. 2026-11-23: live search started and finished in 7 s with 6 results; a real DM to Alex with 6 source links + dates; asking again -> live done, no new job. 2026-12-01 buy branch: local-model Elsa asked once for country / capacity / budget / channel; after the reply a background job produced a checked plan (refurbished vs new prices) and a real DM where every layer cited its source line; 11 sources named, unconnected ones stated"
+handler = "gideon.connectors.deals:search"
+[capability.params.node]
+type = "str"
+required = false
+pattern = "[a-z0-9-]+(/[a-z0-9-]+)?"
+help = "Catalog node id (e.g. telecom/rogers) or category id (e.g. card-bonus); omitted = route by query"
+[capability.params.query]
+type = "str"
+required = false
+help = "Question or keywords (e.g. Rogers iPhone); used to locate the node and rank entries, ⛔ not a full-KB search; for portal comparison include the site (walmart.ca 现在哪个返利网最高); for jargon pass the original question (DP 是什么意思); for buying pass the original question (我最近要买 iPhone 17 Pro Max)"
+[capability.params.offer]
+type = "str"
+required = false
+pattern = "[Oo]?[0-9]{1,12}"
+help = "Single-offer drill-down: offer number (e.g. O12), returns detailed steps, field sources, all sources"
+[capability.params.method]
+type = "str"
+required = false
+pattern = "[Mm]?[0-9]{1,12}"
+help = "Methods-library drill-down: method number (e.g. M3), returns what it is / prerequisites / steps / risks / source chats (with dates and reports of working / dead)"
+
+[[capability]]
+id = "deals.track"
+runs_on = ["server"]
+expert = "gideon-deals"
+title = "Deals: create a scheduled cheapest-path watch (item + country + spec + budget + channels + frequency + end date, filled from the 「追踪用:」 line); first result always pushed, later only when cheaper or a new method appears; returns answer (copy verbatim) and watch number T<n>"
+kind = "write"
+status = "enabled"
+verified = "2026-12-01 on server: local-model Elsa in a real buy-request DM thread said \"watch the cheapest path daily\" -> deals.track (item=iPhone 17 Pro Max, country=CA, spec=256GB, every=daily) succeeded, executor read back active, created 〔T1〕, reply passed the output gate; bin/gideon run created 〔T2〕 likewise; a real track-due round judged T1 \"first\" to push"
+handler = "gideon.connectors.deals_buy:track"
+verify = "gideon.connectors.deals_buy:verify_track"
+[capability.params.item]
+type = "str"
+required = true
+help = "Product name (e.g. iPhone 17 Pro Max), without country"
+[capability.params.country]
+type = "enum"
+values = ["CA", "US", "CN"]
+required = true
+help = "Where to buy: CA Canada / US United States / CN China"
+[capability.params.spec]
+type = "str"
+required = false
+help = "Spec (capacity for iPhone / iPad, e.g. 256GB; configuration for Mac); required for products with specs"
+[capability.params.budget]
+type = "str"
+required = false
+help = "Budget (e.g. under 2000; empty = no limit)"
+[capability.params.channels]
+type = "str"
+required = false
+help = "Acceptable channels, comma separated (e.g. 官网,Best Buy,开箱 / 翻新 = official store, Best Buy, open-box / refurb; empty = any)"
+[capability.params.every]
+type = "enum"
+values = ["daily", "weekly"]
+required = false
+default = "daily"
+help = "Frequency: daily / weekly"
+[capability.params.until]
+type = "str"
+required = false
+pattern = "[0-9]{4}-[0-9]{2}-[0-9]{2}"
+help = "End date YYYY-MM-DD; empty = until bought or cancelled"
+
+[[capability]]
+id = "deals.untrack"
+runs_on = ["server"]
+expert = "gideon-deals"
+title = "Deals: cancel a cheapest-path watch by number (「追踪〔T3〕」) or product name (several matches -> listed); read-back confirms; returns answer (copy verbatim)"
+kind = "write"
+status = "enabled"
+verified = "2026-12-01 on server: local-model Elsa replied only 「取消」 in a watch push thread -> deals.untrack(id=T2) succeeded, executor read back cancelled, reply cited 〔T2〕; T1 unaffected. After deploy the scheduled job pushed T1 for real; 「取消」 in that thread was held by the Feishu ConfirmGate and executed on 「做」, T1 read back cancelled"
+handler = "gideon.connectors.deals_buy:untrack"
+verify = "gideon.connectors.deals_buy:verify_untrack"
+[capability.params.id]
+type = "str"
+required = false
+pattern = "[Tt][0-9]{1,6}"
+help = "Watch number (e.g. T3, the 「追踪〔T3〕」 in the push / thread); preferred when available"
+[capability.params.item]
+type = "str"
+required = false
+help = "Product name when there is no number (e.g. iPhone)"
+
+[[capability]]
+id = "deals.tracks"
+runs_on = ["server"]
+expert = "gideon-deals"
+title = "Deals: list active cheapest-path watches plus those cancelled / expired within 7 days (read-only); returns answer (copy verbatim)"
+kind = "read"
+status = "enabled"
+verified = "2026-12-01 on server: bin/gideon run deals.tracks read local subscriptions; answer listed 〔T1〕 iPhone 17 Pro Max · Canada · 256GB (daily, not pushed yet) active and 〔T2〕 cancelled"
+handler = "gideon.connectors.deals_buy:tracks"

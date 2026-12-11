@@ -1,0 +1,95 @@
+# Services not managed by Gideon but with a clear owner (used by `bin/gideon-dev deploy audit`). Gideon's own services are in services.toml.
+# repo: dev-harness (work harness) / vendor (system, vendor, app-bundled) / third-party (local deploys of third-party OSS) / none (code in no repo: must be handled)
+# matches: identity-string globs — cron:<full line> / launchd:<label> / pm2:<name> / systemd:<unit>
+# [[retired]]: retired launchd labels (exact). If audit finds the plist still in LaunchAgents / still loaded → reports a "retired leftover";
+#   deploy apply bootouts it and moves the plist to ~/.local/state/launchd-retired/<id>/ (never deleted; rollback moves it back and bootstraps).
+# Built from a three-machine inventory; new services show up in audit as "orphans" — register their owner here or in services.toml first.
+
+# ---------------- All machines ----------------
+[[owned]]
+id = "vendor-macos-agents"
+host = "*"
+repo = "vendor"
+title = "App / vendor background agents on macOS"
+matches = ["launchd:com.apple.*", "launchd:com.bjango.*", "launchd:com.citrolabs.*", "launchd:com.google.*",
+           "launchd:com.microsoft.*", "launchd:homebrew.mxcl.*", "launchd:netdisk_service"]
+
+[[owned]]
+id = "vendor-ubuntu-user-units"
+host = "*"
+repo = "vendor"
+title = "systemd user services shipped by Ubuntu system packages (/usr/lib/systemd/user)"
+matches = ["systemd:session-migration.service"]
+
+[[owned]]
+id = "pm2-runtime"
+host = "*"
+repo = "vendor"
+title = "pm2 itself (boot resurrect, log rotation)"
+matches = ["launchd:pm2.*", "pm2:pm2-logrotate", "systemd:pm2-*.service"]
+
+# ---------------- dev-harness (work harness, repo ~/Work/Auto/acme_auto / ~/acme_auto) ----------------
+[[owned]]
+id = "dev-harness-server"
+host = "server"
+repo = "dev-harness"
+title = "dev-harness resident components, forensics tunnels, board API and sync on server"
+matches = ["cron:*acme_auto*brain-sync*", "pm2:watchdog", "pm2:assistant", "pm2:domain-refresh", "pm2:reaper",
+           "pm2:standalone-watcher", "pm2:findings-*", "pm2:gamma-tunnel", "pm2:gamma-redis-tunnel", "pm2:docdb-tunnel",
+           "pm2:pr-label-resync", "pm2:rules-drift-check", "pm2:dev-harness-db-*", "pm2:nas-sync", "pm2:session-*",
+           "pm2:local-reclaim", "pm2:card-*", "pm2:claude-token-*", "pm2:codex-auth-*"]
+
+[[owned]]
+id = "dev-harness-rusty"
+host = "rusty"
+repo = "dev-harness"
+title = "dev-harness pod fleet, PR-QA test runner and Hermes on Rusty"
+matches = ["pm2:pod-*", "pm2:leak-reaper", "pm2:standalone-watcher", "pm2:findings-*", "pm2:rules-drift-check",
+           "pm2:dev-harness-db-*", "pm2:nas-sync", "pm2:session-*", "pm2:local-reclaim", "pm2:card-links",
+           "pm2:claude-token-*", "pm2:codex-auth-*", "launchd:io.acme.*", "launchd:ai.hermes.gateway"]
+
+[[owned]]
+id = "dev-harness-mac"
+host = "mac"
+repo = "dev-harness"
+title = "dev-harness pod management, sync, Lark cache cleanup and team telemetry on the MacBook"
+matches = ["pm2:pod-*", "pm2:leak-reaper", "pm2:standalone-watcher", "pm2:findings-*", "pm2:rules-drift-check",
+           "pm2:watchdog", "pm2:domain-refresh", "pm2:reaper", "pm2:dev-harness-db-*", "pm2:nas-sync", "pm2:session-*",
+           "pm2:local-reclaim", "pm2:card-links", "pm2:claude-token-*", "pm2:codex-auth-*",
+           "launchd:io.acme.*", "launchd:com.acme.claude-telemetry-scan"]
+# The MacBook git-autoreset was adopted by dev-harness as launchd io.acme.git-autoreset,
+# covered by dev-harness-mac's launchd:io.acme.* above; the old com.alex.git-autoreset is stopped.
+
+# ---------------- Retired (bootout without moving the plist gets reloaded at login) ----------------
+[[retired]]
+id = "gideon-migrated-20261017"
+host = "rusty"
+title = "Legacy check-in app services + ~/Work/scripts monitor manager (moved to server)"
+labels = ["com.rusty.adb.server", "com.rusty.checkin.gate", "com.rusty.checkin.usbwatch",
+          "com.rusty.checkin.wandou.phase1", "com.rusty.checkin.wukong.phase1", "com.rusty.scripts-manager"]
+retired_on = "2026-10-17"
+note = "Check-in → services/android_checkin (server); other cron jobs are in config/services.toml. Rollback: services/android_checkin/README.md."
+
+[[retired]]
+id = "gideon-rusty-20261021"
+host = "rusty"
+title = "Gideon retired from Rusty (no workload left there; the clone is kept, reinstall if needed)"
+labels = ["com.example.gideon.repo-autosync-rusty", "com.example.gideon.service-health-rusty",
+          "com.example.gideon.logship-rusty"]
+retired_on = "2026-10-21"
+note = "Rollback: move the plists under ~/.local/state/launchd-retired/gideon-rusty-20261021/ back to ~/Library/LaunchAgents and bootstrap, or restore the three services.toml entries and run deploy apply."
+
+[[retired]]
+id = "service-health-mac-20261021"
+host = "mac"
+title = "MacBook service-silence watchdog (the mac runs no resident jobs and travels/shuts down, so silence is normal)"
+labels = ["com.example.gideon.service-health-mac"]
+retired_on = "2026-10-21"
+note = "Only sessions-sync remains on the mac (with an exemption reason); its silence is no longer pushed; use health check --dry-run to inspect."
+
+[[retired]]
+id = "git-autoreset-20261018"
+host = "mac"
+title = "MacBook legacy git-autoreset (adopted by dev-harness as io.acme.git-autoreset)"
+labels = ["com.alex.git-autoreset"]
+retired_on = "2026-10-18"

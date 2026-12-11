@@ -1,0 +1,4 @@
+# Read budget: the total required reading for any code file (AGENTS.md + REVIEW_GUIDE.md + global rules + matching path rules + matching feature cards)
+# must not exceed max_bytes. Initially 24000 (to fit Qwen's context). Slim down first; if raising is unavoidable, also set ceiling_reason (>= 10 chars), checked by tests.
+max_bytes = 24000
+ceiling_reason = ""

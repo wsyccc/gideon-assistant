@@ -1,0 +1,78 @@
+# Scheduled local disk cleanup for Gideon. Design doc docs/design/diskclean.md; criteria and protections live in src/gideon/dev/diskclean.py.
+# This file only holds: the real-delete switch, retention days and the allow-listed sweep dirs (⛔ no wildcard sweeping: sweep.dirs must be under the code's ALLOWED_ROOTS,
+# only **first-level** entries of these dirs are considered, deleted only when the newest mtime in the entry's tree has expired; credential / DB / face names are never deleted in code).
+# Old versions of shared software (node / npm / claude / codex / brew / pip caches) ⛔ are not handled here; they belong to the dev-harness janitor.
+# .quarantine-* (quarantine dirs for retired secret originals) ⛔ are not deleted here: follow knowledge/gideon-dev/retire-migrated-secret-originals.md —
+# first verify nobody reads them, then test the services that depended on them after deletion; each has its own backlog item.
+# armed = true: design decision — unused stuff is cleaned on a schedule; set back to false for dry-run only (list without deleting).
+armed = true
+
+[worktrees]
+# Dispatch worktrees: backlog item done / dropped for this many days, git clean and no unpushed commits → git worktree remove + prune
+grace_days = 3
+
+[logs]
+# Local service logs (log in config/services.toml): last written this many days ago, logship watermark covers the whole file, the Synology reads back matching bytes,
+# and no process has it open — only then delete
+days = 30
+
+[[sweep]]
+id = "review-scratch"
+why = "intermediate dirs left by dev-review / experiments (review-gb* etc.)"
+dirs = ["~/.local/state/gideon"]
+match = ["review-*"]
+days = 14
+
+[[sweep]]
+id = "agent-tmp"
+why = "one-off runner cwds (sysbot-plain-* etc. not cleaned up when the process was killed)"
+dirs = ["~/.local/state/gideon/agents/work"]
+match = ["*"]
+days = 14
+
+[[sweep]]
+id = "state-bak"
+why = "manual backups made before changing config / state (*.bak-* / *.bak)"
+dirs = [
+  "~/.local/state/gideon/ops",
+  "~/.local/state/gideon/swscan",
+  "~/.local/state/gideon/klasso",
+  "~/services/home-network-monitor",
+  "~/services/home-network-monitor/state",
+  "~/services/home-network-monitor/cache",
+  "~/services/bark_notification",
+]
+match = ["*.bak-*", "*.bak"]
+days = 14
+
+[[sweep]]
+id = "claude-sessions"
+why = "session records in Gideon's own Claude config dirs (sessions / sidecar dirs / whole project dirs under projects)"
+dirs = [
+  "~/.local/state/gideon/agents/claude-home/*/projects",
+  "~/.local/state/gideon/agents/claude-home/*/projects/*",
+  "~/.local/state/gideon/agents/claude-home/*/*/projects",
+  "~/.local/state/gideon/agents/claude-home/*/*/projects/*",
+]
+match = ["*"]
+days = 30
+
+[[sweep]]
+id = "claude-cache"
+why = "caches in the Claude config dirs (shell snapshots / session env / todos / debug / file history / paste cache), ⛔ excluding backups and credentials"
+dirs = [
+  "~/.local/state/gideon/agents/claude-home/*/shell-snapshots",
+  "~/.local/state/gideon/agents/claude-home/*/session-env",
+  "~/.local/state/gideon/agents/claude-home/*/todos",
+  "~/.local/state/gideon/agents/claude-home/*/debug",
+  "~/.local/state/gideon/agents/claude-home/*/file-history",
+  "~/.local/state/gideon/agents/claude-home/*/paste-cache",
+  "~/.local/state/gideon/agents/claude-home/*/*/shell-snapshots",
+  "~/.local/state/gideon/agents/claude-home/*/*/session-env",
+  "~/.local/state/gideon/agents/claude-home/*/*/todos",
+  "~/.local/state/gideon/agents/claude-home/*/*/debug",
+  "~/.local/state/gideon/agents/claude-home/*/*/file-history",
+  "~/.local/state/gideon/agents/claude-home/*/*/paste-cache",
+]
+match = ["*"]
+days = 30

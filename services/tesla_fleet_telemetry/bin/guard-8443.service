@@ -1,0 +1,13 @@
+[Unit]
+Description=Tesla 8443 ingress hardening (CA/US ipset + rate limiting)
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /home/alex/services/tesla-fleet-telemetry/bin/guard-8443.sh apply
+ExecStop=/bin/sh /home/alex/services/tesla-fleet-telemetry/bin/guard-8443.sh remove
+
+[Install]
+WantedBy=multi-user.target

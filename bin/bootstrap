@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Run once per new clone / new machine: write this host's identity, install git hooks (without them pre-push is dead), create .venv and local dirs.
+#   bin/bootstrap --host <mac|rusty|server|friday>
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HOST=""
+[ "${1:-}" = "--host" ] && HOST="${2:-}"
+mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/gideon" "$HOME/.config/gideon"
+chmod 700 "$HOME/.config/gideon"
+if [ -n "$HOST" ]; then
+  grep -q "^id = \"$HOST\"$" "$ROOT/config/machines.toml" || { echo "unregistered machine id: $HOST (see config/machines.toml)" >&2; exit 2; }
+  printf 'id = "%s"\n' "$HOST" > "$HOME/.config/gideon/host.toml"
+fi
+[ -f "$HOME/.config/gideon/host.toml" ] || { echo "first run must pass --host <machine id>" >&2; exit 2; }
+git -C "$ROOT" config core.hooksPath githooks
+"$ROOT/bin/gideon-venv" ensure
+echo "ok: host=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$HOME/.config/gideon/host.toml") hooksPath=$(git -C "$ROOT" config core.hooksPath)"

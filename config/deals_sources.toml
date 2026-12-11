@@ -1,0 +1,112 @@
+# Deals source table (design: docs/design/deals-answer.md; loaded by src/gideon/deals/sources.py).
+#
+# Design decision: before answering a deals question, read this table and query every source in order; sources that
+# are not connected or failed must be named in the answer (e.g. "微信群还没授权,没查" = WeChat group not authorized, not checked), never silently skipped.
+# Elsa's deals.search result, the live-search background job and the exit gate all read this table (in code, not prompts).
+#
+# Each [[source]]:
+#   id         unique (lowercase letters, digits, hyphens); live-search records track per-source status by it
+#   name       plain short name used in answers (Chinese, owner-facing); the exit gate looks for each name verbatim,
+#              so no paths / English codes / underscores
+#   how        how it is queried (API / RSS / site search / local cache / chat-message store) - operator notes
+#   fits       question types it suits (one or more): method = how to do it now; validity = still valid / deadline;
+#              list = what offers exist
+#   freshness  how fresh the content is (Chinese: passed to Elsa, may be quoted in answers)
+#   kind       live = live source (forum / group / social / mailbox / web); kb = knowledge base (background)
+#   status     connected = wired up; searcher = lookup in the background job (SEARCHERS in services/deals_kb/live.py;
+#              a test keeps both sides in sync); pending = not wired yet: why = reason named in answers (plain Chinese,
+#              <= 12 chars), ticket = backlog item to connect it
+# Order = query order among sources of the same kind. "How to" questions query live then kb; validity / offer-list
+# questions query kb then live (sources.plan).
+# To connect a source: implement the lookup + tests -> set status = connected and searcher, remove why / ticket.
+
+[[source]]
+id = "kb-offer"
+name = "撸毛知识库"
+how = "Gideon DB on the NAS: deals.search walks catalog -> node summary -> entries (done when Elsa queries the DB; hits are passed to live search as background)"
+fits = ["validity", "list", "method"]
+freshness = "每天 08:20 扫库标过期 / 可能失效;每条记来源时间"
+kind = "kb"
+status = "connected"
+searcher = "kb"
+
+[[source]]
+id = "kb-method"
+name = "撸毛方法库"
+how = "Second knowledge base: play topic -> channel / merchant; each method has steps, risks and the latest reported works / broken"
+fits = ["method"]
+freshness = "定时复核"
+kind = "kb"
+status = "connected"
+searcher = "methods"
+
+[[source]]
+id = "uscardforum"
+name = "美卡论坛"
+how = "Tag RSS /tag/<term>.rss (site search 404s and JSON is challenged, so tags are the only search); selected threads read via /t/<slug>/<id>.rss = first post + latest 25 replies"
+fits = ["method", "list", "validity"]
+freshness = "实时;帖子 400 天内"
+kind = "live"
+status = "connected"
+searcher = "forum"
+
+[[source]]
+id = "zsxq-meika101"
+name = "知识星球美卡101"
+how = "Full-text group search /v2/search/groups/<group>/topics?keyword=<term> (session credentials + signed headers held on the host; 2-4 terms extracted from the question, covers all history); falls back to locally stored posts from the scheduled watcher (up to 400)"
+fits = ["method", "list"]
+freshness = "实时(站内搜);退回本地存帖时到最近一次监看(≤ 2 小时)"
+kind = "live"
+status = "connected"
+searcher = "zsxq"
+
+[[source]]
+id = "wechat"
+name = "微信群"
+how = "A device backup is read every 3 hours for 3 groups into the NAS deals_raw table; search uses only the redacted meta.chat (member names replaced by codes), last 45 days; chats have no links, so in live-search DMs they only count as coverage and serve as material for buy planning (never send / inject / use protocol accounts)"
+fits = ["method", "list"]
+freshness = "到最近一次备份(≤ 3 小时)"
+kind = "live"
+status = "connected"
+searcher = "wechat"
+
+[[source]]
+id = "xiaohongshu"
+name = "小红书"
+how = "Read-only keyword search from a dedicated browser profile on a local machine (2-3 times a day, stop on captcha)"
+fits = ["method"]
+freshness = "实时"
+kind = "live"
+status = "pending"
+why = "小号还没登录"
+ticket = "bl-535b0d42"
+
+[[source]]
+id = "hotmail"
+name = "特价邮箱"
+how = "Read-only IMAP on a deals mailbox; new mail stored locally every 30 min under <state dir>/deals/ (stored, never pushed); search reads stored mail from the last 30 days, filtered by product / merchant terms; mail from family members is ignored"
+fits = ["list"]
+freshness = "到最近一次收信"
+kind = "live"
+status = "connected"
+searcher = "hotmail"
+
+[[source]]
+id = "rfd"
+name = "RFD 论坛"
+how = "RedFlagDeals: hot threads collected into the NAS deals_raw table by the extraction pipeline (last 45 days) + one live page of the Hot Deals Atom feed; site search / tag pages serve a proof-of-work challenge (202) and are unreadable"
+fits = ["list", "method"]
+freshness = "热帖最新一页 + 收录的"
+kind = "live"
+status = "connected"
+searcher = "rfd"
+
+[[source]]
+id = "web"
+name = "网上搜索"
+how = "Same backend as web.search (local model -> SearXNG on the NAS); one live query per run (quota 6/min, 60/hour, no retries)"
+fits = ["method", "list", "validity"]
+freshness = "看搜索引擎"
+kind = "live"
+status = "connected"
+searcher = "web"

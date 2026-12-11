@@ -1,0 +1,44 @@
+services:
+  fleet-telemetry:
+    image: tesla/fleet-telemetry:v0.9.5   # pinned tag; watchtower leaves it alone
+    container_name: tesla-fleet-telemetry
+    restart: unless-stopped
+    user: "1000:1000"
+    labels: ["com.centurylinklabs.watchtower.enable=false"]
+    # handshake failures must be logged: the sweep (ubuntu4_monitor) counts spikes of handshake failures from non-Tesla certificates
+    environment: ["SUPPRESS_TLS_HANDSHAKE_ERROR_LOGGING=false"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 200
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    networks: [tesla-telemetry]
+    depends_on: [mosquitto]
+    ports:
+      - "8443:8443"
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./config.json:/etc/fleet-telemetry/config.json:ro
+      - ./certs:/etc/fleet-telemetry/certs:ro
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+  # local bridge broker: no published port; HA broker credentials live only in its mosquitto.conf, unreadable by fleet-telemetry
+  mosquitto:
+    image: eclipse-mosquitto:2.0.20
+    container_name: tesla-mqtt-bridge
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    cpus: 0.25
+    pids_limit: 100
+    labels: ["com.centurylinklabs.watchtower.enable=false"]
+    networks: [tesla-telemetry]
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+networks:
+  tesla-telemetry: {driver: bridge}

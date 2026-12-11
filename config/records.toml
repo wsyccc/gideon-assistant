@@ -1,0 +1,403 @@
+# Registry of long-lived local files. Every state / record file Gideon writes on a machine must be registered here:
+#   kind = "record": kept long term; logship periodically rsyncs it to nas:~/logs/gideon/<machine>/<id>/ (counted only after verification);
+#   kind = "cache": losing it is fine (locks, watermarks, temp, rebuildable); not uploaded.
+# A new long-lived local file without an entry -> tests/test_logship.py is red (scans state-path literals in source).
+# Fields: id (Synology directory name) · title · owner (expert) · writer (who writes it) · path (local, ~ expanded, may use * globs; {repo} = repo root)
+#       · kind · host ("any" or a machine id) · retention (records only, "2y" = 2 years; pruning is handled by nasprune)
+# ⛔ Files containing secrets (credentials, .env, sessions) are always cache, marked as such, never uploaded.
+
+[[record]]
+id = "receipts-db"
+title = "Executor receipt DB (SQLite, one receipt per capability call)"
+owner = "gideon-dev"
+writer = "gideon.core.store / executor"
+path = "~/.local/state/gideon/gideon.db"
+kind = "record"
+host = "any"
+retention = "2y"
+note = "Upload uses the SQLite backup API for a consistent snapshot, never a raw copy of the live DB file"
+
+[[record]]
+id = "dispatch-history"
+title = "Dispatch history / event ledger"
+owner = "gideon-dev"
+writer = "gideon.dev.dispatch"
+path = "~/.local/state/gideon/dispatch/*.jsonl"
+kind = "record"
+host = "any"
+retention = "2y"
+
+[[record]]
+id = "dispatch-logs"
+title = "Dispatch process logs (one per queue batch; tick.log goes through service logs)"
+owner = "gideon-dev"
+writer = "gideon.dev.dispatch"
+path = "~/.local/state/gideon/dispatch/*.log"
+kind = "record"
+host = "any"
+retention = "2y"
+
+[[record]]
+id = "dispatch-state"
+title = "Dispatch runtime state (current item, blocked marks, locks, temp scripts)"
+owner = "gideon-dev"
+writer = "gideon.dev.dispatch"
+path = "~/.local/state/gideon/dispatch/*"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "ask-records"
+title = "ask session records (Q&A / tasks dispatched to experts and their output)"
+owner = "gideon-dev"
+writer = "gideon.dev.ask"
+path = "~/.local/state/gideon/ask/*"
+kind = "record"
+host = "any"
+retention = "2y"
+
+[[record]]
+id = "health-state"
+title = "Service watchdog state (last run / success per service, silent periods already pushed)"
+owner = "gideon-dev"
+writer = "gideon.dev.svchealth"
+path = "~/.local/state/gideon/health/*.json"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "calendar-snapshot"
+title = "School calendar snapshot (rebuildable by the collector)"
+owner = "gideon-calendar"
+writer = "gideon.connectors.school"
+path = "~/.local/state/gideon/calendar/*.json"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "deploy-state"
+title = "Deploy state: autosync watermark / locks / crontab backups"
+owner = "gideon-dev"
+writer = "gideon.dev.deploy / autosync"
+path = "~/.local/state/gideon/deploy/*"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "agents-state"
+title = "Unified agent caller: account-rotation cooldowns, credentials, runtime home (⛔ contains credentials, never uploaded)"
+owner = "gideon-dev"
+writer = "gideon.agents"
+path = "~/.local/state/gideon/agents"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "relay-state"
+title = "Rate-limit watchdog: per-session state"
+owner = "gideon-dev"
+writer = "gideon.dev.relay"
+path = "~/.local/state/gideon/relay"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "knowledge-outbox"
+title = "Knowledge-card pending-submit queue (final source of truth is knowledge/ and the DB)"
+owner = "gideon-dev"
+writer = "gideon.dev.knowledge"
+path = "~/.local/state/gideon/knowledge"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "notify-state"
+title = "Push dedupe / rate-limit state"
+owner = "gideon-dev"
+writer = "gideon.connectors.notify"
+path = "~/.local/state/gideon/notify"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "backlog-outbox"
+title = "Queue of backlog writes that failed to reach the DB (source of truth is the gideon DB on the Synology)"
+owner = "gideon-dev"
+writer = "gideon.dev.backlogdb"
+path = "~/.local/state/gideon/backlog"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "locks"
+title = "Cross-process locks (push dedupe locks etc.)"
+owner = "gideon-dev"
+writer = "executor"
+path = "~/.local/state/gideon/locks"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "onboard-state"
+title = "Dedupe state for new-machine onboarding prompts"
+owner = "gideon-dev"
+writer = "gideon.dev.onboard"
+path = "~/.local/state/gideon/onboard"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "prepush-state"
+title = "pre-push queue lock"
+owner = "gideon-dev"
+writer = "gideon.dev.pushgate"
+path = "~/.local/state/gideon/prepush"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "worktrees"
+title = "Dispatch worktrees (git is the source of truth for code)"
+owner = "gideon-dev"
+writer = "gideon.dev.dispatch"
+path = "~/.local/state/gideon/worktrees"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "tmp"
+title = "Temporary files"
+owner = "gideon-dev"
+writer = "various scripts"
+path = "~/.local/state/gideon/tmp"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "removed-items"
+title = "Archive of retired items"
+owner = "gideon-dev"
+writer = "various scripts"
+path = "~/.local/state/gideon/removed"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "sessions-index"
+title = "Session-archive watermark (index.json; the sessions themselves are shipped to transcripts/personal)"
+owner = "gideon-dev"
+writer = "gideon.sessions"
+path = "~/.local/state/gideon/sessions/index.json"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "logship-state"
+title = "logship's own watermark and pending spool (spool is cleared once shipped)"
+owner = "gideon-dev"
+writer = "gideon.dev.logship"
+path = "~/.local/state/gideon/logship"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "gate-deny-ledger"
+title = "Gate denial ledger (one jsonl per session)"
+owner = "gideon-dev"
+writer = "gideon.dev.denyledger"
+path = "{repo}/.rules-gate/deny-ledger/*.jsonl"
+kind = "record"
+host = "any"
+retention = "2y"
+
+[[record]]
+id = "gate-ledgers"
+title = "Gate allow / escape-hatch trails, hook error logs"
+owner = "gideon-dev"
+writer = "gideon.dev.machinegate / envreg / hooks"
+path = "{repo}/.rules-gate/*.log"
+kind = "record"
+host = "any"
+retention = "2y"
+
+[[record]]
+id = "gate-session-ledger"
+title = "Main-session ssh change and commit-on-behalf ledger (jsonl)"
+owner = "gideon-dev"
+writer = "gideon.dev.mainsession"
+path = "{repo}/.rules-gate/*.jsonl"
+kind = "record"
+host = "any"
+retention = "2y"
+
+[[record]]
+id = "gate-runtime"
+title = "Gate runtime state: read receipts, claims, session identity, heartbeat, push test results (rebuildable)"
+owner = "gideon-dev"
+writer = "gideon.dev.rules / claims / hooks"
+path = ["{repo}/.rules-gate/*.json", "{repo}/.rules-gate/*.lock", "{repo}/.rules-gate/alive", "{repo}/.rules-gate/claims", "{repo}/.rules-gate/roles", "{repo}/.rules-gate/main*", "{repo}/.rules-gate/review*", "{repo}/.rules-gate/*.xml"]
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "netsec-reports"
+title = "Daily home network scan reports (findings, jsonl)"
+owner = "gideon-hosts"
+writer = "services/home_network_monitor/monitor.py"
+path = "~/services/home-network-monitor/reports/*.jsonl"
+kind = "record"
+host = "server"
+retention = "2y"
+
+[[record]]
+id = "netsec-triage-records"
+title = "Alert investigation records: verdicts, logs, evidence bundles (findings)"
+owner = "gideon-hosts"
+writer = "services/home_network_monitor/triage.py"
+path = "~/services/home-network-monitor/state/triage-*"
+kind = "record"
+host = "server"
+retention = "2y"
+
+[[record]]
+id = "netsec-state"
+title = "Scanner runtime state: last state / dedupe / locks (rebuildable)"
+owner = "gideon-hosts"
+writer = "services/home_network_monitor"
+path = "~/services/home-network-monitor/state/*.json"
+kind = "cache"
+host = "server"
+
+[[record]]
+id = "checkin-runs"
+title = "Detailed log of each check-in run (one file per run)"
+owner = "gideon-android"
+writer = "services/android_checkin"
+path = "~/services/android-checkin/state/alex_*.log"
+kind = "record"
+host = "server"
+retention = "2y"
+
+[[record]]
+id = "checkin-gate-log"
+title = "Check-in gate / adb server log"
+owner = "gideon-android"
+writer = "services/android_checkin"
+path = "~/services/android-checkin/state/gate.log"
+kind = "record"
+host = "server"
+retention = "2y"
+
+[[record]]
+id = "service-secrets"
+title = "Per-service credentials / sessions / env files (⛔ secrets, never uploaded or committed)"
+owner = "gideon-dev"
+writer = "each service"
+path = "~/services/*/.env"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "nasprune"
+title = "Synology record pruning: per-round summary (history.jsonl) and latest list (last-run.json)"
+owner = "gideon-dev"
+writer = "gideon.dev.nasprune"
+path = "~/.local/state/gideon/nasprune/*.json*"
+kind = "record"
+host = "server"
+retention = "2y"
+
+[[record]]
+id = "diskclean"
+title = "Local disk cleanup: per-round pre-delete list and results (history.jsonl), latest list (last-plan.json)"
+owner = "gideon-dev"
+writer = "gideon.dev.diskclean"
+path = "~/.local/state/gideon/diskclean/*.json*"
+kind = "record"
+host = "server"
+retention = "2y"
+
+[[record]]
+id = "klasso-seen"
+title = "Klasso watch dedupe state and run logs (keys contain notification title fragments; cache = not uploaded, raw text stays local; losing it means at most one duplicate push)"
+owner = "gideon-calendar"
+writer = "services/klasso_watch/watch.py"
+path = "~/.local/state/gideon/klasso/*"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "exs-seen"
+title = "EXS notice watch dedupe state and run logs (seen notice ids, per-recipient delivery; cache = not uploaded; if lost, rebuilt as a first-run baseline)"
+owner = "gideon-calendar"
+writer = "services/exs_watch/watch.py"
+path = "~/.local/state/gideon/exs/*"
+kind = "cache"
+host = "any"
+
+[[record]]
+id = "wifi-channel-metrics"
+title = "2.4G channel metrics: obss/idle/glitch/client count/channel for all three every 2 minutes (jsonl, for later review)"
+owner = "gideon-hosts"
+writer = "services/wifi_channel/watch.py"
+path = "~/.local/state/gideon/wifi_channel/metrics/*.jsonl"
+kind = "record"
+host = "server"
+retention = "2y"
+
+[[record]]
+id = "wifi-channel-state"
+title = "Channel-switch runtime state: last switch time / daily count / pending (rebuildable)"
+owner = "gideon-hosts"
+writer = "services/wifi_channel/watch.py"
+path = "~/.local/state/gideon/wifi_channel/state.json"
+kind = "cache"
+host = "server"
+
+[[record]]
+id = "public-mcp-audit"
+title = "Public MCP endpoint audit log (one JSON line per call / denial / authorization / kill; no tokens or long text)"
+owner = "gideon-dev"
+writer = "gideon.mcpgw.state.State.audit"
+path = "~/.local/state/gideon/mcpgw/audit.jsonl"
+kind = "record"
+host = "server"
+retention = "2y"
+
+[[record]]
+id = "public-mcp-state"
+title = "Public MCP endpoint runtime state: client registrations, token hashes, kill flag (contains authorization material, ⛔ not uploaded)"
+owner = "gideon-dev"
+writer = "gideon.mcpgw.state.State"
+path = "~/.local/state/gideon/mcpgw/state.json"
+kind = "cache"
+host = "server"
+
+[[record]]
+id = "tesla-charge-state"
+title = "Charger unplug-reminder send log (warn / overdue sent per plug-in time; rebuildable from HA history + executor receipts)"
+owner = "gideon-ha"
+writer = "gideon.tesla_charge"
+path = "~/.local/state/gideon/tesla-charge/*"
+kind = "cache"
+host = "server"
+
+[[record]]
+id = "deals-kb-log"
+title = "Deals-KB ops log (daily sweep expired / stale marks, manual inserts, writes with unclear outcome)"
+owner = "gideon-deals"
+writer = "services/deals_kb/kbctl.py"
+path = "~/.local/state/gideon/deals/kb.log"
+kind = "record"
+host = "server"
+retention = "2y"
+
+[[record]]
+id = "mistakebook"
+title = "Gideon's 6-category mistake book and redacted positive-sample traces (for later Qwen LoRA distillation; redacted locally before writing, no plaintext secrets)"
+owner = "gideon-dev"
+writer = "gideon.agents.mistakebook"
+path = "~/.local/state/gideon/mistakebook/*"
+kind = "record"
+host = "any"
+retention = "2y"

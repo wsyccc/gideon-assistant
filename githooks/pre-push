@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Gideon pre-push: push-hold gate -> per-machine serial lock -> full test suite (incl. generated-file drift, doc sizes). Red means fix it; never --no-verify.
+# Logic lives in src/gideon/dev/pushgate.py: held commits are blocked; if another session is running the full suite, queue (rc 75 after the wait; never run in parallel).
+set -euo pipefail
+trap '' PIPE
+REFS="$(cat || true)"          # drain the ref list git pipes in (avoids SIGPIPE) and hand it to the hold gate
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+# When pushing from a worktree, git exports repo-scoped vars like GIT_DIR to hooks; temp-repo git calls in tests would then
+# act on this repo / origin (this once pushed junk commits). conftest clears them too; clear them here first.
+unset $(git rev-parse --local-env-vars)
+if ! bin/gideon-python -c 'import pytest' 2>/dev/null; then
+  echo "pre-push: local .venv not ready -> run bin/gideon-venv ensure first (do NOT skip the hook)" >&2
+  exit 1
+fi
+printf '%s\n' "$REFS" | bin/gideon-dev prepush

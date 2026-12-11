@@ -1,0 +1,7 @@
+# Service runtime dependencies (for resident services under services/; the Gideon core still has zero third-party dependencies). Installed by bin/gideon-venv ensure.
+psutil==7.0.0    # services/ai_usage_exporter: system metrics; missing = the exporter won't start
+lark-oapi==1.7.5  # services/feishu_bot: Feishu long-connection events; missing = feishu-bot won't start
+local-llm @ git+ssh://git@github.com/your-github/local_llm.git@v0.5.1  # Qwen client (gateway/llm.py); pinned by git tag over ssh (private repo; every machine has a GitHub ssh key; https on the Mac needs an account and fails); read its CHANGELOG before upgrading; missing = Qwen tier unavailable
+model-accounts @ git+ssh://git@github.com/your-github/model_accounts.git@v0.6.1  # unified account pool (agents/poolhost.py / poolpick.py / claude.py / codex.py / exporter); pinned to tag v0.6.1 (c954b2f), read its CHANGELOG before upgrading; missing = cloud account selection and the quota board unavailable
+pypdf==6.21.2    # services/exs_watch: text from notice PDF attachments (no pdftotext on server); missing = only the body is summarized and attachments are marked unread
+pillow==13.0.0   # services/klasso_watch: perceptual image hashes (fingerprint-ledger fallback since signed URLs change); missing = byte hash + resource id only, perceptual hash empty

@@ -1,0 +1,56 @@
+{
+  "hosts": [
+    {
+      "label": "router",
+      "ip": "10.0.1.1",
+      "iface": "eth6"
+    },
+    {
+      "label": "bedroom",
+      "ip": "10.0.1.50",
+      "iface": "wl0",
+      "front_ifaces": [
+        "wl0.1",
+        "wl1.1"
+      ]
+    },
+    {
+      "label": "kids",
+      "ip": "10.0.1.136",
+      "iface": "wl0",
+      "front_ifaces": [
+        "wl0.1",
+        "wl1.1"
+      ]
+    }
+  ],
+  "own_ssids": [
+    "sam"
+  ],
+  "trigger_hosts": [
+    "router",
+    "bedroom",
+    "kids"
+  ],
+  "idle_min": 30,
+  "obss_max": 40,
+  "window_min": 10,
+  "min_hits": 3,
+  "candidates": [
+    1,
+    6,
+    11
+  ],
+  "history_days": 7,
+  "history_weight": 0.5,
+  "min_improve_ratio": 0.6,
+  "min_improve_abs": 5,
+  "min_gap_h": 6,
+  "daily_max": 2,
+  "settle_s": 90,
+  "scan_wait_s": 6,
+  "auto_switch": true,
+  "churn_window_s": 300,
+  "churn_min_cycles": 3,
+  "renotify_h": 6
+}

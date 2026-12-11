@@ -1,0 +1,180 @@
+{
+ "version": 1,
+ "sites": {
+  "gideon/claude": {
+   "chain": [
+    "claude-sonnet-5-5 high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "runner default Claude tier; all cloud reasoning tiers capped at high"
+  },
+  "gideon/claude#dev": {
+   "chain": [
+    "claude-opus-5-5 high",
+    "gemini-4-neon high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "coding: claude-opus-5-5 high -> gemini-4-neon high (capped at high)"
+  },
+  "gideon/claude#doctor": {
+   "chain": [
+    "claude-opus-5-5 high"
+   ],
+   "at": "2026-12-09T16:16:01Z",
+   "by": "owner",
+   "note": "gideon-doctor Claude tier (chain codex-sol 6.2 high -> neon 4 high -> opus 5.5 high)"
+  },
+  "gideon/claude#review": {
+   "chain": [
+    "claude-opus-5-5 high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "review Claude tier: max claude-opus-5-5 high"
+  },
+  "gideon/codex": {
+   "chain": [
+    "gpt-6-luna high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "runner chore Codex tier: gpt-6-luna high (never astra)"
+  },
+  "gideon/codex#review": {
+   "chain": [
+    "gpt-6.2-sol high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "review Codex tier: max gpt-6.2-sol high (never astra)"
+  },
+  "gideon/codex-dev": {
+   "chain": [
+    "gpt-6.2-sol high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "dispatch Codex dev sessions: max gpt-6.2-sol high (capped at high, never astra)"
+  },
+  "gideon/dispatch": {
+   "chain": [
+    "claude-opus-5-5 high",
+    "gemini-4-neon high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "coding: claude-opus-5-5 high -> gemini-4-neon high (owner decision)"
+  },
+  "gideon/dispatch#bug": {
+   "chain": [
+    "claude-opus-5-5 high",
+    "gemini-4-neon high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "coding: claude-opus-5-5 high -> gemini-4-neon high"
+  },
+  "gideon/dispatch#claude": {
+   "chain": [
+    "claude-opus-5-5 high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "dispatch Claude CLI sessions (SessionAuth) only: Claude accounts only, capped at high"
+  },
+  "gideon/dispatch#code": {
+   "chain": [
+    "claude-opus-5-5 high",
+    "gemini-4-neon high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "coding: claude-opus-5-5 high -> gemini-4-neon high"
+  },
+  "gideon/dispatch#codex": {
+   "chain": [
+    "gpt-6.2-sol high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "dispatch Codex engine: max gpt-6.2-sol high (never astra)"
+  },
+  "gideon/dispatch#feature": {
+   "chain": [
+    "claude-opus-5-5 high",
+    "gemini-4-neon high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "coding: claude-opus-5-5 high -> gemini-4-neon high"
+  },
+  "gideon/dispatch#ops": {
+   "chain": [
+    "claude-opus-5-5 high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "ops tickets use claude only, capped at high"
+  },
+  "gideon/runner": {
+   "chain": [
+    "local:qwen medium",
+    "gpt-6-luna high",
+    "claude-sonnet-5-5 high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "runtime workhorse is still local Qwen4 on friday; cloud chores gpt-6-luna high -> claude-sonnet-5-5 high"
+  },
+  "gideon/runner#consult": {
+   "chain": [
+    "gpt-6.2-sol high",
+    "gemini-4-neon high",
+    "claude-opus-5-5 high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "local-to-cloud consult chain: codex max gpt-6.2-sol high -> gemini-4-neon high -> claude-opus-5-5 high"
+  },
+  "gideon/runner#default": {
+   "chain": [
+    "local:qwen medium",
+    "gpt-6-luna high",
+    "claude-sonnet-5-5 high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "runtime workhorse is still local Qwen4 on friday; cloud chores gpt-6-luna high -> claude-sonnet-5-5 high"
+  },
+  "gideon/runner#dev": {
+   "chain": [
+    "claude-opus-5-5 high",
+    "gemini-4-neon high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "dev: claude-opus-5-5 high -> gemini-4-neon high"
+  },
+  "gideon/runner#doctor": {
+   "chain": [
+    "gpt-6.2-sol high",
+    "gemini-4-neon high",
+    "claude-opus-5-5 high"
+   ],
+   "at": "2026-12-09T16:16:02Z",
+   "by": "owner",
+   "note": "gideon-doctor chain (codex-sol 6.2 high -> neon 4 high -> opus 5.5 high; no Qwen)"
+  },
+  "gideon/runner#review": {
+   "chain": [
+    "gpt-6.2-sol high",
+    "claude-opus-5-5 high"
+   ],
+   "at": "2026-12-06T00:00:00Z",
+   "by": "owner",
+   "note": "strong-model review chain: codex max gpt-6.2-sol high -> claude max claude-opus-5-5 high"
+  }
+ }
+}

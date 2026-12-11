@@ -1,0 +1,39 @@
+# Declaration gate (borrowed from dev-harness fault-selfheal-declaration): every "fault send point" that pushes to the owner registers its self-heal path category.
+# Unregistered / invalid category / known without a backlog ref → tests/test_selfheal.py turns red. Scan scope = SCAN_FILES in the tests (dispatch-related sources).
+# kind: persist = persistence gate (report only after N consecutive bad ticks, once per period); own = progress notice after self-recovery (resume / redispatch);
+#       human = needs the owner, pushed right away; known = known gap, must carry a backlog ref.
+[[send]]
+file = "src/gideon/dev/dispatch.py"
+func = "_notify_human"
+kind = "human"
+why = "items classified as needing the owner / self-heal stopped (convergence gate, persistence gate) are pushed right away; first line is item id + plain title"
+
+[[send]]
+file = "src/gideon/dev/dispatch.py"
+func = "_timeout_report"
+kind = "own"
+why = "a round hit the limit and was cut: relay resumes it with --resume at a short threshold; this is only a progress notice"
+
+[[send]]
+file = "src/gideon/dev/dispatch.py"
+func = "run"
+kind = "own"
+why = "end-of-queue summary / queue stopped after 3 consecutive failures; each item's blocker was already handled and reported per class"
+
+[[send]]
+file = "src/gideon/dev/dispatch.py"
+func = "send_daily_summary"
+kind = "persist"
+why = "successful self-heals / recoveries only go into the daily summary, one per day"
+
+[[send]]
+file = "src/gideon/dev/dispatch.py"
+func = "flush_unsent"
+kind = "persist"
+why = "owner notifications that failed to send last tick are resent; marked reported only on success (never silently lost)"
+
+[[send]]
+file = "src/gideon/dev/dispatch.py"
+func = "_breaker_check"
+kind = "persist"
+why = "the breaker trips (stops dispatching) and messages once only after the same fault identity hits 2 items; items with a broken account are not parked or pushed one by one"

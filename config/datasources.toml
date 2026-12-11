@@ -1,0 +1,78 @@
+# What Gideon can do · data-source registry: feeds the capability catalog, injected by code into every Qwen call;
+# capability-gap judgments check against it first.
+# Register only data that already exists and can be queried; ⛔ never write secret values (secrets lists name prefixes only).
+#   id        unique
+#   title     one line: what the data is
+#   how       how to query it (the real path, for agents)
+#   keywords  these words in a question / gap description = hit on this source (matched by code: query it first, don't
+#             report a gap). Keywords are Chinese because family members type them.
+#   secrets   credential-name prefixes already stored for this source (Synology secret table; a hit while asking for
+#             credentials = rejected, ⛔ never ask Alex again)
+#   services  monitor service ids that collect it (config/services.toml)
+
+[[source]]
+id = "exs-portal"
+title = "EXS parent portal (MySchool) notices and event announcements"
+how = "exs-watch logs into the portal daily and reads notices; summaries already pushed to Feishu; dedupe cache ~/.local/state/gideon/exs/seen.json; login credentials are in the secret table, ⛔ never ask Alex for them"
+keywords = ["EXS", "门户", "MySchool", "学校", "公告", "老师", "班级", "年级", "活动", "音乐会", "演出", "表演", "书展", "报名", "家长", "学生", "校内"]
+secrets = ["exs.portal."]
+services = ["exs-watch"]
+
+[[source]]
+id = "school-cache"
+title = "School content cache (full text + attachment text of Klasso + EXS content seen, gideon DB on the Synology, indexed, with freshness)"
+how = "Regular classes / bring-something days (PE, library, music, swimming, ThinkLab: which weekday / today?) use school.routine first (weekly timetable + school calendar, with evidence; otherwise it searches the cache / transcribes images / asks the family); other school questions use school.cache_search (school__cache_search) first; a fresh hit is answered directly, citing 「来自 X月X日抓取的内容」 (from content fetched on <date>); on a miss / stale / parent disputes, query live via school.exs_search / school.klasso_search; live results update the cache automatically (old versions marked superseded)"
+keywords = ["缓存", "之前看过", "学校通知", "学校内容", "书展", "Book Fair", "不对吧", "过时"]
+services = ["exs-watch", "klasso-watch"]
+
+[[source]]
+id = "klasso"
+title = "Klasso class posts and teacher messages (with photos)"
+how = "klasso-watch reads the logged-in Klasso in the dedicated browser on friday; dedupe cache ~/.local/state/gideon/klasso/seen.json"
+keywords = ["Klasso", "老师消息", "班级动态", "作业", "课堂", "照片"]
+services = ["klasso-watch"]
+
+[[source]]
+id = "school-calendar"
+title = "Official EXS school calendar (closures / reschedules / holidays / term start)"
+how = "Capability school.day_status for a given day; snapshot ~/.local/state/gideon/calendar/school_snapshot.json"
+keywords = ["校历", "停课", "放假", "假期", "开学", "上学", "Pro-D", "春假", "寒假"]
+services = ["school-calendar-watch"]
+
+[[source]]
+id = "family-calendar"
+title = "iCloud family calendar (classes, pickups, trips, absences)"
+how = "Read with calendar.events; write with calendar.create_event / move_occurrence"
+keywords = ["日历", "行程", "接送", "出行", "课程", "日程"]
+
+[[source]]
+id = "home-assistant"
+title = "Home Assistant entities and presence (lights, climate, sensors, car, who is home)"
+how = "Capabilities ha.entity_state / ha.find_entities / ha.presence / home.overview"
+keywords = ["Home Assistant", "在家", "空调", "传感器", "特斯拉", "Tesla"]
+
+[[source]]
+id = "nas"
+title = "Synology NAS health, volumes, shares, backups"
+how = "Capability nas.health"
+keywords = ["群晖", "NAS", "硬盘", "备份"]
+
+[[source]]
+id = "hosts-network"
+title = "Machine reachability and home network security scanning"
+how = "Capabilities hosts.reachability / netsec.status / ubuntu.containers"
+keywords = ["路由", "Wi-Fi", "WiFi", "巡检", "风险网段", "容器"]
+services = ["netsec-monitor"]
+
+[[source]]
+id = "deals-kb"
+title = "Deals knowledge base (offers: telecom / card sign-up / bank account bonuses / cashback / travel, with validity and sources, gideon DB on the Synology)"
+how = "Capability deals.search (deals__search): locate the node in the catalog, then read entries; active offers carry end date + source link, expired ones may only be described as expired; ⛔ never answer offer questions from the web / memory"
+keywords = ["撸毛", "羊毛", "offer", "开卡奖励", "开户奖励", "返现", "返利", "推荐码", "携号转网", "特价"]
+services = ["deals-kb-sweep", "deals-watch"]
+
+[[source]]
+id = "web"
+title = "Public web information (via local_llm's built-in web_search)"
+how = "Capability web.search; answers must cite the returned URLs"
+keywords = ["搜索", "官网", "新闻"]

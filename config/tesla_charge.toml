@@ -1,0 +1,31 @@
+# Charge reminders: push on plug-in and compute the unplug time from ChargePoint pricing
+# (falls back to a fixed 3-hour rule).
+# Logic: src/gideon/tesla_charge.py (read-only ChargePoint client: src/gideon/chargepoint.py);
+# design doc: docs/design/tesla-charge-remind.md.
+# All durations count from "plug-in" (the first plugged-in state after being unplugged:
+# NoPower / Starting / Charging / Stopped / Complete).
+# ChargePoint's free period counts from its own session start; duration / rates are fetched live
+# from the API and are NOT configured here.
+
+# -- Fixed 3-hour rule (used when ChargePoint is unreadable / pricing incomplete; the whole
+#    behaviour when cp_enabled = 0) --
+warn_after_min = 170       # 2h50m: first "almost time, go unplug"
+overdue_after_min = 180    # 3h: one follow-up if still plugged in (once only)
+give_up_after_min = 240    # plugged in > 4h: don't send missed reminders late (server/HA outage)
+lookback_hours = 6         # HA history window; must be > give_up_after_min
+stale_note_min = 20        # car's last report older than this: message notes "data N min old, may be unplugged"
+
+# -- ChargePoint --
+cp_enabled = 1             # 0 = don't read ChargePoint; pure fixed 3h (no plug-in / full / summary pushes)
+cp_wait_min = 4            # after plug-in, wait up to this long for a ChargePoint session before deciding "not ChargePoint"
+cp_poll_min = 10           # once identified, re-read ChargePoint this often (live cost as in the app)
+cp_keepalive_min = 25      # when not charging, refresh the (rolling) token this often
+unplug_lead_min = 10       # nudge to unplug this many minutes before free parking ends
+plug_late_max_min = 60     # identified later than this after plug-in: skip the "plugged in" push
+summary_wait_min = 30      # after unplug, wait up to this long for ChargePoint to settle
+summary_max_min = 120      # unplugged longer than this without a summary: skip it
+
+# -- Echo announcements (via ha.echo_announce; studio Echo only, English only) --
+echo_enabled = 1           # 0 = no announcement, push only
+cpover_repeat_min = 15     # after the free period, repeat every N min (until unplug / session ends)
+cpover_repeat_max = 6      # max repeats (excluding the first on-time one)

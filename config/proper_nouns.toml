@@ -1,0 +1,24 @@
+# Proper-noun table: in Gmail / Klasso / EXS summaries, organization and course names keep their English original
+# instead of being literally translated. Owner: gideon-dev; reader: src/gideon/proper_nouns.py.
+# en = original name; zh = common bad Chinese translations produced by the model (code replaces them with en).
+[[org]]
+en = "Example City Oval"
+zh = ["示例市奥林匹克椭圆", "示例市奥运椭圆", "示例市奥林匹克椭圆"]
+
+[[org]]
+en = "Example City Oval"
+zh = ["示例市椭圆体育馆", "示例市椭圆馆", "示例市椭圆", "示例市椭圆"]
+
+[[org]]
+en = "Learn to Skate"
+zh = ["学习滑冰", "学滑冰课程", "滑冰入门课"]
+
+[[org]]
+en = "Example Christian School"
+zh = ["示例市基督教学校", "示例市基督教学校"]
+
+# A local model rendered a teacher's "Makeup lesson for Saturday" as "cosmetics class"; map it back to
+# "makeup lesson" plus the correct Chinese gloss (补课, "makeup class").
+[[org]]
+en = "makeup lesson(补课)"
+zh = ["美妆课", "化妆课", "彩妆课"]

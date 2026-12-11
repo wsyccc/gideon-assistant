@@ -1,0 +1,217 @@
+# -*- coding: utf-8 -*-
+"""testhygiene — pure-function static scan of "did a test file dig a new hole".
+
+Aligned with a sibling harness's `lib/testhygiene.py` (design decision: port that harness's battle-tested hard gates). The
+original 800+ lines grew around that harness's own "ledger-style check helper" idiom; Gideon's `tests/` use plain
+`assert`, so only a few narrow rules matching Gideon's real test shapes are ported; the socket/psql legs of the outbound
+seal are locked by **running them for real**, not statically. Design: `docs/design/test-hygiene.md`.
+
+**Positioning (don't treat it as an airtight gate)**: AST shape checks, **not** a real run. It guards against
+**well-meaning agents taking a wrong turn**, not adversaries; the authority is always mutation testing
+(`bin/gideon-dev mutate` or manual edits). Too lenient (misses) = back to no lint; too strict (false red) = blocking
+correct tests. Of the two, **misses beat false reds** — every rule below only recognizes the most explicit form.
+
+Three rules:
+  · `raw_env_mutations(src)`: raw edits of `os.environ` (not via `monkeypatch`, not guaranteed to be restored).
+  · `hardcoded_write_paths(src)`: really writes to the filesystem with a literal absolute path target (should use `tmp_path`/`TMPDIR`).
+  · `build_script_env_leaks_path(src)`: a subprocess running `fleet.build_script(...)` whose `env` expands `os.environ`
+    without pinning `PATH` explicitly (same-named binaries installed on the host make probe results vary by machine).
+
+Pure string input, no IO/subprocess; unit-testable without an environment.
+"""
+from __future__ import annotations
+
+import ast
+import re
+from dataclasses import dataclass
+
+#: Call names that really write to disk (method or bare function names) — a violation only if the target path is a **literal** that looks absolute.
+_WRITE_METHODS = {"write_text", "write_bytes", "mkdir", "makedirs", "mkdtemp", "mkstemp",
+                  "NamedTemporaryFile", "TemporaryDirectory"}
+_OPEN_WRITE_MODES = {"w", "a", "x", "w+", "a+", "x+", "wb", "ab", "xb", "wb+", "ab+", "xb+"}
+#: Prefixes that count as "looks like an absolute path"; other literals (relative paths, URLs) don't count as writing the real filesystem.
+_ABS_PATH_PREFIXES = ("/",)
+
+
+@dataclass(frozen=True)
+class Violation:
+    lineno: int
+    kind: str          # raw-env-mutation | hardcoded-write-path
+    detail: str
+
+
+def _pragma_ok(lines: list[str], lineno: int) -> str | None:
+    """Escape hatch `# testhygiene: ok(<reason>)`, on the line or the line above; the reason must be non-empty."""
+    pat = re.compile(r"#\s*testhygiene:\s*ok\(([^)]+)\)")
+    for i in (lineno - 1, lineno - 2):          # lineno is 1-based; this line and the one above
+        if 0 <= i < len(lines):
+            m = pat.search(lines[i])
+            if m and m.group(1).strip():
+                return m.group(1).strip()
+    return None
+
+
+def _is_abs_literal(node: ast.AST) -> str | None:
+    """Is `node` a string literal that looks like an absolute path; if so -> return the literal."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith(_ABS_PATH_PREFIXES):
+        return node.value
+    return None
+
+
+def raw_env_mutations(src: str) -> list[int]:
+    """Line numbers of raw `os.environ` edits (assignment / `.pop(...)` / `del`) — not via `monkeypatch`, not guaranteed to be restored.
+
+    Only the **structured** `os.environ[...]`/`os.environ.pop(...)`, plus bare `os.putenv`/`os.unsetenv`;
+    getting `environ` indirectly via a local (`e = os.environ; e[...] = ...`) isn't detected — misses beat false reds,
+    and the repo has no such code today.
+    """
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return []
+    out: list[int] = []
+
+    def _is_os_environ(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Attribute) and node.attr == "environ"
+                and isinstance(node.value, ast.Name) and node.value.id == "os")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Subscript) and _is_os_environ(t.value):
+                    out.append(node.lineno)
+        elif isinstance(node, ast.Delete):
+            for t in node.targets:
+                if isinstance(t, ast.Subscript) and _is_os_environ(t.value):
+                    out.append(node.lineno)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "pop" and _is_os_environ(node.func.value):
+                out.append(node.lineno)
+            elif (node.func.attr in ("putenv", "unsetenv")
+                  and isinstance(node.func.value, ast.Name) and node.func.value.id == "os"):
+                out.append(node.lineno)
+    return sorted(set(out))
+
+
+def build_script_env_leaks_path(src: str) -> list[int]:
+    """Line numbers of subprocesses running a script generated by `build_script(...)` whose `env=` expands `os.environ` without pinning `PATH`.
+
+    Red when: `subprocess.run(["bash", "-c", FL.build_script(...)], env={**os.environ, "HOME": str(tmp_path)})` isolates
+    only `HOME` and keeps the test machine's `PATH` — if the host has the same-named binaries `fleet.build_script` looks
+    for in candidate dirs (e.g. PG installed via Homebrew on a Mac, so `command -v psql` finds real `python3`/`psql` on the
+    host PATH), probe results vary by machine; not sealed. The right form is
+    `env={**os.environ, "HOME": ..., "PATH": str(empty_bin)}`, pinning PATH into the sandbox dir too
+    (`tests/test_fleet.py::test_build_script_reports_null_python_when_missing` already does this).
+
+    Only subprocesses whose argv really calls `build_script(...)`; other `subprocess.run(env=os.environ expansion)` (e.g.
+    git / node that genuinely need the host PATH) don't count — misses beat false reds.
+    """
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return []
+    out: list[int] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("run", "Popen")):
+            continue
+        if not node.args or not isinstance(node.args[0], (ast.List, ast.Tuple)):
+            continue
+        argv = node.args[0]
+        calls_build_script = any(
+            isinstance(el, ast.Call)
+            and ((isinstance(el.func, ast.Attribute) and el.func.attr == "build_script")
+                 or (isinstance(el.func, ast.Name) and el.func.id == "build_script"))
+            for el in argv.elts)
+        if not calls_build_script:
+            continue
+        env_kw = next((kw for kw in node.keywords if kw.arg == "env"), None)
+        if env_kw is None or not isinstance(env_kw.value, ast.Dict):
+            continue        # no env passed (inherits the whole host env, even less sealed) is a separate issue; this only catches "tried to isolate but incompletely"
+        has_spread = any(k is None for k in env_kw.value.keys)
+        has_path_key = any(isinstance(k, ast.Constant) and k.value == "PATH" for k in env_kw.value.keys)
+        if has_spread and not has_path_key:
+            out.append(node.lineno)
+    return sorted(set(out))
+
+
+def hardcoded_write_paths(src: str) -> list[int]:
+    """Line numbers of calls that really write to the filesystem with a literal absolute path target.
+
+    Covers two consequences: (1) not using `tmp_path`/`TMPDIR` (leftovers, cross-test pollution); (2) the literal happens to be a real state dir —
+    `open("/…", "w")`, `Path("/…").write_text/write_bytes/mkdir(...)`, `os.makedirs/mkdir("/…")`,
+    `tempfile.mkdtemp/mkstemp/NamedTemporaryFile/TemporaryDirectory(dir="/…")`.
+
+    **Only real write calls**, not "the string contains `/tmp/...`" — tests often pass `/tmp/x` as a **command-line
+    argument literal** to the code under test (`hooks.bash_pre_write(..., "echo x > /tmp/y")`); that tests classification and never touches disk.
+    """
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return []
+    out: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        if name == "open":
+            if len(node.args) >= 1 and _is_abs_literal(node.args[0]):
+                mode = None
+                if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
+                    mode = node.args[1].value
+                mode = mode or next((kw.value.value for kw in node.keywords
+                                     if kw.arg == "mode" and isinstance(kw.value, ast.Constant)), "r")
+                if mode in _OPEN_WRITE_MODES:
+                    out.append(node.lineno)
+            continue
+        if name not in _WRITE_METHODS:
+            continue
+        # `os.mkdir`/`os.makedirs("/…")`: bare function calls; the literal is the first positional argument.
+        # This branch must come first: `mkdir` is both `os.mkdir` and the method name of `Path(...).mkdir()`;
+        #   `func.value` is `ast.Name("os")`, not `ast.Call`, so the branch below with `isinstance(..., ast.Call)`
+        #   can never match it — reversing the order misses `os.mkdir("/tmp/x")` entirely (this actually happened).
+        if name in ("makedirs", "mkdir") and isinstance(func, ast.Attribute) \
+                and isinstance(func.value, ast.Name) and func.value.id == "os":
+            if node.args and _is_abs_literal(node.args[0]):
+                out.append(node.lineno)
+            continue
+        if name in ("write_text", "write_bytes", "mkdir"):
+            # Path("/…").write_text(...) and the like: the literal is on `.func.value` (the object whose method is called).
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Call):
+                inner = func.value
+                if inner.args and _is_abs_literal(inner.args[0]):
+                    out.append(node.lineno)
+            continue
+        if name in ("mkdtemp", "mkstemp", "NamedTemporaryFile", "TemporaryDirectory"):
+            for kw in node.keywords:
+                if kw.arg == "dir" and _is_abs_literal(kw.value):
+                    out.append(node.lineno)
+    return sorted(set(out))
+
+
+def violations(src: str) -> list[Violation]:
+    """Whole test file source -> list of violations (lines covered by the `# testhygiene: ok(<reason>)` escape hatch are skipped)."""
+    lines = src.splitlines()
+    out: list[Violation] = []
+    for ln in raw_env_mutations(src):
+        if _pragma_ok(lines, ln) is not None:
+            continue
+        out.append(Violation(ln, "raw-env-mutation",
+                             "raw os.environ edit (not via monkeypatch) — not guaranteed to be restored; leaks into later tests on the same worker"))
+    for ln in hardcoded_write_paths(src):
+        if _pragma_ok(lines, ln) is not None:
+            continue
+        out.append(Violation(ln, "hardcoded-write-path",
+                             "filesystem write target is a hard-coded absolute path — use tmp_path (pytest fixture); may write into a real state dir"))
+    for ln in build_script_env_leaks_path(src):
+        if _pragma_ok(lines, ln) is not None:
+            continue
+        out.append(Violation(ln, "build-script-env-leaks-path",
+                             "subprocess running build_script(...) expands os.environ for env without pinning PATH — "
+                             "same-named binaries on the host make probe results vary by machine; not sealed"))
+    return sorted(out, key=lambda v: v.lineno)
+
+
+def format_violation(path: str, v: Violation) -> str:
+    return f"{path}:{v.lineno} [{v.kind}] {v.detail}"

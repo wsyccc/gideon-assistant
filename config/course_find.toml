@@ -1,0 +1,83 @@
+# Extracurricular / community course lookup (doc docs/design/course-find.md; code src/gideon/connectors/course_find.py).
+# Skating / ballet / piano / community classes / MyCity registrations do NOT take the school (EXS / Klasso) path: first
+# search the family calendar around the date for the series by course name (incl. synonyms), then the MyCity
+# registration snapshot, then mail; only when nothing matches answer "not sure" and name the sources checked.
+#   [find]      window days / snapshot path / words that mean "school class" vs "any extracurricular class"
+#   [[course]]  one course = one list of names (Chinese and English); a question or calendar title containing any
+#               name matches the course. Name lists are parser input (Chinese by design).
+#               school_too = true: the school has a class with the same name (swimming = EXS swimming); a question
+#               naming only this course goes to the school timetable first, then the family calendar.
+#   English originals in config/proper_nouns.toml whose Chinese rendering contains a Chinese name here
+#   (e.g. Learn to Skate) are merged into the synonyms automatically.
+[find]
+days_back = 120          # family calendar look-back days (acceptance: at least 120 days each way)
+days_ahead = 180         # look-ahead days (if the asked date is further out, this many beyond it)
+mail_days = 365          # Gmail look-back days when neither calendar nor MyCity matched
+mail_max = 5             # max mails listed
+mycity_state = "~/.local/state/gideon/mycity/state.json"     # local snapshot of the community-course watcher, read-only
+# Words meaning the question is about a school class (present -> not extracurricular, take the school path).
+# Do not add the word for "teacher": piano / skating teachers are teachers too.
+school_words = ["学校", "EXS", "Klasso", "school", "校内", "班上", "K2"]
+# Generic "extracurricular class" (no course named): matches every extracurricular event in the calendar (titles with
+# 课 ("class") / lesson / class, excluding EXS school-day blocks) plus MyCity registrations.
+generic = ["课外课", "兴趣班", "兴趣课", "课外班"]
+# Generic "community class" (= community-centre classes registered via MyCity): only MyCity-created events / snapshot
+# entries whose location is a community centre / hall.
+community = ["社区课", "MyCity", "社区中心", "community centre", "community center"]
+
+[[course]]
+key = "skate"
+names = ["滑冰", "溜冰", "skating", "skate"]
+
+[[course]]
+key = "ballet"
+names = ["芭蕾", "ballet"]
+
+[[course]]
+key = "piano"
+names = ["钢琴", "piano"]
+
+[[course]]
+key = "drawing"
+names = ["画画", "绘画", "drawing", "painting"]       # art class is an EXS specialist subject (school_cache.toml subject_alias), not listed here
+
+[[course]]
+key = "dance"
+names = ["舞蹈", "跳舞", "街舞", "hip hop", "hiphop"]
+
+[[course]]
+key = "cantonese"
+names = ["粤语", "广东话", "cantonese"]
+
+[[course]]
+key = "phonics"
+names = ["拼读", "phonics"]
+
+[[course]]
+key = "chinese"
+names = ["中文课", "中文学校", "mandarin"]
+
+[[course]]
+key = "violin"
+names = ["小提琴", "violin"]
+
+[[course]]
+key = "soccer"
+names = ["足球", "soccer"]
+
+[[course]]
+key = "gymnastics"
+names = ["体操", "gymnastics"]
+
+[[course]]
+key = "martial"
+names = ["跆拳道", "武术", "功夫", "taekwondo", "karate"]
+
+[[course]]
+key = "hockey"
+names = ["冰球", "hockey"]
+
+[[course]]
+key = "swim"
+names = ["游泳", "swimming", "swim"]
+school_too = true

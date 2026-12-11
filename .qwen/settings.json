@@ -1,0 +1,13 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {"matcher": "*", "hooks": [{"type": "command", "command": "\"$QWEN_PROJECT_DIR\"/bin/gideon-dev hook session-context", "timeout": 15}]}
+    ],
+    "PreToolUse": [
+      {"matcher": "^(write_file|edit|replace|run_shell_command)$", "hooks": [{"type": "command", "command": "\"$QWEN_PROJECT_DIR\"/bin/gideon-dev hook qwen-pre", "timeout": 15}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "^read_file$", "hooks": [{"type": "command", "command": "\"$QWEN_PROJECT_DIR\"/bin/gideon-dev hook post-read", "timeout": 15}]}
+    ]
+  }
+}

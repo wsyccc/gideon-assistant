@@ -1,0 +1,476 @@
+# Single registry of scheduled / resident jobs: which machine runs what. `bin/gideon-dev deploy apply` installs only the entries for the local machine.
+# kind: cron (Linux crontab marker block) / launchd (macOS user plist) / external (not installed by Gideon, only records where it runs)
+# command runs relative to the repo root; always via bin/gideon-python or bin/gideon* (in-repo .venv).
+# success / max_silence: success criterion and the longest allowed time without success (required per entry; logic in src/gideon/dev/svchealth.py);
+# needs_container = true marks a docker container requirement; host must then be ubuntu4 (docker was removed from server).
+# When exceeded, the local service-health-<machine> job alerts once via Bark. Design: docs/design/service-health.md.
+
+[[service]]
+id = "netsec-monitor"
+title = "Home network security scan (SSH / firewall / router connections / risky ranges / service checks)"
+owner = "gideon-hosts"
+host = "server"
+kind = "cron"
+schedule = "*/5 * * * *"
+command = "bin/gideon-python services/home_network_monitor/monitor.py --home ~/services/home-network-monitor"
+log = "~/services/home-network-monitor/cron.log"
+# Hand-written crontab lines from before the migration; replaced on apply (backed up first)
+replaces = ["home-network-monitor/monitor.py", "home_network_monitor/monitor.py"]
+success = "exit0"
+max_silence = "30m"
+
+[[service]]
+id = "bark-server"
+title = "Self-hosted Bark push service (notifications to Alex's iPhone; used by the dev harness, network scan, check-ins and Gideon)"
+owner = "gideon-hosts"
+host = "server"
+kind = "pm2"
+script = "services/bark_server/src/server.js"
+# Runtime dir: ecosystem (with private path prefix, mode 600) and data/devices.json live here; ⛔ not in the repo
+ecosystem = "~/services/bark_notification/ecosystem.config.cjs"
+success = "pm2_online"
+max_silence = "30m"
+
+[[service]]
+id = "ai-usage-exporter"
+title = "System metrics and Claude subscription usage exporter for the HA dashboard (HTTP, read by HA REST sensors)"
+owner = "gideon-ha"
+host = "server"
+kind = "pm2"
+script = "services/ai_usage_exporter/exporter.py"
+# Runtime dir: .env (non-secret settings) and data/ live here; ⛔ not in the repo; both tokens come from the secret table ai-usage.env (cached at ~/.config/gideon/ai-usage.env)
+ecosystem = "~/services/ai_usage/ecosystem.config.cjs"
+success = "pm2_online"
+max_silence = "30m"
+
+[[service]]
+id = "tesla-fleet-telemetry"
+title = "Self-hosted Tesla telemetry: the official open-source fleet-telemetry container receives vehicle pushes -> MQTT -> HA (never wakes the car)"
+owner = "gideon-ha"
+host = "ubuntu4"
+needs_container = true   # needs docker: ubuntu4 only (checked in dev/deploy.py)
+kind = "manual"
+command = "bin/gideon-python services/tesla_fleet_telemetry/run.py"
+success = "none"
+success_note = "Not auto-started or watched by service-health until the developer account / domain + certificate / in-car virtual key authorization are done; see docs/design/tesla-telemetry.md §5"
+note = "Official image, code unchanged, only config.json; runtime dir on Ubuntu4 ~/services/tesla-fleet-telemetry/ (compose / config.base.json / bin/sync-certs.sh identical to the in-repo files, checked by `ops.py diff`; container gets certificates + config; the app private key and user token stay on server for signing / API only, never in the container; mTLS private keys and the Partner Token ⛔ never in the repo). deploy apply ignores kind=manual; start/stop is manual via run.sh."
+
+[[service]]
+id = "tesla-token-refresh"
+title = "Scheduled Tesla user-token refresh (access_token expires in 8h; the rotating refresh_token must be persisted every time)"
+owner = "gideon-ubuntu"
+host = "server"
+kind = "cron"
+schedule = "17 */6 * * *"
+command = "bin/gideon-python services/tesla_fleet_telemetry/tesla_token.py refresh"
+log = "~/.local/state/gideon/tesla-token-refresh.log"
+success = "exit0"
+max_silence = "13h"
+
+[[service]]
+id = "tesla-cert-sync"
+title = "Tesla container certificate sync: server copies the NPM wildcard certificate into the container dir on Ubuntu4 over ssh, restarting the container only on change (must run before the certificate expires on 12-30)"
+owner = "gideon-ubuntu"
+host = "server"
+kind = "cron"
+schedule = "37 4 * * *"
+command = "bin/gideon-python services/tesla_fleet_telemetry/ops.py sync-certs"
+log = "~/.local/state/gideon/tesla-cert-sync.log"
+success = "exit0"
+max_silence = "50h"
+
+[[service]]
+id = "tesla-charge-remind"
+title = "Charging reminders: push on plug-in (where, estimated full time, ChargePoint pricing and the latest unplug time without idle fees), nag 10 minutes before the ChargePoint free period ends, notify when full, summary after unplug; no unplug nags for non-ChargePoint, fixed 3 hours if ChargePoint is unreadable (read-only HA + ChargePoint driver API, ⛔ never wakes the car or starts/stops charging)"
+owner = "gideon-ha"
+host = "server"
+kind = "cron"
+schedule = "*/2 * * * *"
+command = "bin/gideon-python services/tesla_charge_remind/run.py"
+log = "~/.local/state/gideon/logs/tesla-charge-remind.log"
+success = "exit0"
+max_silence = "30m"
+
+[[service]]
+id = "repo-autosync-server"
+title = "Gideon clone on server auto-follows main and deploys (fast-forward logic borrowed from git-autoreset)"
+owner = "gideon-dev"
+host = "server"
+kind = "cron"
+schedule = "*/5 * * * *"
+command = "bin/gideon-dev deploy autosync"
+log = "~/.local/state/gideon/deploy/autosync.log"
+success = "exit0"
+max_silence = "1h"
+
+[[service]]
+id = "sessions-sync"
+title = "Archive personal sessions to transcripts/personal on the Synology"
+owner = "gideon-dev"
+host = "mac"
+mac_exempt_reason = "Archives the MacBook's local Claude session files, only readable on the mac; not resident, runs while the lid is open, missed rounds catch up incrementally"
+kind = "launchd"
+interval_sec = 900
+command = "bin/gideon-dev sessions sync"
+log = "~/.local/state/gideon/sessions/sync.log"
+success = "exit0"
+max_silence = "2d"
+
+[[service]]
+id = "netsec-triage"
+title = "Network-scan alert triage: queued alerts go to an agent (Qwen -> Codex -> Claude) to judge; only real risks are pushed"
+owner = "gideon-hosts"
+host = "server"
+kind = "cron"
+schedule = "*/5 * * * *"
+command = "bin/gideon-python services/home_network_monitor/triage.py --home ~/services/home-network-monitor"
+log = "~/services/home-network-monitor/triage.log"
+success = "exit0"
+max_silence = "1h"
+
+[[service]]
+id = "android-checkin-gate"
+title = "Wandou / Wukong check-ins: every 10 minutes check the phase1 local window and the phase2 upload schedule"
+owner = "gideon-android"
+host = "server"
+kind = "cron"
+schedule = "*/10 * * * *"
+command = "bash services/android_checkin/auto_checkin/alex/gate.sh"
+log = "~/services/android-checkin/state/cron_gate.log"
+success = "exit0"
+max_silence = "1h"
+
+[[service]]
+id = "android-checkin-usbwatch"
+title = "Check-in phone connection / power monitor (Bark on disconnect, power loss, low battery)"
+owner = "gideon-android"
+host = "server"
+kind = "cron"
+schedule = "*/5 * * * *"
+command = "bash services/android_checkin/auto_checkin/monitor/usb_watch.sh"
+log = "~/services/android-checkin/state/cron_usbwatch.log"
+success = "exit0"
+max_silence = "1h"
+
+[[service]]
+id = "service-health-server"
+title = "Watchdog for \"time since last success\" of every service on server: alerts once via Bark when max_silence is exceeded"
+owner = "gideon-hosts"
+host = "server"
+kind = "cron"
+schedule = "*/10 * * * *"
+command = "bin/gideon-dev health check"
+log = "~/.local/state/gideon/health/check.log"
+success = "exit0"
+max_silence = "1h"
+
+[[service]]
+id = "calendar-tz-audit"
+title = "Family-calendar embedded VTIMEZONE audit: future occurrences inconsistent with current tzdata (HA would compute wrong times) are reported to Alex via Bark; report only, no fix"
+owner = "gideon-calendar"
+host = "server"
+kind = "cron"
+schedule = "20 8 * * *"
+command = "bin/gideon-python services/calendar_tz_audit/audit.py"
+log = "~/.local/state/gideon/calendar/tz_audit.log"
+success = "exit0"
+max_silence = "2d"
+
+[[service]]
+id = "school-calendar-watch"
+title = "Official EXS school-calendar watch: diff against the last snapshot, Bark only for closures / reschedules affecting Mia's campus; June-August reminder to confirm the new school year"
+owner = "gideon-calendar"
+host = "server"
+kind = "cron"
+schedule = "15 7 * * *"
+command = "bin/gideon-python services/school_watch/watch.py"
+log = "~/.local/state/gideon/calendar/school_watch.log"
+success = "exit0"
+max_silence = "2d"
+
+[[service]]
+id = "dispatch-queue"
+title = "Dispatch queue resident on server: if not running, there are auto items, enough memory, an account available and the cross-machine lock is free -> start dispatch queue in the background (keeps going when the MacBook lid is closed)"
+owner = "gideon-dev"
+host = "server"
+kind = "cron"
+schedule = "*/10 * * * *"
+command = "bin/gideon-dev dispatch tick --max 5"
+log = "~/.local/state/gideon/dispatch/tick.log"
+success = "exit0"
+max_silence = "1h"
+
+# The old Rusty check-in / scripts-manager launchd jobs were retired after moving to server on 2026-10-17; recorded under [[retired]] in config/inventory.toml.
+
+[[service]]
+id = "logship-server"
+title = "Ship server service logs (monthly) and record-class data via rsync to the Synology nas:~/logs/gideon/server/; counted only after verification; buffered locally while the Synology is unavailable"
+owner = "gideon-dev"
+host = "server"
+kind = "cron"
+schedule = "17,47 * * * *"
+command = "bin/gideon-dev logs ship"
+log = "~/.local/state/gideon/logship/ship.log"
+success = "exit0"
+max_silence = "3h"
+
+[[service]]
+id = "logship-mac"
+title = "Ship MacBook service logs and record-class data to the Synology nas:~/logs/gideon/mac/ (same as logship-server)"
+owner = "gideon-dev"
+host = "mac"
+mac_exempt_reason = "Ships the MacBook's local logs (sessions-sync etc.), only readable on the mac; not resident, runs while the lid is open, missed rounds catch up incrementally"
+kind = "launchd"
+interval_sec = 1800
+command = "bin/gideon-dev logs ship"
+log = "~/.local/state/gideon/logship/ship.log"
+success = "exit0"
+max_silence = "2d"
+
+[[service]]
+id = "nasprune-server"
+title = "Synology record pruning: units under logs / findings / transcripts / artifacts whose newest mtime is >= 2 years old (dry-run list only while config/nasprune.toml armed = false); errors / real deletions push to Bark"
+owner = "gideon-dev"
+host = "server"
+kind = "cron"
+schedule = "23 4 * * *"
+command = "bin/gideon-dev logs prune --execute"
+log = "~/.local/state/gideon/nasprune/prune.log"
+success = "exit0"
+max_silence = "3d"
+
+[[service]]
+id = "diskclean-server"
+title = "Local disk cleanup: dispatch worktrees done/dropped for 3+ days, clean and pushed; allowlisted intermediate dirs and backups (config/diskclean.toml); service logs older than 30 days already shipped to the Synology; list logged before deletion, read back after; real deletions / errors push to Bark"
+owner = "gideon-dev"
+host = "server"
+kind = "cron"
+schedule = "41 4 * * *"
+command = "bin/gideon-dev disk clean --execute"
+log = "~/.local/state/gideon/diskclean/clean.log"
+success = "exit0"
+max_silence = "3d"
+
+[[service]]
+id = "klasso-watch"
+title = "Klasso watch: reads the logged-in Klasso in a dedicated browser instance on friday over an ssh tunnel; new teacher messages / class posts are deduplicated, summarized by local Qwen and pushed to Alex on Feishu (inline images when present)"
+owner = "gideon-calendar"
+host = "server"
+kind = "cron"
+schedule = "*/15 * * * *"
+command = "bin/gideon-python services/klasso_watch/watch.py"
+log = "~/.local/state/gideon/klasso/watch.log"
+success = "exit0"
+max_silence = "2h"
+
+[[service]]
+id = "gmail-watch"
+title = "Gmail watch: read-only IMAP of new mail to alex@example.com, deduped by Message-ID; local Qwen judges ads / whether action is needed and summarizes; child-related mail goes to Alex + Sam and may be written to the family calendar, the rest only to Alex"
+owner = "gideon-dev"
+host = "server"
+kind = "cron"
+schedule = "*/10 * * * *"
+command = "bin/gideon-python services/gmail_watch/watch.py"
+log = "~/.local/state/gideon/gmail/watch.log"
+success = "exit0"
+max_silence = "2h"
+
+[[service]]
+id = "deals-watch"
+title = "Deals watch: read-only scraping of public RSS / Atom sites registered in config/deals.toml; for the credit-card forum only trending threads (many replies in the last N hours), once per thread, DM to Alex via Elsa; alerts on repeated fetch failures / site redesigns"
+owner = "gideon-deals"
+host = "server"
+kind = "cron"
+schedule = "7,37 * * * *"
+command = "bin/gideon-python services/deals_watch/watch.py"
+log = "~/.local/state/gideon/deals/watch.log"
+success = "exit0"
+max_silence = "6h"
+
+[[service]]
+id = "deals-kb-sweep"
+title = "Daily deals-KB sweep: offers past their end date are marked expired; those without an end date and without new corroborating sources beyond the category's age are marked stale (history kept); catalog node overviews rewritten; Elsa re-checks against the current date at query time"
+owner = "gideon-deals"
+host = "server"
+kind = "cron"
+schedule = "20 8 * * *"           # server is UTC: 08:20 = 20-80 minutes after local midnight (depending on DST), so items are marked the morning after their end date
+command = "bin/gideon-python services/deals_kb/kbctl.py sweep"
+log = "~/.local/state/gideon/deals/kb.log"
+success = "exit0"
+max_silence = "2d"
+
+[[service]]
+id = "deals-buy-track"
+title = "Deals: scheduled cheapest-path watches: subscriptions created by Elsa (deals.track) are re-checked across sources when due, the model proposes stacked plans and code verifies sources and computes net prices; the first result is always pushed, later only when cheaper or a new method appears, DM to Alex via Elsa (category deals); replying 「取消」 (cancel) in the push thread stops it"
+owner = "gideon-deals"
+host = "server"
+kind = "cron"
+schedule = "23 * * * *"            # hourly check for due watches (each subscription schedules its next run daily / weekly; at most [track] per_run per round)
+command = "bin/gideon-python services/deals_kb/buy.py track-due --real"
+log = "~/.local/state/gideon/deals/buy.log"
+success = "exit0"
+max_silence = "2h"
+
+[[service]]
+id = "deals-kb-ingest"
+title = "Deals-KB extraction pipeline: trending credit-card forum threads (deals-watch inbox) + RFD Hot Deals first posts matching keywords; raw text stored in deals_raw on the Synology -> Codex -> Claude extract offers (steps / end date, every field cites the material, code verifies sources) -> missing fields filled from linked pages / web, otherwise \"not found\" -> KB.put; silent, no push"
+owner = "gideon-deals"
+host = "server"
+kind = "cron"
+schedule = "17,47 * * * *"         # deals-watch runs at 7,37: 10 minutes later so freshly queued trending threads are picked up this round
+command = "bin/gideon-python services/deals_kb/ingest.py run"
+log = "~/.local/state/gideon/deals/ingest.log"
+success = "exit0"
+max_silence = "1d"
+
+[[service]]
+id = "convo-cal"
+title = "Schedule changes from conversations -> family calendar: reads whole Gmail threads (All Mail, in + out) / Klasso conversations; the model detects cancellations / time changes / make-up classes; only when the other side decided or both agreed does it change the family calendar via the executor and notify the class / EXS group; ongoing discussions are not written"
+owner = "gideon-dev"
+host = "server"
+kind = "cron"
+schedule = "5-59/10 * * * *"
+command = "bin/gideon-python services/convo_cal/watch.py"
+log = "~/.local/state/gideon/convo_cal/watch.log"
+success = "exit0"
+max_silence = "2h"
+
+[[service]]
+id = "exs-watch"
+title = "EXS parent portal (MySchool) notice watch: once a day at 10:00 local, logging in each time (services/exs_portal/session.py), reads notices in a dedicated browser instance on friday over an ssh tunnel; new notices deduplicated, summarized by local Qwen, pushed to Alex + Sam on Feishu"
+owner = "gideon-calendar"
+host = "server"
+kind = "cron"
+schedule = "0 17,18 * * *"
+command = "bin/gideon-python services/exs_watch/watch.py"
+log = "~/.local/state/gideon/exs/watch.log"
+success = "exit0"
+max_silence = "26h"
+
+[[service]]
+id = "feishu-bot"
+title = "Feishu bots: long connections (two apps, Elsa + system) receive Alex's thread replies; the butler replies in the same thread after one turn; system notification threads accept 「修」 (fix) to dispatch gideon-dev"
+owner = "gideon-dev"
+host = "server"
+kind = "pm2"
+script = "services/feishu_bot/listener.py"
+# Reload dependencies: when these paths change in HEAD, autosync waits for in-flight messages to finish, then restarts it
+deps = ["services/feishu_bot", "src/gideon", "config"]
+# Runtime dir holds only the ecosystem file (template services/feishu_bot/ecosystem.config.cjs); the App Secret is in the Synology secret table feishu.gideon.app_secret and read into memory at startup
+ecosystem = "~/services/feishu_bot/ecosystem.config.cjs"
+success = "pm2_online"
+max_silence = "30m"
+
+[[service]]
+id = "wifi-channel"
+title = "Wi-Fi 2.4G congestion monitor + debounced automatic channel change (1/6/11; reads chanim from all three every 2 minutes, switches only after repeated congestion within a window, pushes Alex after read-back)"
+owner = "gideon-hosts"
+host = "server"
+kind = "cron"
+schedule = "*/2 * * * *"
+command = "bin/gideon-python services/wifi_channel/watch.py"
+log = "~/.local/state/gideon/wifi_channel/watch.log"
+success = "exit0"
+max_silence = "30m"
+
+[[service]]
+id = "gap-watch"
+title = "Butler capability-gap self-learning: new gaps get a proposal DM to Alex (Qwen first, Codex -> Claude when busy); already-scheduled gaps read back the backlog item; done / blocked is reported in the original thread"
+owner = "gideon-dev"
+host = "server"
+kind = "cron"
+schedule = "*/5 * * * *"
+command = "bin/gideon-python services/feishu_bot/gapwatch.py"
+log = "~/.local/state/gideon/feishu/gapwatch.log"
+success = "exit0"
+max_silence = "1h"
+
+[[service]]
+id = "doctor-run"
+title = "gideon-doctor self-learning: interventions where Alex is unhappy with Elsa / the system bot -> local Qwen review -> cloud Codex -> agy -> Claude mitigation answer + root cause -> reply in the original thread with read-back + backlog item queued by severity"
+owner = "gideon-doctor"
+host = "server"
+kind = "cron"
+schedule = "*/2 * * * *"
+command = "bin/gideon-dev doctor run --real"
+log = "~/.local/state/gideon/doctor/run.log"
+success = "exit0"
+max_silence = "1h"
+
+[[service]]
+id = "swscan-fleet"
+title = "Daily software upgrade / vulnerability scan: server scans server / rusty / friday / mac over ssh (Tailscale, not resident), aggregates fleet.json, new critical/high findings push to Bark with paste-ready commands"
+owner = "gideon-dev"
+host = "server"
+kind = "cron"
+schedule = "17 4 * * *"
+command = "bin/gideon-dev swscan --fleet"
+log = "~/.local/state/gideon/swscan/fleet.log"
+success = "exit0"
+max_silence = "2d"
+
+[[service]]
+id = "idle-run"
+title = "Resale listing pipeline: every 15 minutes processes newly registered items (price research -> listing draft -> Feishu card for Alex to review) and advances approved publications (push photos -> Muse review -> Alex decides edits -> Muse publishes -> read back the link); buyer conversations and sales (resend confirmation cards / standing rules / relay Alex's decisions / sale card / read chats every 2 hours, push only new)"
+owner = "gideon-dev"
+host = "server"
+kind = "cron"
+schedule = "*/15 * * * *"
+command = "bin/gideon-python services/idle_run/run.py run"
+log = "~/.local/state/gideon/logs/idle-run.log"
+success = "exit0"
+max_silence = "3h"
+
+[[service]]
+id = "public-mcp"
+title = "Unified public MCP endpoint (shared by Grok in the car and Muse; OAuth 2.1 + per-client allowlists)"
+owner = "gideon-dev"
+host = "server"
+kind = "pm2"
+# Made resident after launch: originally a temporary systemd-run unit gideon-public-mcp from the main session (lost on reboot); pm2 is restored at boot by the user-level pm2-alex unit
+script = "bin/gideon-mcp"
+deps = ["src/gideon", "config", "bin/gideon-mcp", "bin/gideon-python"]
+# Runtime dir holds only the ecosystem file (template services/public_mcp/ecosystem.config.cjs, args = serve); password hashes are in the secret table, not here
+ecosystem = "~/services/public_mcp/ecosystem.config.cjs"
+log = "~/.local/state/gideon/mcpgw/audit.jsonl"
+success = "pm2_online"
+max_silence = "30m"
+note = "Listens only on the LAN at 10.0.1.6:18765; the NPM proxy host gideon.home.example (ubuntu4, 1.4) forwards only /mcp, /oauth/* and two .well-known paths to it, everything else 403. Emergency shutdown: bin/gideon-mcp kill first (flag file, survives restarts)."
+
+[[service]]
+id = "mcp-probe"
+# Short id on purpose (the capability catalog has a size budget, test_capcatalog)
+title = "Daily external probe of the public MCP endpoint: runs the probe list against gideon.home.example (all 403 while the kill switch is on); failures push Alex + a Lark one-tap shutdown card"
+owner = "gideon-hosts"
+host = "server"
+kind = "cron"
+schedule = "23 9 * * *"
+command = "bin/gideon-mcp probe-daily"   # ⛔ not bin/gideon-python -m gideon.mcpgw.cli: under the main-repo cron src is not on the path and gideon is not found
+log = "~/.local/state/gideon/mcpgw/probe-daily.log"
+success = "exit0"
+max_silence = "2d"
+note = "Before the endpoint goes live, config/mcp_gateway.toml [probe] public_live=false -> only records skipped daily, no push; results in ~/.local/state/gideon/mcpgw/probe-daily.json"
+
+[[service]]
+id = "findings-export"
+title = "Nightly export of findings snapshots to the Synology ~/memory/personal/gideon/findings/ (one page per feature, compared on read-back)"
+owner = "gideon-dev"
+host = "server"
+kind = "cron"
+schedule = "40 3 * * *"
+command = "bin/gideon-dev findings export"
+log = "~/.local/state/gideon/findings/export.log"
+success = "exit0"
+max_silence = "2d"
+
+[[service]]
+id = "mycity-watch"
+title = "MyCity community-class monitor: every 15 minutes checks open spots for subscribed classes (public PerfectMind course pages, no login); at 8/13/19 local it logs in (secret-table password + verification code read from Hotmail, that mail then trashed) to read Mia's registrations; new registration / cancellation / time / location / room changes go into the family calendar and Elsa tells Alex"
+owner = "gideon-calendar"
+host = "server"
+kind = "cron"
+schedule = "*/15 * * * *"
+command = "bin/gideon-python services/mycity/watch.py"
+log = "~/.local/state/gideon/mycity/watch.log"
+success = "exit0"
+max_silence = "3h"

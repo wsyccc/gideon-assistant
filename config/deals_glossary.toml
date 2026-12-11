@@ -1,0 +1,1142 @@
+# Deals (撸毛, deal-hunting) jargon glossary -- curated seed (design doc docs/design/deals-glossary.md,
+# feature card deals-glossary).
+#
+# Readers: 1. the runner's local model checks this table before consulting on jargon
+#             (src/gideon/agents/glossary.py; the deals side passes this file as the seed);
+#          2. deals analysis prompts inject entries for terms that appear in the material
+#             (src/gideon/deals/jargon.py; never the whole table);
+#          3. Elsa answers "xx 是什么意思" ("what does xx mean") via deals.search straight from this table (jargon.answer).
+# Entry text (meaning / context / example) stays Chinese by design: it is matched against Chinese forum text,
+# injected into Chinese prompts and quoted verbatim in Elsa's Chinese replies to the owner.
+# Auto-learned entries live in each host's state dir glossary/learned.json (status = auto, pending review);
+# merge them here after review:
+#   bin/gideon-python services/deals_kb/jargonctl.py review   lists pending entries (flags ones already in the seed)
+#
+# Fields (one [[term]] per entry):
+#   term       the term (lookup normalizes with NFKC + casefold + stripped quotes, same as glossary.norm)
+#   aliases    aliases / English full form / Chinese wording (also looked up; single-CJK-char aliases are
+#              lookup-only and never injected into prompts -- too many false hits)
+#   meaning    meaning (2-300 chars; for ambiguous terms say "看上下文" (depends on context) and list each sense)
+#   context    where used: 美卡 (US cards / US card forum), 加卡 (Canadian cards / RFD / Prince of Travel),
+#              星球 (paid Zhishi Xingqiu community), 微信群 (WeChat groups), 通用 (general)
+#   example    example sentence (illustrative, helps the model recognize usage)
+#   sources    source links (>= 1, http(s) only; definition pages first, then real forum posts using the term)
+#   first_seen date first recorded; confirmed date the meaning was last confirmed (YYYY-MM-DD)
+# Invariants (locked by tests/test_deals_glossary.py): every entry has sources, terms and aliases are unique across
+# the table, dates are valid, >= 80 entries.
+
+# ---------------------------------------------------------------- community-wide
+
+[[term]]
+term = "DP"
+aliases = ["Data Point", "数据点"]
+meaning = "数据点:网友亲身报的实际结果(批没批、额度、多久到账、有没有被砍 / 关户),给别人参考;「有 DP」= 有人实测过"
+context = "通用"
+example = "有 DP 说 recon 之后批了"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "YMMV"
+aliases = ["Your Mileage May Vary"]
+meaning = "Your Mileage May Vary:因人而异,别人成了你不一定成(定向 offer、风控、地区不同)"
+context = "通用"
+example = "这个 retention 给 30k,YMMV"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/", "https://www.uscardforum.com/t/topic/549875"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "撸毛"
+aliases = ["薅羊毛", "撸羊毛", "羊毛", "羊毛党", "薅"]
+meaning = "研究商家 / 银行的优惠促销,用低成本甚至零成本换实惠(开卡奖励、返现、积分里程、运营商优惠);做这事的人叫羊毛党"
+context = "通用"
+example = "这个毛能撸,开卡送 80k"
+sources = ["https://www.huxiu.com/article/225523.html", "https://www.uscardforum.com/t/topic/549875", "https://www.uscardforum.com/t/topic/549846"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "HUCA"
+aliases = ["Hang Up Call Again"]
+meaning = "Hang Up, Call Again:客服不给办就挂了重打,换一个客服可能就给办了"
+context = "通用"
+example = "第一个客服说没有 retention,HUCA 后给了"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "AYOR"
+aliases = ["At Your Own Risk"]
+meaning = "At Your Own Risk:风险自负(多用于 MS、薅漏洞这类可能被砍 / 关户的玩法)"
+context = "通用"
+example = "这个刷法 AYOR"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "DYOR"
+aliases = ["Do Your Own Research"]
+meaning = "Do Your Own Research:自己核实条款 / 规则再动手,别只看帖子"
+context = "通用"
+example = "条款我没细看,DYOR"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "OP"
+aliases = ["Original Poster"]
+meaning = "楼主(发帖的人)或主楼(这帖本身)"
+context = "通用"
+example = "OP 更新了:已到账"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "T&C"
+aliases = ["Terms and Conditions", "Terms & Conditions"]
+meaning = "条款细则(活动 / 卡的 Terms and Conditions),资格、时限、追回规则都以它为准"
+context = "通用"
+example = "T&C 写了 once per lifetime"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "黑五"
+aliases = ["Black Friday", "黑色星期五"]
+meaning = "Black Friday,美加感恩节后的周五购物季(前后一周常叫黑五周 / Cyber Monday),折扣和返利网加倍集中"
+context = "通用"
+example = "黑五返利网 10% 起"
+sources = ["https://en.wikipedia.org/wiki/Black_Friday_%28shopping%29", "https://www.uscardforum.com/t/topic/549846"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "定向"
+aliases = ["targeted", "定向 offer", "targeted offer"]
+meaning = "定向 offer:只发给部分人(邮件 / 登录后才看得到)的优惠,别人点同一个链接不一定有"
+context = "美卡 / 星球"
+example = "可能是定向:登录才看得到"
+sources = ["https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "史高"
+aliases = ["历史最高", "历史最高 offer"]
+meaning = "历史最高:某张卡 / 某个活动的开卡奖励到了有记录以来最高,通常劝「有资格就上」"
+context = "美卡 / 星球"
+example = "Luxury Black 75k 史高,11 月 30 日过期"
+sources = ["https://wx.zsxq.com/group/00000000000000/topic/00000000000000000", "https://www.uscardforum.com/t/topic/549875"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+# ---------------------------------------------------------------- sign-up bonuses and application rules
+
+[[term]]
+term = "SUB"
+aliases = ["Sign-up Bonus", "Sign Up Bonus", "Signup Bonus", "开卡奖励", "开卡礼", "WB", "Welcome Bonus", "Welcome Offer"]
+meaning = "开卡奖励:新卡在规定期限内消费达标(MSR)后一次性给的积分 / 里程 / 返现;加拿大多叫 Welcome Bonus(WB)"
+context = "通用"
+example = "这卡 SUB 80k,三个月花 $4k"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "MSR"
+aliases = ["Minimum Spend Requirement", "Minimum Spending Requirement", "消费门槛", "最低消费要求"]
+meaning = "Minimum Spend Requirement:拿开卡奖励要在期限内花够的最低消费(如 3 个月 $4,000)"
+context = "通用"
+example = "MSR 是前三个月 $6k"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "NLL"
+aliases = ["No Lifetime Language"]
+meaning = "No Lifetime Language:Amex 开卡 offer 条款里没有「一生一次」限制,以前拿过这张卡的开卡奖励也还能再拿"
+context = "美卡 / 星球"
+example = "AMEX Business Gold 200k NLL,要登录看"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/check-your-amex-offers-for-no-lifetime-language-offers/", "https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "一生一次"
+aliases = ["once per lifetime", "lifetime language", "终身一次"]
+meaning = "Amex 等的开卡奖励条款:同一张卡(或同一系列)一生只给一次开卡奖励;没有这句的叫 NLL"
+context = "美卡"
+example = "T&C 有一生一次,拿过就别申了"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/check-your-amex-offers-for-no-lifetime-language-offers/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "弹窗"
+aliases = ["PUJ", "Pop-up Jail", "pop-up", "popup"]
+meaning = "Amex 申请时弹出「你不符合开卡奖励资格」的提示(短期开卡太多 / 风控);一直弹叫进了 pop-up jail(PUJ)"
+context = "美卡"
+example = "申 plat 弹窗了,等几个月再试"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscardforum.com/t/topic/550221"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "后退大法"
+aliases = ["回退大法", "后退双页面大法"]
+meaning = "申请 Amex 遇到「没有开卡奖励资格」弹窗时,后退 / 另开页面重新申请同一张卡,碰运气绕过弹窗"
+context = "美卡"
+example = "弹窗了试试后退大法"
+sources = ["https://www.uscardforum.com/t/topic/550087", "https://www.uscardforum.com/t/topic/484217", "https://www.uscardforum.com/t/topic/413765"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "5/24"
+aliases = ["5/24 rule", "524 规则"]
+meaning = "Chase 规则:过去 24 个月里新开个人信用卡(各家合计)≥5 张,Chase 多数卡基本不批;商业卡一般不计入(写 4/24 = 现在 4 张)"
+context = "美卡"
+example = "我还在 3/24,先上 Chase"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "LOL/24"
+aliases = ["lol 24"]
+meaning = "调侃:24 个月里开的卡远超 5 张,Chase 想都别想(5/24 的玩笑写法)"
+context = "美卡"
+example = "我早就 lol/24 了"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "2/30"
+aliases = ["2/30 rule"]
+meaning = "Chase 规则:30 天滚动窗口里最多批两张卡(个人 + 商业合计)"
+context = "美卡"
+example = "这个月已经两张了,卡 2/30"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "2/90"
+aliases = ["2/90 rule"]
+meaning = "Amex 规则:90 天里一般最多批两张信用卡(charge card 不算)"
+context = "美卡"
+example = "三个月内第三张 Amex 被拒,2/90"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "1/8"
+aliases = ["1/8 rule"]
+meaning = "Citi 规则:8 天里最多申一张 Citi 卡"
+context = "美卡"
+example = "上周申过 Citi,1/8 还没过"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "2/65"
+aliases = ["2/65 rule"]
+meaning = "Citi 规则:65 天里最多申两张 Citi 卡"
+context = "美卡"
+example = "Citi 两张都在 65 天内,2/65 卡住了"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "AOR"
+aliases = ["App-O-Rama", "App O Rama"]
+meaning = "App-O-Rama:同一天集中申好几张卡(利用各家查信用报告的时间差)"
+context = "美卡 / 加卡"
+example = "周末来一轮 AOR"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "recon"
+aliases = ["Reconsideration", "复议"]
+meaning = "Reconsideration:申请被拒 / pending 后打银行复议专线,讲理由请人工重审"
+context = "美卡 / 加卡"
+example = "秒拒了,打 recon 挪了额度批了"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "HP"
+aliases = ["Hard Pull", "Hard Inquiry", "硬查", "硬查询"]
+meaning = "Hard Pull:硬查询,申卡时银行查信用报告,会短期拉低信用分、留查询记录"
+context = "通用"
+example = "这卡 HP Equifax"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/", "https://forums.redflagdeals.com/viewtopic.php?t=2834703&p=41402746#p41402746"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "SP"
+aliases = ["Soft Pull", "Soft Inquiry", "软查", "软查询"]
+meaning = "Soft Pull:软查询(预审 / 提额 / 老客户),不影响信用分"
+context = "通用"
+example = "提额是 SP,放心点"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/", "https://forums.redflagdeals.com/viewtopic.php?t=2834884&p=41406076#p41406076"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "NWTH"
+aliases = ["Not Worth The Hit"]
+meaning = "Not Worth The Hit:奖励不值得为它吃一次硬查询"
+context = "加卡"
+example = "才 20k,NWTH"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "AAoA"
+aliases = ["Average Age of Accounts"]
+meaning = "Average Age of Accounts:名下所有信用账户的平均账龄,越长信用分越好看;频繁开卡会拉低"
+context = "通用"
+example = "开太多 AAoA 掉得厉害"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "CL"
+aliases = ["Credit Limit"]
+meaning = "Credit Limit:信用额度"
+context = "通用"
+example = "批了 CL 只有 $2k"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "CLI"
+aliases = ["Credit Limit Increase", "提额"]
+meaning = "Credit Limit Increase:申请提高信用额度(有的银行 SP、有的 HP)"
+context = "通用"
+example = "Amex 3 倍 CLI 是 SP"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+# ---------------------------------------------------------------- annual fees, product changes, retention, shutdowns
+
+[[term]]
+term = "AF"
+aliases = ["Annual Fee"]
+meaning = "Annual Fee:年费(另:AF 也是法航 Air France 的代码,看上下文)"
+context = "通用"
+example = "AF $695,值不值看报销用不用得完"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/", "https://forums.redflagdeals.com/viewtopic.php?t=2834668&p=41402028#p41402028"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "FYF"
+aliases = ["First Year Free", "首年免年费"]
+meaning = "First Year Free:首年免年费"
+context = "加卡 / 美卡"
+example = "这张 FYF,第二年再说"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "PC"
+aliases = ["Product Change", "Product Conversion", "PS", "Product Switch", "转卡"]
+meaning = "Product Change:同一家银行里把现有的卡换成另一张(不新开户、不查信用、账龄保留);升到高档或降到免年费卡都叫 PC(另:RFD 商品帖里 PC 常是电脑,看上下文)"
+context = "通用"
+example = "年费前把 CSR PC 成 CFU"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/", "https://forums.redflagdeals.com/viewtopic.php?t=2834693&p=41402586#p41402586"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "降级"
+aliases = ["downgrade"]
+meaning = "把卡 PC 成同一家更低档 / 免年费的卡(保住账龄不关卡、躲年费);有的卡年费入账后一定天数内降级可退年费"
+context = "美卡 / 星球"
+example = "续年费 60 天内关卡或降级可全额退年费"
+sources = ["https://www.experian.com/blogs/ask-experian/how-to-downgrade-credit-card/", "https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "retention"
+aliases = ["RO", "retention offer", "挽留", "挽留奖励", "保留奖励"]
+meaning = "Retention offer:年费到期前打客服说想关卡,银行为留住你给的积分 / 返现 / 年费减免(接了通常要再留卡一段时间)"
+context = "通用"
+example = "打电话要 retention 给了 30k"
+sources = ["https://www.doctorofcredit.com/how-long-to-keep-your-upgraded-american-express-card-to-keep-the-rats-satisfied", "https://forums.redflagdeals.com/viewtopic.php?t=2834701&p=41402680#p41402680", "https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "clawback"
+aliases = ["claw back", "clawed back", "追回", "收回积分"]
+meaning = "Clawback:银行认定你滥用 / 退货 / 太早关卡,把已经给的开卡奖励或积分收回(不一定关卡,和 shutdown 是两回事)"
+context = "通用"
+example = "买礼卡的积分被 clawback 了"
+sources = ["https://thepointsguy.com/guide/what-are-clawbacks-and-why-do-they-occur/", "https://www.doctorofcredit.com/american-express-clawing-back-points-earned-from-gift-card-purchases/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "RAT"
+aliases = ["Rewards Abuse Team"]
+meaning = "Amex 美国的 Rewards Abuse Team:查奖励滥用(MS、开完就关、刷礼卡),会收回积分 / 关户"
+context = "美卡"
+example = "开卡不到一年就关,小心 RAT"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "FR"
+aliases = ["Financial Review"]
+meaning = "Financial Review:Amex 等的财务审查,冻结账户要你交收入 / 资产证明(交 4506-C 报税授权),常因消费异常触发"
+context = "美卡"
+example = "刷太猛被 FR 了"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "杀全家"
+aliases = ["shutdown 全家", "全家被杀"]
+meaning = "被某家银行把你名下全部账户(所有卡 / 存款户)一起关掉"
+context = "美卡 / 微信群"
+example = "Chase 杀全家了,积分也没了"
+sources = ["https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "被杀"
+aliases = ["shutdown", "被 shutdown", "被关户"]
+meaning = "账户 / 卡被银行或航司、酒店会员主动关掉(常连积分一起没了);只关新卡、全关(杀全家)都有"
+context = "美卡 / 微信群"
+example = "买分买完就被杀了"
+sources = ["https://www.uscreditcardguide.com/abbreviations/", "https://thepointsguy.com/guide/what-are-clawbacks-and-why-do-they-occur/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "关卡"
+aliases = ["销卡", "销户"]
+meaning = "自己打电话 / 上网把卡销掉(注意年费退还窗口、开卡奖励到账后最好留满一年,免得被 clawback)"
+context = "美卡 / 星球 / 微信群"
+example = "年费 60 天内关卡可退"
+sources = ["https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "黑名单"
+aliases = ["blacklist", "拉黑", "被拉黑"]
+meaning = "被银行 / 商家列进黑名单:以后申不下来、或开卡奖励一律不给"
+context = "美卡"
+example = "刷太狠进了黑名单"
+sources = ["https://www.uscardforum.com/t/topic/549875"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "风控"
+aliases = ["risk control"]
+meaning = "银行 / 平台的风控系统:异常消费、频繁开卡、可疑交易会被风控(冻卡、要核身份、拒交易、要 FR)"
+context = "通用"
+example = "绑新支付工具触发风控,打电话报了才解开"
+sources = ["https://www.uscardforum.com/t/topic/550312"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "三吃"
+aliases = ["双吃", "二吃", "四吃", "N吃"]
+meaning = "同一份年费(或同一张卡的一轮开 / 升 / 降)把同一项福利或奖励拿两次(双吃)、三次(三吃):常见是年底开卡,日历年报销当年用一次、元旦后再用一次、次年年费入账后在退年费期限内再用一次就关卡 / 降级退年费;也指连着升级 / 降级把升级奖励吃好几轮"
+context = "美卡 / 星球 / 微信群"
+example = "年底开,三吃报销"
+sources = ["https://www.uscreditcardguide.com/calendar-year-vs-anniversary/", "https://wx.zsxq.com/group/00000000000000/topic/00000000000000000", "https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "报销"
+aliases = ["statement credit"]
+meaning = "卡自带的年度 / 月度 statement credit:在指定商户消费后银行返到账单上(航空杂费、酒店、餐饮、Uber 等),分日历年和会员年两种口径"
+context = "美卡 / 星球"
+example = "IHG 卡的 airline credit 东航可以报销"
+sources = ["https://www.uscreditcardguide.com/summary-annual-credits", "https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+# ---------------------------------------------------------------- spending and MS
+
+[[term]]
+term = "MS"
+aliases = ["Manufactured Spending", "Manufactured Spend", "刷消费", "制造消费"]
+meaning = "Manufactured Spending:买礼品卡 / 汇票等等价物再变现,把钱转一圈凑消费门槛或赚积分;风险自负(可能被砍、关户、clawback)。另:偶尔指 Morgan Stanley"
+context = "通用"
+example = "靠 MS 凑 MSR"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "自然消费"
+aliases = ["organic spend", "自然花费"]
+meaning = "日常本来就要花的真实消费(吃饭、买菜、账单),区别于 MS 刷出来的消费"
+context = "美卡 / 星球 / 微信群"
+example = "门槛 $6k,自然消费够不着就得刷"
+sources = ["https://frugalflyer.ca/glossary/", "https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "GC"
+aliases = ["Gift Card", "礼卡", "礼品卡"]
+meaning = "Gift Card:礼品卡;撸毛里常用来凑消费 / 吃返现 / MS(有的卡买礼卡不算消费)"
+context = "通用"
+example = "gc 不算,gc 买东西的消费才算"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/", "https://www.uscreditcardguide.com/abbreviations/", "https://www.uscardforum.com/t/topic/549711"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "VGC"
+aliases = ["Visa Gift Card", "Visa 礼卡"]
+meaning = "Visa Gift Card:Visa 预付礼品卡(有激活费),MS 常用"
+context = "美卡 / 加卡"
+example = "超市买 VGC 吃 5x"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "MGC"
+aliases = ["Mastercard Gift Card"]
+meaning = "Mastercard Gift Card:万事达预付礼品卡"
+context = "美卡"
+example = "MGC 可以拿去买汇票"
+sources = ["https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "AGC"
+aliases = ["Amex Gift Card"]
+meaning = "看上下文:Amex Gift Card(运通礼品卡)或 Amazon Gift Card(亚马逊礼卡)"
+context = "美卡"
+example = "Amex Offer 买 AGC 不算"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "MO"
+aliases = ["Money Order", "MOs", "汇票"]
+meaning = "Money Order:汇票;MS 里用礼品卡买汇票再存进银行变现"
+context = "美卡"
+example = "VGC 去邮局买 MO 存银行"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/", "https://www.uscardforum.com/t/topic/550367"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "BB"
+aliases = ["Bluebird", "BBY"]
+meaning = "看上下文:Amex Bluebird 预付借记卡(MS 用)、Best Buy(百思买);加卡语境偶尔指 Buying Group(更常写 BG)"
+context = "美卡 / 加卡"
+example = "BB 的礼卡这周有 5% 返"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "BG"
+aliases = ["Buying Group", "神医", "护士"]
+meaning = "Buying Group:代购收货群——你用自己的卡买指定热门商品(手机 / 电子产品)寄给他们,他们原价或加一点钱退给你,你赚卡的积分 / 返现;圈内也叫找「神医」(组织者),「护士」是帮忙下单的"
+context = "美卡 / 加卡"
+example = "这单走 BG 能回本"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "PP"
+aliases = ["Priority Pass", "PPS", "PayPower"]
+meaning = "看上下文:Priority Pass 机场贵宾室卡(高端卡附带);PayPal;加卡 MS 里的 PayPower 预付卡"
+context = "美卡 / 加卡"
+example = "卡送 PP,带两个人进休息室"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "MCC"
+aliases = ["Merchant Category Code", "商户类别码"]
+meaning = "Merchant Category Code:商户类别码,决定这笔消费算不算餐饮 / 超市 / 旅行(几倍积分、报销认不认都看它)"
+context = "通用"
+example = "这家 MCC 是超市,能吃 4x"
+sources = ["https://en.wikipedia.org/wiki/Merchant_category_code"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "FTF"
+aliases = ["Foreign Transaction Fee", "FX fee", "货币转换费", "海外手续费"]
+meaning = "Foreign Transaction Fee:海外 / 外币消费手续费,一般 2.5–3%;没 FTF 的卡适合出国"
+context = "通用"
+example = "这张没 FTF,去美国刷它"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "CB"
+aliases = ["Cash Back", "cashback"]
+meaning = "Cash Back:返现(另:CB 也可能指 Credit Bureau 信用局,看上下文)"
+context = "通用"
+example = "这张 CB 2% 无上限"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "返利网"
+aliases = ["返利门户", "购物门户", "shopping portal", "cashback portal", "portal"]
+meaning = "Cashback portal:经它的链接去商家下单拿返现 / 积分的网站(Rakuten、GCR、TopCashback、航司 / 银行购物门户),可和信用卡返现叠加"
+context = "美卡 / 加卡"
+example = "走返利网再刷卡,双份返现"
+sources = ["https://frugalflyer.ca/glossary/", "https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "GCR"
+aliases = ["Great Canadian Rebates", "GreatCanadianRebates"]
+meaning = "Great Canadian Rebates:加拿大常用的返利网"
+context = "加卡"
+example = "GCR 黑五 10% 返"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "refer"
+aliases = ["referral", "推荐链接", "推荐码", "推荐奖励", "RAF"]
+meaning = "Referral:老户发给新户的推荐链接 / 码,新户用它开卡(或开户)后老户拿推荐奖励,有的新户也多拿一点"
+context = "通用"
+example = "有 refer 的话私信我"
+sources = ["https://www.uscardforum.com/t/topic/549846", "https://forums.redflagdeals.com/viewtopic.php?t=2834684&p=41402399#p41402399"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "PM"
+aliases = ["Price Match", "价格匹配"]
+meaning = "看上下文:Price Match(拿别家广告价要商家按低价卖,常见于 RFD 特价帖);也可能是 Private Message(私信)"
+context = "加卡 / RFD"
+example = "去 Best Buy 拿这个价 PM"
+sources = ["https://forums.anandtech.com/threads/official-anandtech-hot-deals-glossary-of-terms.1706361/post-17575755"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "B&M"
+aliases = ["Brick and Mortar"]
+meaning = "Brick and Mortar:实体店(相对网店),特价帖里常说「B&M 也有这个价 / 只限网上」"
+context = "加卡 / RFD"
+example = "B&M YMMV,网上稳"
+sources = ["https://forums.anandtech.com/threads/official-anandtech-hot-deals-glossary-of-terms.1706361/post-17575755"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+# ---------------------------------------------------------------- points programs, transfers, redemptions
+
+[[term]]
+term = "UR"
+aliases = ["Ultimate Rewards", "UR 点"]
+meaning = "Chase Ultimate Rewards:Chase 自家可转点的点数(可 1:1 转凯悦、美联航等)"
+context = "美卡 / 星球"
+example = "UR 1:1 秒转国泰"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/", "https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "MR"
+aliases = ["Membership Rewards", "MR 点"]
+meaning = "Amex Membership Rewards:运通自家可转点的点数(美加两版不通用)。另:航空语境 MR 也可能是 Mileage Run(为攒里程飞的行程)"
+context = "通用"
+example = "MR 转 Aeroplan 1:1"
+sources = ["https://frugalflyer.ca/glossary/", "https://princeoftravel.com/the-lingo/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "TYP"
+aliases = ["ThankYou Points", "Thank You Points"]
+meaning = "Citi ThankYou Points:花旗自家可转点的点数"
+context = "美卡"
+example = "TYP 转点到 Flying Blue"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "CPP"
+aliases = ["cents per point", "c/p", "CPM", "cents per mile"]
+meaning = "Cents Per Point:每个点 / 每英里值几美分,用来比兑换划不划算(1 cpp 是常见底线)"
+context = "通用"
+example = "这么兑能到 2 cpp"
+sources = ["https://frugalflyer.ca/glossary/", "https://princeoftravel.com/the-lingo/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "转点"
+aliases = ["points transfer", "转分"]
+meaning = "把银行可转点的点数(UR / MR / TYP / C1)转进航空或酒店会员账户再兑换;多数 1:1,单向不能转回"
+context = "美卡 / 星球"
+example = "确认有票再转点,别把分锁死"
+sources = ["https://princeoftravel.com/the-lingo/", "https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "秒转"
+aliases = ["instant transfer", "实时秒转"]
+meaning = "转点几乎即时到账(相对要等一两天的),适合看到奖励票马上锁"
+context = "星球"
+example = "UR / MR 1:1 秒转 Flying Blue"
+sources = ["https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "放水"
+aliases = ["大开闸"]
+meaning = "航司 / 酒店一下子放出很多奖励票位 / 积分房(平时很难订到的),也泛指银行审批变松"
+context = "星球"
+example = "LATAM 商务舱神级放水"
+sources = ["https://wx.zsxq.com/group/00000000000000/topic/00000000000000000", "https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "神价"
+aliases = ["神级价格"]
+meaning = "极划算的价格 / 兑换(远低于平时的现金价或积分价)"
+context = "星球"
+example = "100K 往返南美平躺属于神价"
+sources = ["https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "两舱"
+aliases = ["J/F", "F/J"]
+meaning = "商务舱(J)和头等舱(F)的合称"
+context = "星球 / 美卡"
+example = "跨洋两舱兑换涨价了"
+sources = ["https://frugalflyer.ca/glossary/", "https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "YQ"
+aliases = ["YR", "燃油附加费", "油钱", "fuel surcharge"]
+meaning = "燃油附加费:奖励票除了税还要付的航司附加费(各家差很多,BA / LH 高)"
+context = "通用"
+example = "这条线 YQ 很高,不划算"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "FNC"
+aliases = ["FNA", "FN", "Free Night Certificate", "Free Night Award", "免费房券", "房券"]
+meaning = "Free Night Certificate / Award:酒店免费房晚券(联名卡续费 / 达标送,一般限类别或点数上限)"
+context = "通用"
+example = "拿 FNC 订 Category 1–7"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "FHR"
+aliases = ["Fine Hotels + Resorts", "Fine Hotels & Resorts", "Fine Hotels and Resorts"]
+meaning = "Amex Fine Hotels + Resorts:运通白金卡订高端酒店的平台,送早餐、房费抵扣、升级等,也能吃白金的酒店报销"
+context = "美卡 / 加卡"
+example = "订 FHR 吃 $200 酒店报销"
+sources = ["https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "AP"
+aliases = ["Aeroplan"]
+meaning = "Aeroplan:加航的常旅客计划(加拿大 Amex MR、TD、CIBC 都能进)"
+context = "加卡"
+example = "MR 转 AP 订星盟商务"
+sources = ["https://frugalflyer.ca/glossary/", "https://princeoftravel.com/the-lingo/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+# ---------------------------------------------------------------- card-name abbreviations
+
+[[term]]
+term = "plat"
+aliases = ["Amex Platinum", "白金", "白金卡"]
+meaning = "Amex Platinum 运通白金卡(高年费、报销多、可进休息室);商务版叫商白(ABP / biz plat)"
+context = "美卡 / 加卡 / 微信群"
+example = "升级 plat 再升级 reserve"
+sources = ["https://www.uscardforum.com/t/topic/550221", "https://www.uscardforum.com/t/topic/549875"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "ABP"
+aliases = ["商白", "Business Platinum", "biz plat", "Amex Business Platinum"]
+meaning = "Amex Business Platinum:运通商务白金卡(商白),开卡奖励常很大"
+context = "美卡"
+example = "刚办的商白卡"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscardforum.com/t/topic/509889"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "CSP"
+aliases = ["Chase Sapphire Preferred"]
+meaning = "Chase Sapphire Preferred:Chase 蓝宝石入门旅行卡(UR 体系)"
+context = "美卡"
+example = "新人先上 CSP"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "CSR"
+aliases = ["Chase Sapphire Reserve"]
+meaning = "看上下文:Chase Sapphire Reserve(Chase 蓝宝石高端卡)或 Customer Service Representative(客服)"
+context = "美卡"
+example = "CSR 年费又涨了"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "CF"
+aliases = ["Chase Freedom"]
+meaning = "Chase Freedom 系列(老款季度 5% 类别卡);现在多指 CFF(Freedom Flex)/ CFU(Freedom Unlimited)"
+context = "美卡"
+example = "这季度 CF 5% 是超市"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "CFF"
+aliases = ["Chase Freedom Flex", "Freedom Flex"]
+meaning = "Chase Freedom Flex:季度 5% 类别 + 餐饮药店 3% 的免年费卡"
+context = "美卡"
+example = "CFF 这季度 5% 加油"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "CFU"
+aliases = ["Chase Freedom Unlimited", "Freedom Unlimited"]
+meaning = "Chase Freedom Unlimited:全品类 1.5% 的免年费卡,常拿来降级保 UR"
+context = "美卡"
+example = "CSP 降级成 CFU"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "CIP"
+aliases = ["Chase Ink Preferred", "Ink Preferred", "Chase Ink Business Preferred"]
+meaning = "Chase Ink Business Preferred:Chase 有年费商业卡(UR 体系,开卡奖励大)"
+context = "美卡"
+example = "CIP 开卡 100k"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "CIC"
+aliases = ["Chase Ink Cash", "Ink Cash"]
+meaning = "Chase Ink Business Cash:免年费商业卡,办公用品 / 网电 5%"
+context = "美卡"
+example = "CIC 在 Staples 买礼卡 5x"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "CIU"
+aliases = ["Chase Ink Unlimited", "Ink Unlimited", "Chase Ink Business Unlimited"]
+meaning = "Chase Ink Business Unlimited:免年费商业卡,全品类 1.5%"
+context = "美卡"
+example = "CIU 开卡送 $750"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "CPC"
+aliases = ["Chase Private Client"]
+meaning = "Chase Private Client:Chase 高资产客户层级,有专属 offer / 开户奖励"
+context = "美卡"
+example = "存够钱升 CPC 拿奖励"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "PYB"
+aliases = ["Pay Yourself Back"]
+meaning = "Chase Pay Yourself Back:用 UR 点数按加成比例抵指定类别的消费"
+context = "美卡"
+example = "PYB 抵餐饮 1.25 倍"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "C1"
+aliases = ["Capital One", "Cap One"]
+meaning = "Capital One(第一资本),也指它的可转点点数"
+context = "美卡 / 星球"
+example = "C1 点 1:1 秒转"
+sources = ["https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "BoA"
+aliases = ["BofA", "Bank of America", "美银"]
+meaning = "Bank of America(美国银行)"
+context = "美卡"
+example = "BoA 的开户奖励又来了"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "WE"
+aliases = ["World Elite", "World Elite Mastercard"]
+meaning = "World Elite Mastercard:万事达高端档(加拿大很多高端卡是这档,有收入门槛)"
+context = "加卡"
+example = "这张 WE 要个人收入 $80k"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "biz"
+aliases = ["business card", "商卡", "商业卡", "商务卡"]
+meaning = "business 商业卡(以个人担保申请的商业信用卡;多数不计入 5/24)"
+context = "美卡"
+example = "开 biz r 吃 stay 报销"
+sources = ["https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+# ---------------------------------------------------------------- identity, accounts, banks
+
+[[term]]
+term = "AU"
+aliases = ["Authorized User", "副卡", "附属卡", "加副卡"]
+meaning = "Authorized User:副卡持有人(加家人为附属卡),有时加副卡也有奖励"
+context = "通用"
+example = "加 AU 再送 10k"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.doctorofcredit.com/popular-credit-finance-travel-hacking-acronyms/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "P2"
+aliases = ["Player 2", "Player Two", "P3", "P4"]
+meaning = "Player 2:一起撸毛的第二个人(通常是配偶 / 家人),互相推荐、各开一张;P3 / P4 依次类推"
+context = "通用"
+example = "我和 P2 各开一张"
+sources = ["https://frugalflyer.ca/glossary/", "https://forums.redflagdeals.com/viewtopic.php?t=2834637&p=41401273#p41401273"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "LD"
+aliases = []
+meaning = "「领导」的拼音缩写,指老公 / 老婆 / 对象(家里说了算的那位)"
+context = "美卡 / 微信群"
+example = "LD 不让开了"
+sources = ["https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "DD"
+aliases = ["Direct Deposit", "直存", "工资直存"]
+meaning = "Direct Deposit:工资 / 收入直接存入;很多开户奖励要求有一定金额的 DD(有的转账也被认作 DD)"
+context = "美卡"
+example = "开户奖励要两笔 DD"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/", "https://www.uscardforum.com/t/topic/549875"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "ACH"
+aliases = ["Automated Clearing House", "ACH 转账"]
+meaning = "Automated Clearing House:美国银行间转账(一两个工作日到),开户奖励常问 ACH 推拉算不算 DD"
+context = "美卡"
+example = "从 Chase ACH 推过去"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "APY"
+aliases = ["Annual Percentage Yield"]
+meaning = "Annual Percentage Yield:储蓄 / 存款的年化收益率(含复利);APR 是借钱的年利率"
+context = "通用"
+example = "高息储蓄 4% APY"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "HISA"
+aliases = ["High Interest Savings Account", "高息储蓄"]
+meaning = "High Interest Savings Account:加拿大的高息储蓄账户(常有限时促销利率 / 新户奖励)"
+context = "加卡 / RFD"
+example = "新开 HISA 前三个月 5%"
+sources = ["https://forums.redflagdeals.com/viewtopic.php?t=2824827&p=41239530#p41239530"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "ITIN"
+aliases = ["Individual Taxpayer Identification Number"]
+meaning = "Individual Taxpayer Identification Number:没有 SSN 的人在美国报税用的纳税号,部分银行 / 卡能凭它申请"
+context = "美卡 / 星球"
+example = "用 ITIN 开 US Bank Saving 拿奖励"
+sources = ["https://frugalflyer.ca/glossary/", "https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "SSN"
+aliases = ["Social Security Number", "社安号"]
+meaning = "Social Security Number:美国社会安全号,申美国卡的主要身份号"
+context = "美卡"
+example = "没有 SSN 只能先用 ITIN"
+sources = ["https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "EIN"
+aliases = ["Employer Identification Number"]
+meaning = "Employer Identification Number:美国税号(公司 / 个体户),申商业卡可以填它"
+context = "美卡"
+example = "biz 卡用 EIN 申"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "一块砖"
+aliases = ["一砖", "块砖"]
+meaning = "1 万美元(一万块)"
+context = "美卡 / 微信群"
+example = "存三块砖拿开户奖励"
+sources = ["https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+# ---------------------------------------------------------------- carriers and source sites
+
+[[term]]
+term = "EPP"
+aliases = ["Employee Purchase Program", "员工价"]
+meaning = "Employee Purchase Program:运营商(Rogers / Telus / Bell 等)给合作企业员工的优惠套餐,RFD 常讨论怎么拿"
+context = "加卡 / RFD"
+example = "Telus EPP 价比公开价便宜一截"
+sources = ["https://forums.redflagdeals.com/viewtopic.php?t=2834637&p=41401273#p41401273", "https://forums.redflagdeals.com/viewtopic.php?t=2834701&p=41402680#p41402680"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "BYOD"
+aliases = ["Bring Your Own Device", "自带机"]
+meaning = "Bring Your Own Device:自带手机只办套餐(不买运营商的合约机)"
+context = "通用"
+example = "BYOD 转网送月费"
+sources = ["https://wx.zsxq.com/group/00000000000000/topic/00000000000000000"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "RFD"
+aliases = ["RedFlagDeals", "Red Flag Deals"]
+meaning = "RedFlagDeals:加拿大最大的特价 / 撸毛论坛(有信用卡、旅行、运营商版块)"
+context = "加卡"
+example = "RFD 热帖说 Rogers 有新价"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "DoC"
+aliases = ["Doctor of Credit"]
+meaning = "Doctor of Credit:美国信用卡 / 银行奖励资讯网站(数据点汇总常引它)"
+context = "美卡"
+example = "DoC 发了新的开户奖励"
+sources = ["https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "TPG"
+aliases = ["The Points Guy"]
+meaning = "The Points Guy:美国积分里程网站(估值常被引用)"
+context = "美卡"
+example = "按 TPG 估值 UR 2 美分"
+sources = ["https://frugalflyer.ca/glossary/", "https://www.uscreditcardguide.com/abbreviations/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"
+
+[[term]]
+term = "PoT"
+aliases = ["Prince of Travel"]
+meaning = "Prince of Travel:加拿大最有名的积分里程博客 / 社区"
+context = "加卡"
+example = "PoT 说这张卡年底有 boost"
+sources = ["https://frugalflyer.ca/glossary/"]
+first_seen = "2026-11-30"
+confirmed = "2026-11-30"

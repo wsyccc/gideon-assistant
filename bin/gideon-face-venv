@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Dedicated face-inference venv: the only exception to runtime.venv-only. onnxruntime has no 3.15 wheel, so face inference gets its own interpreter.
+# Used only by src/gideon/face/worker.py (started on demand by gideon.face.engine, exits when done); no other code may use this interpreter.
+#   bin/gideon-face-venv ensure   # idempotent: pyenv installs $FACE_PY -> create venv -> install requirements-face.txt -> download buffalo_s (keep detection + recognition only)
+#   bin/gideon-face-venv check    # exit 0 ready / 2 incomplete / 3 wrong interpreter
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+FACE_PY="3.13.18"
+BASE_DIR="${GIDEON_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/gideon}/face"
+VENV="$BASE_DIR/venv"
+MODELS="$BASE_DIR/models"
+export PYENV_ROOT="${PYENV_ROOT:-$HOME/.pyenv}"
+
+venv_version() { [ -x "$VENV/bin/python" ] && "$VENV/bin/python" -c 'import platform; print(platform.python_version())' 2>/dev/null || true; }
+deps_hash() { { sha256sum 2>/dev/null || shasum -a 256; } < "$ROOT/requirements-face.txt" | cut -d' ' -f1; }
+
+check() {
+  local got; got="$(venv_version)"
+  if [ "$got" != "$FACE_PY" ]; then echo "face venv: Python ${got:-none}, need $FACE_PY"; return 3; fi
+  if [ "$(cat "$VENV/.deps-hash" 2>/dev/null || true)" != "$(deps_hash)" ]; then echo "face venv: dependencies incomplete (run bin/gideon-face-venv ensure)"; return 2; fi
+  for m in det_500m.onnx w600k_mbf.onnx; do
+    [ -f "$MODELS/models/buffalo_s/$m" ] || { echo "face venv: missing model $m"; return 2; }
+  done
+  echo "face venv ready: $VENV (Python $got, models $MODELS/models/buffalo_s)"; return 0
+}
+
+case "${1:-check}" in
+  check) check ;;
+  ensure)
+    if check >/dev/null 2>&1; then check; exit 0; fi
+    if [ "$(venv_version)" != "$FACE_PY" ]; then
+      "$PYENV_ROOT/bin/pyenv" install -s "$FACE_PY"
+      rm -rf "$VENV"; "$PYENV_ROOT/versions/$FACE_PY/bin/python3" -m venv "$VENV"
+    fi
+    "$VENV/bin/python" -m pip install -q --upgrade pip
+    "$VENV/bin/python" -m pip install -q -r "$ROOT/requirements-face.txt"
+    mkdir -p "$MODELS"
+    "$VENV/bin/python" -c 'import sys; from insightface.utils import ensure_available; ensure_available("models", "buffalo_s", root=sys.argv[1])' "$MODELS" >/dev/null
+    rm -f "$MODELS/models/buffalo_s/1k3d68.onnx" "$MODELS/models/buffalo_s/2d106det.onnx" "$MODELS/models/buffalo_s/genderage.onnx" "$MODELS/models/buffalo_s.zip"
+    deps_hash > "$VENV/.deps-hash"
+    check ;;
+  *) echo "usage: bin/gideon-face-venv ensure|check" >&2; exit 2 ;;
+esac

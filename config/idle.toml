@@ -1,0 +1,3 @@
+# The city in deal_pickup also qualifies the public landmark.
+public_pickup = "Example Mall"
+deal_pickup = "1234 Pine Road, Example City"

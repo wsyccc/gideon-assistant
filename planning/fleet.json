@@ -1,0 +1,195 @@
+{
+  "schema_version": 2,
+  "status": "deployment_proposal_only",
+  "observed_at_utc": "2026-10-17T02:01:00.514733+00:00",
+  "hosts": [
+    {
+      "id": "friday",
+      "ip": "10.0.1.9",
+      "state": "planned_not_onboarded",
+      "proposed": [
+        "shared_qwen_inference_service",
+        "personal_gateway_and_worker",
+        "personal_development_sessions",
+        "personal_database_client"
+      ],
+      "observed_sources": [
+        "dev_harness_fleet_enabled_false",
+        "owner_friday_not_arrived"
+      ],
+      "resource_policy": "measure_actual_Qwen_memory_before_worker_concurrency",
+      "deploy_enabled": false,
+      "paths": {
+        "source": "/Users/alex/Personal/Gideon",
+        "runtime": "/Users/alex/Services/gideon",
+        "state": "/Users/alex/.local/state/gideon",
+        "config": "/Users/alex/.config/gideon"
+      },
+      "specialist_location": "friday_not_on_managed_device"
+    },
+    {
+      "id": "rusty",
+      "ip": "10.0.1.8",
+      "state": "observed_ssh",
+      "hardware": "Apple M4 16GiB",
+      "existing": [
+        "work_pods",
+        "unique_work_prqa_host",
+        "android_automation"
+      ],
+      "proposed": [
+        "quota_limited_personal_worker",
+        "temporary_personal_pg_client"
+      ],
+      "constraints": [
+        "do_not_preempt_work_qa",
+        "personal_workspace_absent_at_probe",
+        "dedicated_personal_browser_profile"
+      ],
+      "deploy_enabled": false,
+      "paths": {
+        "source_optional": "/Users/rusty/Personal/Gideon",
+        "runtime_optional": "/Users/rusty/Services/gideon",
+        "android_existing_source": "/Users/rusty/Work/android/auto_checkin"
+      },
+      "specialist_location": "friday_not_on_managed_device",
+      "android_ownership": {
+        "domain": "android",
+        "current_execution_authority": "legacy_launchd_and_local_state",
+        "phone_host_migration": "optional_after_separate_acceptance",
+        "new_harness_adapter_deployed": false
+      }
+    },
+    {
+      "id": "server",
+      "ip": "10.0.1.6",
+      "state": "observed_ssh",
+      "ram_total_kib": 3895768,
+      "existing": [
+        "bark",
+        "home_network_monitor",
+        "work_card_api"
+      ],
+      "proposed": [
+        "existing_health_collection",
+        "lightweight_stateless_relay_if_needed"
+      ],
+      "constraints": [
+        "no_personal_pg_access_under_current_policy",
+        "no_local_model",
+        "no_heavy_build_or_browser"
+      ],
+      "deploy_enabled": false,
+      "paths": {
+        "runtime_optional": "/home/alex/services/gideon"
+      },
+      "specialist_location": "friday_not_on_managed_device"
+    },
+    {
+      "id": "ubuntu4",
+      "ip": "10.0.1.4",
+      "state": "existing_personal_baseline_2026-10-14",
+      "existing": [
+        "nginx_proxy",
+        "mongodb",
+        "redis",
+        "watchtower"
+      ],
+      "proposed": [
+        "managed_infrastructure_target",
+        "reuse_existing_reverse_proxy"
+      ],
+      "constraints": [
+        "no_new_general_agent_platform",
+        "no_unplanned_model",
+        "database_clients_and_updates_have_shared_work_dependencies"
+      ],
+      "deploy_enabled": false,
+      "paths": {
+        "runtime_optional": "/home/alex/services/gideon"
+      },
+      "specialist_location": "friday_not_on_managed_device"
+    },
+    {
+      "id": "nas",
+      "ip": "10.0.1.5",
+      "state": "observed_ssh",
+      "existing": [
+        "dsm",
+        "personal_archive",
+        "postgresql_17",
+        "personal_database"
+      ],
+      "proposed": [
+        "personal_files_and_existing_pg"
+      ],
+      "constraints": [
+        "no_new_agent_or_model_services",
+        "shared_nas_ssh_account_is_not_hard_isolation"
+      ],
+      "deploy_enabled": false,
+      "paths": {
+        "memory": "/volume1/homes/ai_agent/memory/personal/gideon",
+        "artifacts": "/volume1/homes/ai_agent/artifacts/personal/gideon",
+        "source_backup": "/volume1/homes/ai_agent/artifacts/personal/gideon/source-backups",
+        "transcripts": "/volume1/homes/ai_agent/transcripts/personal"
+      },
+      "specialist_location": "friday_not_on_managed_device"
+    },
+    {
+      "id": "ha",
+      "ip": "10.0.1.252",
+      "state": "prior_family_baseline",
+      "existing": [
+        "device_integrations",
+        "mqtt_zigbee",
+        "family_calendar_reminders"
+      ],
+      "proposed": [
+        "deterministic_device_automation",
+        "voice_entry_and_notifications"
+      ],
+      "constraints": [
+        "no_large_language_model",
+        "retain_existing_automations"
+      ],
+      "deploy_enabled": false,
+      "paths": {
+        "managed_through": "restricted_ha_connector",
+        "source_repo_on_host": false
+      },
+      "specialist_location": "friday_not_on_managed_device"
+    },
+    {
+      "id": "unraid",
+      "ip": "10.0.1.253",
+      "state": "prior_baseline",
+      "proposed": [
+        "read_only_vm_ups_health"
+      ],
+      "deploy_enabled": false,
+      "specialist": "hosts_network"
+    },
+    {
+      "id": "macbook",
+      "state": "current_development_machine",
+      "paths": {
+        "source": "/Users/alex/Personal/Gideon"
+      },
+      "proposed": [
+        "development_before_friday",
+        "interactive_entry_after_friday"
+      ],
+      "deploy_enabled": false
+    }
+  ],
+  "common_dependency": {
+    "unraid": "10.0.1.253",
+    "guests": [
+      "ha",
+      "nas",
+      "ubuntu4"
+    ]
+  },
+  "runtime_deployed": false
+}
