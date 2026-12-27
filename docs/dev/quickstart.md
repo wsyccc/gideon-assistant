@@ -66,8 +66,24 @@ For queueing, thinking levels and metrics use [local-llm](https://github.com/wsy
 | executor, receipts, `ha.*` reads, `ha.climate_set`, `ha.cover_set`, `ask`, the test suite | NAS, calendar, phone, school, deals and chat-bot services: they use ssh hosts and secrets registered in `config/machines.toml`, `config/services.toml` and the secret store |
 
 Cloud model sessions (Claude Code, Codex, agy) and the development dispatcher ask an account pool service which account to use
-(`src/gideon/agents/poolclient.py`). The public `model-accounts` release pinned here (v0.6.2) does not contain that service yet, so
-those parts do not run elsewhere. `bin/gideon ask` with your own model server does not need it.
+(`src/gideon/agents/poolclient.py`). `bin/gideon ask` with your own model server does not need it.
+
+The service is part of `model-accounts`, which `bin/gideon-venv ensure` installs. Create its registry, `.env` and key file as in
+[Run it as a service](https://github.com/wsyccc/model-accounts#run-it-as-a-service), then start it from this checkout:
+
+```bash
+.venv/bin/model-accounts mcp serve --http --bind 127.0.0.1 --port 8765 --key-file ~/.model-accounts/mcp.key
+```
+
+Tell Gideon where it is:
+
+```bash
+export GIDEON_POOL_MCP_URL=http://127.0.0.1:8765/mcp
+export GIDEON_POOL_MCP_KEY_FILE=~/.model-accounts/mcp.key
+```
+
+Connecting and listing accounts was tried this way. The development dispatcher also expects the machines in
+`config/machines.toml`, so adapt that file before using it.
 
 The second group is code to read or adapt. Such a capability says which machine it wants and does nothing else.
 
