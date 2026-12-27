@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Elsa notification thread: root cause + backlog filing.
-Replays a real case: Elsa pushed "empty email (no sender/subject/body)" (gmail-watch, root om_x100b60fcb407eca0eee6ed97ac9bd71);
+Replays a real case: Elsa pushed "empty email (no sender/subject/body)" (gmail-watch, root om_x100b0000000000000000000000008a2f);
 the owner said in the thread "research the root cause and file a backlog item", and Elsa answered that the cause was
 unclear -- the real cause was in watch.log ("UID 28512:pushed -- empty email") + imapfetch._fetch_raw returning b"" when
 FETCH returned [None] (the mail was archived before fetching). Fixtures: temp repo / state dir (old _fetch_raw + real

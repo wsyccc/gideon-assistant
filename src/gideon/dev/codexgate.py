@@ -24,7 +24,7 @@ SHELL_TOOLS = ("Bash", "exec_command", "shell", "local_shell")
 MAX_RECEIPT_BYTES = 20_000
 STOP_REASON = (
     "[Gideon dispatch wrap-up gate] This round is ending but there is no wrap-up marker yet (relay done / block). "
-    "If the backlog item is not finished, keep working; if it is, wrap up per the dispatch prompt first (backlog done with evidence / knowledge, commit and push, read back with `bin/gideon-dev landed HEAD`), "
+    "If the backlog item is not finished, keep working; if it is, wrap up per the dispatch prompt first (commit and push, read back with `bin/gideon-dev landed HEAD`, then backlog done with the pushed commit id / evidence / knowledge), "
     "then run: {done_cmd}\nIf the owner must decide / you cannot fix it, run: {block_cmd}\n⛔ Do not stop with just a text reply."
 )
 
@@ -100,7 +100,7 @@ def post(data: dict) -> int:
                 gen.generate()
             except C.ConfigError as e:
                 import sys
-                print(f"config 校验失败,生成物没更新:\n{e}", file=sys.stderr)   # marker parsed by denyledger (same as hooks.py); keep text
+                print(f"config validation failed, generated files were not updated:\n{e}", file=sys.stderr)   # marker parsed by denyledger (same as hooks.py); keep text
                 return 2
         return 0
     if str(data.get("tool_name") or "") in SHELL_TOOLS and cmd and session:

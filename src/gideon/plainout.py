@@ -206,22 +206,28 @@ def plainify(text: str, *, rewrite=None, max_lines: int = MAX_LINES, family: boo
 
 
 def default_rewrite():
-    """Rewrite function via the unified runner, tiered: `go(prompt, start)` uses `CHAIN[start:]` and records the tier that
-    answered in `go.tier` (all failed -> len(CHAIN)); plainify then starts the next attempt at a stronger tier."""
+    """Rewrite function via the unified runner, tiered: `go(prompt, start)` uses the current order `active_chain()[start:]` and records the tier that
+    answered in `go.tier` (all failed -> len(CHAIN)); plainify then starts the next attempt at a stronger tier (claude before agy until month end)."""
     from gideon.agents.runner import CHAIN
 
+    order: list = []
+
     def go(prompt: str, start: int = 0) -> str:
-        from gideon.agents.runner import AgentTask, run_agent
-        chain = CHAIN[start:]
-        go.tier = len(CHAIN)
+        from gideon.agents.modelprefs import Chain
+        from gideon.agents.runner import AgentTask, active_chain, run_agent
+        if not start or not order:      # retries within one round slice the same order (gift credit running out / appearing midway would make index slicing skip a tier)
+            order[:] = active_chain(CHAIN)
+        chain = Chain(order[start:], fixed=True)     # use the current order as is (a slice that loses the marker gets reordered)
+        go.tier = len(order)
         if not chain:
             return ""
         r = run_agent(AgentTask(name="sysbot-plain", prompt=prompt, expect="text", tools="none", timeout_sec=240), chain=chain)
-        if r.ok and r.backend in CHAIN:
-            go.tier = CHAIN.index(r.backend)
+        if r.ok and r.backend in chain:
+            go.tier = order.index(r.backend)
             return r.text
         return ""
-    go.tiered, go.tier, go.tiers = True, 0, len(CHAIN)
+    # Limit: with gift credit there is one extra tier at the front of the chain; calls beyond the real chain length return empty without calling a model
+    go.tiered, go.tier, go.tiers = True, 0, len(CHAIN) + 1
     return go
 
 
@@ -457,7 +463,16 @@ def _strip_drafts(text: str, ds: list[str]) -> str:
     return re.sub(r"\n{3,}", "\n\n", t).strip()
 
 
-def gate(text: str, *, title: str = "", rewrite=None, family: bool = False, fallback: str = "", check=None) -> str:
+def unverified(answer: bool) -> str:
+    """What to say truthfully when neither the rewrite nor the template passes the caller's `check` (never post an unverified draft)."""
+    if answer:
+        return ("# 这次没整理出核得过的回答\n查到的内容没能整理成跟原文对得上的版本,先不乱说。换个问法,或点编号让我细查。")
+    return ("结论:这次的回答没整理出核得过的版本。\n发生了什么:改写后的说法跟原文对不上,我没把它发出来。\n"
+            "要你做什么:换个问法再问我一次。")
+
+
+def gate(text: str, *, title: str = "", rewrite=None, family: bool = False, fallback: str = "", check=None,
+         unverified: str = "") -> str:
     """Unified exit (criteria / rewrite / fallback in `_gate`). If the reply contains drafts (`drafts`), only the text
     outside them goes through the gate and the drafts are appended verbatim (a draft must never be reduced to a
     summary); finally `keep_drafts` re-checks and restores anything lost."""
@@ -465,16 +480,17 @@ def gate(text: str, *, title: str = "", rewrite=None, family: bool = False, fall
         return text
     ds = drafts(text)
     if not ds:
-        return _gate(text, title=title, rewrite=rewrite, family=family, fallback=fallback, check=check)
+        return _gate(text, title=title, rewrite=rewrite, family=family, fallback=fallback, check=check, unverified=unverified)
     rest = _strip_drafts(text, ds)
-    head = _gate(rest, title=title, rewrite=rewrite, family=family, fallback=fallback or DRAFT_FALLBACK, check=check) if rest else ""
+    head = _gate(rest, title=title, rewrite=rewrite, family=family, fallback=fallback or DRAFT_FALLBACK, check=check,
+                 unverified=unverified) if rest else ""
     return keep_drafts(text, _ask_confirm(head))
 
 
 # Chinese templates used when a reply carries a draft (read by the family).
+DRAFT_TODO = "看一下下面的草稿,要改直接说;要发就说一声,发之前会出确认卡。"
 DRAFT_FALLBACK = "结论:草稿拟好了,原文在下面。\n发生了什么:按你说的拟了要发的内容,原文逐字附在下面。\n" + \
-    "要你做什么:看一下下面的草稿,要改就说,没问题回我一声再发。"
-DRAFT_TODO = "看一下下面的草稿,要改就说,没问题回我一声再发。"
+    f"要你做什么:{DRAFT_TODO}"
 
 
 def _ask_confirm(head: str) -> str:
@@ -489,7 +505,8 @@ def _ask_confirm(head: str) -> str:
     return "\n".join(out)
 
 
-def _gate(text: str, *, title: str = "", rewrite=None, family: bool = False, fallback: str = "", check=None) -> str:
+def _gate(text: str, *, title: str = "", rewrite=None, family: bool = False, fallback: str = "", check=None,
+          unverified: str = "") -> str:
     """Unified exit (push bodies / Elsa / system bot replies): pass if OK; else tiered model rewrite (Qwen -> Codex ->
     Claude; rewrite None = default runner) -> still failing -> template (using the caller's plain `fallback` first).
     Never posts the raw technical text; never returns the FALLBACK placeholder. Rewrites that add/drop facts
@@ -501,7 +518,20 @@ def _gate(text: str, *, title: str = "", rewrite=None, family: bool = False, fal
         return text.strip()
     out = plainify(text, rewrite=default_rewrite() if rewrite is None else rewrite, family=family, check=check)
     out = template(title, text, family=family, fallback=fallback) if out == FALLBACK else out
-    return keep_links(text, keep_tickets(text, out))
+    return _verified(text, keep_links(text, keep_tickets(text, out)), out, check, unverified, fallback)
+
+
+def _verified(orig: str, final: str, out: str, check, unverified: str, code: str = "") -> str:
+    """What is actually sent also passes the caller's check (template fallback included): fails after restoring links / ticket ids -> send without them; still fails ->
+    send the caller's code answer if it passes as is (don't lose guidance such as "ask again with the right URL"); nothing passes -> say so truthfully.
+    If the original is itself a code answer (`code`) send it as is (never a reworked template): it was assembled from the database. Caller gave no `unverified` = no check."""
+    if not (unverified and check and check(final)):
+        return final
+    if not check(out):
+        return out
+    if code and not check(code):
+        return code.strip()
+    return orig.strip() if code and orig.strip() == code.strip() else unverified
 
 
 def keep_links(orig: str, out: str) -> str:
@@ -540,10 +570,14 @@ LIST_RE = re.compile(r"^\s*(?:[-*+•]|\d{1,2}[.、)])\s+")
 # Only blocks volunteered "no fault" remarks; "backups are running fine" may be exactly the answer (when asked whether backups are OK), so it is not blocked
 NOFAULT_RE = re.compile(r"不是故障|没有故障|没故障|无故障|不是(?:系统)?问题")
 DATE_RE = re.compile(r"(?<![A-Za-z0-9_/])\d{1,4}/\d{1,2}(?:/\d{1,4})?(?![A-Za-z0-9_/])")   # 12/8, 2026/12/08 are dates, not paths
-GENERIC_TITLE_RE = re.compile(r"^\s*(?:Elsa|Gideon|回复|答复|回答|结论|说明|消息|通知|详情|细节)\s*$", re.I)
+GENERIC_TITLE_RE = re.compile(r"^\s*(?:Elsa|Gideon|Alex|Sam|回复|答复|回答|结论|说明|消息|通知|详情|细节)\s*$", re.I)
+#: leading salutation ("Alex, let me ..."): the title is cut after it
+SALUTE_RE = re.compile(r"^(?:Alex|Sam|你好|您好|好的)\s*[,,、!!::]\s*", re.I)
 SUMMARY_MIN_LINES = 4      # require a leading summary paragraph only when the body (minus title) exceeds this; short answers are exempt
 TITLE_MAX = 24
 ANSWER_DETAIL_RE = re.compile(r"^\s*(细节|详情)\s*[::]\s*(.*)$")
+#: item ids of deal answers 〔O12〕〔M3〕 (stripped from card titles; "细节:〔O12〕link" is recognized as a source line)
+CITE_RE = re.compile(r"[〔【]\s*[OM]\d{1,12}\s*[〕】]")
 
 
 def _answer_plain(t: str) -> str:
@@ -551,8 +585,9 @@ def _answer_plain(t: str) -> str:
     return DATE_RE.sub(" ", URL_RE.sub(" ", t or ""))
 
 
-def answer_problem(text: str) -> str | None:
-    """Code check: is this a valid Q&A reply? OK -> None; otherwise a plain-language reason (fed to the rewrite)."""
+def answer_problem(text: str, *, keep_nofault: bool = False) -> str | None:
+    """Code check: is this a valid Q&A reply? OK -> None; otherwise a plain-language reason (fed to the rewrite).
+    keep_nofault: in system bot threads "is it a fault" is the question itself, so "不是故障" (not a fault) is not blocked."""
     t = (text or "").strip()
     if not t:
         return "内容为空"
@@ -565,7 +600,7 @@ def answer_problem(text: str) -> str | None:
         return "这是回答问题,不是告警:⛔ 用「结论 / 发生了什么 / 要你做什么」三段;改成先一段话总结,再用 ## 小标题分段写细节"
     if any(ANSWER_DETAIL_RE.match(ln) for ln in lines):
         return "⛔ 写「细节:」行(会被折叠,要多点一下才看得到):细节直接用 ## 小标题分段写出来"
-    b = NOFAULT_RE.search(plain)
+    b = None if keep_nofault else NOFAULT_RE.search(plain)
     if b:
         return f"出现了「{b.group(0)}」:没故障就不提故障,直接回答问题"
     j = JARGON_RE.search(plain)
@@ -585,14 +620,14 @@ ANSWER_PROMPT = """把下面这段回复改写成回答 Alex 问题的格式(他
 <这一部分的细节>
 (按需要再加几个 ## 小节;简单的问题只要标题 + 一段话)
 ⛔ 不许:「结论 / 发生了什么 / 要你做什么」三段式;「细节:」行;没故障时说「不是故障 / 不是问题 / 一切正常」;审稿 / Qwen / Codex 等内部过程;路径、文件名、函数名、编号。
-原回复里的链接(http 开头)原样保留,写成 [文字](地址);⛔ 改动 / 截短 / 编造链接。原回复有答案就保留答案,⛔ 写成「还没查清楚」;原文是猜测就只说「可能」。
+原回复里的链接(http 开头)原样保留,写成 [文字](地址);来源链接可以放最后一行「来源:…」;⛔ 改动 / 截短 / 编造链接;〔O12〕〔M3〕这类编号原样保留。原回复有答案就保留答案,⛔ 写成「还没查清楚」;原文是猜测就只说「可能」。
 {fix}
 【原回复】
 {text}
 """
 
 
-def answer_template(text: str) -> str:
+def answer_template(text: str, *, keep_nofault: bool = False) -> str:
     """Code fallback when all rewrites fail (never the three-section format, never a placeholder): section labels become
     plain paragraphs (a "要你做什么:不用你做" "to do: nothing" line is dropped), "细节:" (details) lines become an expanded "## 细节" section,
     "not a fault" clauses are removed, internal words / identifiers stripped (URLs and dates masked)."""
@@ -610,7 +645,11 @@ def answer_template(text: str) -> str:
                 continue
         d = ANSWER_DETAIL_RE.match(ln)
         if d:
-            out += ["## 细节"] + ([d.group(2)] if d.group(2).strip() else [])
+            c = d.group(2).strip()
+            if CITE_RE.search(c) or urls(c):      # "细节:〔O12〕link" is a source line: write it as a "来源:" line, the deals gate still accepts it
+                out.append(f"来源:{c}")
+                continue
+            out += ["## 细节"] + ([c] if c else [])
             continue
         out.append(ln)
     t = "\n".join(out)
@@ -620,7 +659,8 @@ def answer_template(text: str) -> str:
         keep.append(mo.group(0))
         return f"\x00{len(keep) - 1}\x00"
     t = DATE_RE.sub(mask, URL_RE.sub(mask, t))
-    t = re.sub(r"[^。!?!?\n,,;;]*(?:" + NOFAULT_RE.pattern + r")[^。!?!?\n,,;;]*[。!?!?,,;;]?", _drop_nofault, t)
+    if not keep_nofault:
+        t = re.sub(r"[^。!?!?\n,,;;]*(?:" + NOFAULT_RE.pattern + r")[^。!?!?\n,,;;]*[。!?!?,,;;]?", _drop_nofault, t)
     t = INTERNAL_RE.sub("", JARGON_RE.sub("", t))
     t = re.sub(r"\x00(\d+)\x00", lambda mo: keep[int(mo.group(1))], t)
     t = "\n".join(re.sub(r"[ \t]{2,}", " ", ln).rstrip() for ln in t.splitlines())
@@ -658,10 +698,15 @@ def title_from(text: str) -> str:
         s = re.sub(r"^\s*(?:#{1,6}\s+|[-*+•>]\s+|\d{1,2}[.、)]\s+)", "", ln)
         s = HEAD_RE.match(s).group(2) if HEAD_RE.match(s) else s
         s = re.sub(r"\[([^\]\n]+)\]\([^)\s]+\)", r"\1", s)
-        s = URL_RE.sub("", s).replace("**", "").replace("`", "").strip()
+        s = SALUTE_RE.sub("", CITE_RE.sub("", URL_RE.sub("", s)).replace("**", "").replace("`", "").strip())
         s = re.split(r"[。!?!?::]", s)[0].strip()
+        if len(s) > TITLE_MAX:                 # too long: drop bracketed additions first (never cut inside brackets)
+            s = re.sub(r"[((][^()()]*[))]", "", s).strip()
         if len(s) > TITLE_MAX:
             s = re.split(r"[,,;;]", s)[0].strip()
+        if len(s) > TITLE_MAX and re.match(r"[A-Za-z0-9]{2}", s[TITLE_MAX - 1:TITLE_MAX + 1]):
+            cut = s.rfind(" ", 0, TITLE_MAX)      # never cut inside an English word
+            s = s[:cut] if cut > TITLE_MAX // 2 else s
         s = s[:TITLE_MAX].strip(" ,,、")
         if s and not GENERIC_TITLE_RE.match(s):
             return s
@@ -688,32 +733,46 @@ def with_title(text: str) -> str:
 DRAFT_ASK_RE = re.compile(r"确认|再发|回我|要改|合不合适|合适吗|没问题就")
 
 
-def answer_gate(text: str, *, rewrite=None, check=None) -> str:
+def answer_gate(text: str, *, rewrite=None, check=None, fallback: str = "", keep_nofault: bool = False,
+                unverified: str = "") -> str:
     """Q&A exit (Elsa replying to the family): pass if OK -> tiered model rewrite into the Q&A format -> still failing
     uses the code fallback `answer_template`; lost links / ticket ids are restored and drafts kept verbatim (as in
-    `gate`). Returns the input unchanged when disabled (unit tests)."""
+    `gate`). Returns the input unchanged when disabled (unit tests).
+    fallback = a valid answer from the caller (deals `direct_fallback`): used when `check` rejects the code fallback's draft."""
     if not enabled() or not (text or "").strip():
         return text
     ds = drafts(text)
     if not ds:
-        return _answer_gate(text, rewrite=rewrite, check=check)
+        return _answer_gate(text, rewrite=rewrite, check=check, fallback=fallback, keep_nofault=keep_nofault, unverified=unverified)
     rest = _strip_drafts(text, ds)
-    head = _answer_gate(rest, rewrite=rewrite, check=check) if rest else ""
+    head = _answer_gate(rest, rewrite=rewrite, check=check, fallback=fallback, keep_nofault=keep_nofault,
+                        unverified=unverified) if rest else ""
     if not DRAFT_ASK_RE.search(head):
         head = f"{head}\n{DRAFT_TODO}" if head.strip() else DRAFT_TODO
     return keep_drafts(text, head)
 
 
-def _answer_gate(text: str, *, rewrite=None, check=None) -> str:
-    if answer_problem(text) is None and not (check and check(text)):
+def _answer_gate(text: str, *, rewrite=None, check=None, fallback: str = "", keep_nofault: bool = False,
+                 unverified: str = "") -> str:
+    def judge(t: str) -> str | None:
+        return answer_problem(t, keep_nofault=keep_nofault)
+
+    def tpl(t: str) -> str:
+        return answer_template(t, keep_nofault=keep_nofault)
+    if judge(text) is None and not (check and check(text)):
         return text.strip()
-    quick = answer_template(text)        # only section labels / "细节:" / identifiers wrong: convert in code without waiting for a model round
-    if answer_problem(quick) is None and not (check and check(quick)) and facts_problem(text, quick, nums=False) is None:
-        return keep_links(text, _answer_tickets(text, quick))
-    out = plainify(text, rewrite=default_rewrite() if rewrite is None else rewrite, check=check,
-                   judge=answer_problem, prompt=ANSWER_PROMPT)
-    out = answer_template(text) if out == FALLBACK else out
-    return keep_links(text, _answer_tickets(text, out))
+    quick = tpl(text)        # only section labels / "细节:" / identifiers wrong: convert in code without waiting for a model round
+    if judge(quick) is None and not (check and check(quick)) and facts_problem(text, quick, nums=False) is None:
+        return _verified(text, keep_links(text, _answer_tickets(text, quick)), quick, check, unverified, fallback)
+    prompt = ANSWER_PROMPT.replace("没故障时说「不是故障 / 不是问题 / 一切正常」;", "") if keep_nofault else ANSWER_PROMPT
+    out = plainify(text, rewrite=default_rewrite() if rewrite is None else rewrite, check=check, judge=judge, prompt=prompt)
+    if out == FALLBACK:
+        out = tpl(text)
+        if check and fallback and check(out):          # the check rejects the label-stripped draft (never post a rejected one): use the caller's valid answer
+            fb = tpl(fallback)
+            if not check(fb):
+                return fb                              # don't append the old draft's links again (other items' unnumbered links would fail the same gate)
+    return _verified(text, keep_links(text, _answer_tickets(text, out)), out, check, unverified, fallback)
 
 
 # Mentions of a website / page / form need a clickable link: if the reply tells the owner to go do something on a web
@@ -722,6 +781,12 @@ def _answer_gate(text: str, *, rewrite=None, check=None) -> str:
 _ACT = r"(?:去|到|打开|登录|登入|进入|访问|填写|填|提交)"
 LINK_CUE_RE = re.compile(r"官网|官方网站|" + _ACT + r"[^。!?!?\n,,;;]{0,12}?(?:网站|网页|页面|表单|门户|主页|网址)"
                          r"|在线(?:填|捐|报名|申请|支付|付款|预约)|点(?:击|一下)?\s*[「“\"'【\[]?\s*[A-Za-z]{2,}")
+#: asking the user to reply with a word to confirm (confirmation is only via button cards): shared by the card summary gate (cardconfirm) and the mistake-book good-example check
+APPROVAL_RE = re.compile(
+    r"回(?:复|我|给我|个|一声|一句|一下|一字|一个字|一个|\s|[「『“\"‘]){0,12}"
+    r"(?:做|再?发|确认)(?=$|[」』”\"’。\uff0c,.!?！？\s]|就|后|再|即可|吧)|"
+    r"(?:点头|同意|说可以|说好|确认|觉得[ \t]*OK|说[ \t]*OK)(?:后|的话|了|一下)?[\s,，]*"
+    r"(?:我|就|再){1,4}(?:帮你|替你|去)?(?:发|做|执行|写|改|建|加|提交|取消|删除)", re.I)
 NO_LINK_RE = re.compile(r"(?:没|未)(?:有)?(?:查|找)到[^。!?!?\n]{0,8}(?:链接|地址|网址)|找不到[^。!?!?\n]{0,8}(?:链接|地址|网址)")
 
 

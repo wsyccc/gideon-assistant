@@ -57,12 +57,9 @@ import sys
 from pathlib import Path
 
 from .. import config as C
+from ..core.executor import DISPATCH_SESSION_ENV
 from . import gen
-from . import relay as R
-
-#: The single list of hook events: the cli choices come from here; every event wired in the four CLIs' hook configs must be in it (locked by tests/test_bggate.py).
-EVENTS = ("session-context", "pre-bash", "post-edit", "pre-write", "post-read", "codex-pre", "codex-post", "codex-stop",
-          "qwen-pre", "pre-agent", "stop", "agy-session-start", "agy-pre", "agy-post", "agy-stop", "calib-gate")
+from .hookrecovery import EVENTS as EVENTS, recover
 
 NO_VERIFY_RE = re.compile(r"(^|\s)--no-verify(\s|$)")
 
@@ -151,6 +148,8 @@ def bash_violation(cmd: str, cwd: str | None = None, data: dict | None = None) -
     write gate / coordination gate / domain dev gate) too, letting domain dev sessions write gate files."""
     try:
         return _bash_violation(cmd, cwd, data)
+    except SyntaxError:
+        raise
     except Exception as e:  # only these gates are skipped; the write gate still runs
         _log_error(e)
         return ""
@@ -299,10 +298,11 @@ def session_context(dev: bool = True, who: str = "gideon-dev") -> str:
         f"- generated-file drift: {'none' if not drift else ', '.join(str(p.relative_to(C.REPO_ROOT)) for p in drift) + ' -> run bin/gideon-dev gen'}",
         f"- unpushed commits: {ahead or '?'}; worktree: {'clean' if not dirty else 'dirty'}",
         "- before writing repo files read AGENTS.md, REVIEW_GUIDE.md, applicable rules and matching feature cards (the write gate blocks; bin/gideon-dev context --files …)",
-        "- all LLM / agent use goes through gideon.agents.runner: local Qwen -> Codex (auto account switch) -> Claude (auto switch on rate limit); no separate accounts",
+        "- all LLM / agent use goes through gideon.agents.runner: local Qwen -> Codex (auto account switch) -> agy (pool picks the slot) -> Claude (auto switch on rate limit; stops at month end); no separate accounts",
         ("- this session is supervised by gideon-dev dispatch for rate limits and resume: do not use relay start; wrap up with relay done / block per the dispatch prompt"
-         if os.environ.get(R.DISPATCH_ENV) else
+         if os.environ.get(DISPATCH_SESSION_ENV) else
          "- for long tasks start the rate-limit relay first: bin/gideon-dev relay start --nudge-idle-min 20"),
+        *([] if dev else ["- Alex points out a wrong model answer → run bin/gideon-dev mistakebook record on the spot (code-rule problems get a backlog item instead; docs/design/mistakebook.md)"]),
         "", "### Active backlog (bin/gideon-dev backlog list)", *_backlog_lines(),
         "", "### Dispatch queue (bin/gideon-dev dispatch status)", *_dispatch_lines(),
         "", "### progress.md (first 40 lines)", head,
@@ -616,9 +616,22 @@ def _dev_cred(data: dict):
         return None
     from . import devcred as DC
     try:
-        return DC.identity()
+        cred = DC.identity()
     except (OSError, ValueError):
         return None
+    # engine=agy credentials are only for native agy sessions (`_agy_cred`): agy has no SHELL_EXCLUDE like codex, the credential is in its tool subprocesses' env,
+    # ⛔ letting a `claude -p` / `codex` it starts (without --agent) pose as a dev session
+    return None if cred is not None and cred.engine == "agy" else cred
+
+
+def _agy_cred():
+    """The one-time credential dispatch issued to the agy dev session (`devcred`, engine=agy); not that / unreadable → None."""
+    from . import devcred as DC
+    try:
+        cred = DC.identity()
+    except (OSError, ValueError):
+        return None
+    return cred if cred is not None and cred.engine == "agy" else None
 
 
 def expert_of(data: dict) -> str | None:
@@ -676,6 +689,15 @@ def dev_expert_of(data: dict) -> str | None:
     sid = str(data.get("session_id") or "")
     if DM.is_domain_dev(who, sid):
         return who
+    at = str(data.get("agent_type") or "")
+    if at and data.get("_agy_native") and not data.get("agent_id") and (cred := _agy_cred()) is not None \
+            and cred.expert == at:
+        # agy dev session started by dispatch: agy issues the session id, which won't match DEV_ENV; identity = the parent's argv --agent
+        # (agyproc, the session can't change it) and must match the expert in the dispatch-issued credential (engine=agy). Broken registry (who=None) is strict too:
+        # gideon-dev always qualifies, an unrecognizable domain expert → UNKNOWN_EXPERT (⛔ falling back to main-session treatment)
+        if at == DEV_AGENT:
+            return DEV_AGENT
+        return at if (who and DM.is_specialist(at)) else DM.UNKNOWN_EXPERT
     if (cred := _dev_cred(data)) is not None:
         # dispatch's dev credential (Codex dev session): the expert in it is written by dispatch (the session can't change its env);
         # gideon-dev always qualifies; a domain expert must be recognizable as mode=specialist in the registry, otherwise (broken registry) treat as an unrecognized domain expert, strictly
@@ -861,6 +883,7 @@ def pre_write(session: str, files: list[str], extra_rels: list[str] | None = Non
         return 2, f"⛔ rules file or feature card is malformed, fix it first: {e}"
     if missing:
         return 2, gate_message(session, missing)
+    _note_fresh_before_edit(session, rels)
     _claim(session, [r for r in (_repo_rel(f) for f in (files if claim is None else claim)) if r])
     return 0, ""
 
@@ -920,13 +943,35 @@ def qwen_pre(session: str, data: dict) -> int:
     return rc
 
 
+def _note_fresh_before_edit(session: str, rels: list[str]) -> None:
+    """A required doc about to be written (AGENTS.md / REVIEW_GUIDE.md / rules/) has a valid receipt now → note "read that version before writing", so post-edit
+    can renew it (`_mark_edited_card`). Expired receipts aren't noted: this session never read the version another session changed; a small edit ⛔ earns a full receipt."""
+    from . import rules as RL
+    docs = [r for r in rels if r.endswith(".md") and (r in RL.ALWAYS_READ or r.startswith(RL.RULES_DIR + "/"))]
+    if not docs:
+        return
+    rec = RL.Receipts(C.REPO_ROOT, session)
+    for r in docs:
+        if rec.has(r):
+            rec.mark(RL.PRE_EDIT + r, rec.data[r])
+
+
 def _mark_edited_card(session: str, path: str) -> None:
-    """A feature card just written = read (otherwise editing code after editing the card would be blocked by the card you just wrote)."""
+    """A required doc just written with a write tool (feature card, AGENTS.md / REVIEW_GUIDE.md, rules under rules/) = read: otherwise editing other files
+    afterwards is blocked by the version you just wrote. Only post-edit of write tools counts;
+    shell writes and gen rewrites don't (the session didn't write that content itself). AGENTS / rules also require having read the pre-write version (`_note_fresh_before_edit`)."""
     from . import features as F
     from . import rules as RL
     rel = _repo_rel(path)
-    if rel and rel.startswith(F.FEATURES_DIR + "/") and rel.endswith(".md"):
+    if not rel or not rel.endswith(".md"):
+        return
+    if rel.startswith(F.FEATURES_DIR + "/"):
         RL.Receipts(C.REPO_ROOT, session).mark(rel)
+    elif rel in RL.ALWAYS_READ or rel.startswith(RL.RULES_DIR + "/"):
+        rec = RL.Receipts(C.REPO_ROOT, session)
+        pre = rec.data.get(RL.PRE_EDIT + rel)
+        if pre and pre == rec.data.get(rel):   # renew only if what this session had read right before the write was that version (noted by pre_write)
+            rec.mark(rel)
 
 
 def _log_error(e: Exception) -> None:
@@ -967,11 +1012,17 @@ def main(event: str) -> int:
         _raw_d = json.loads(raw) if raw.strip() else {}
         _hb_sid = str((_raw_d.get("session_id") or _raw_d.get("conversationId") or "") if isinstance(_raw_d, dict) else "")
         MS.heartbeat(C.REPO_ROOT, _hb_sid)
+    except SyntaxError as e:
+        _log_error(e)
+        return recover(event, raw, e)
     except (OSError, ValueError, AttributeError) as e:
         _log_error(e)
     try:
         with redirect_stdout(out), redirect_stderr(err):
             rc = _main(event)
+    except SyntaxError as e:
+        _log_error(e)
+        return recover(event, raw, e)
     except Exception as e:  # noqa: BLE001 — a crashing hook must not lock people out: allow + log
         _log_error(e)
         if event == "calib-gate":
@@ -1011,7 +1062,12 @@ def _ledger(event: str, rc: int, raw: str, out: str, err: str) -> tuple[str, str
         from . import agyhooks as AH
         data = AH.normalize(data)
     msg = str(json_block.get("reason") or "") if json_block is not None else err
-    extra = DL.on_deny(C.REPO_ROOT, str(data.get("session_id") or ""), event, msg, DL.target_of(data, _repo_rel))
+    ti = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    cmd = _cmd_text(ti) if ti.get("command") else ""     # same body as the checks use (script from bash -lc, argument boundaries kept)
+    full = cmd                 # on_deny redacts before truncating (with "…": replay matches by prefix, ⛔ reporting allow)
+    cwd = data.get("cwd") or ti.get("workdir") or ti.get("directory") or ""  # same precedence as each CLI's hook for the working dir
+    extra = DL.on_deny(C.REPO_ROOT, str(data.get("session_id") or ""), event, msg, DL.target_of(data, _repo_rel),
+                       full=full, cwd=str(cwd), cmd=None if event in ("stop", "agy-stop") else bool(cmd))
     if not extra:
         return out, err
     if json_block is not None:
@@ -1066,8 +1122,7 @@ def _main(event: str) -> int:
         return 0
     if event == "calib-gate":
         from ..agents import poolpick as PP
-        raw = sys.stdin.read() if not sys.stdin.isatty() else ""
-        return PP.calib_gate_run(raw, err_stream=sys.stderr)
+        return PP.calib_gate_run(raw, err_stream=sys.stderr)    # raw was read at the top of the function; reading again gives "" = gate always allows
     if event in ("codex-post", "codex-stop"):          # Codex PostToolUse / Stop (codexgate.py)
         from . import codexgate as CG
         if event == "codex-post":
@@ -1134,7 +1189,10 @@ def _main(event: str) -> int:
     if event == "post-read":
         from . import rules as RL
         rel = _repo_rel(str(ti.get("file_path") or ti.get("absolute_path") or ""))   # Qwen read_file uses absolute_path
-        if rel and not ti.get("offset") and not ti.get("limit"):      # only a full read counts
+        # only a full read counts: from line 1, without limit (Claude Read's offset counts from 1, so offset=1 is a full read too;
+        # Qwen read_file (absolute_path) offset counts from 0, 1 = first line skipped, ⛔ counts)
+        starts = (None, 0, 1, "", "0", "1") if ti.get("file_path") else (None, 0, "", "0")
+        if rel and ti.get("offset") in starts and not ti.get("limit"):
             RL.Receipts(C.REPO_ROOT, session).mark(rel)
         return 0
     if event == "codex-pre":

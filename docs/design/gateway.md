@@ -16,7 +16,7 @@ phone / Siri / HA ─▶ gideon ask "<one sentence>" --as ha_user:<HA user id> -
 
 - Tool definitions are generated from `config/capabilities.toml` (`src/gideon/gateway/tools.py`), **enabled only**; the `.` in capability ids becomes `__`.
 - A write capability's `request_id` = source message id + capability + args hash: if the phone resends the same sentence, the calendar is not changed twice.
-- At most 4 rounds of tool calls; the 5th round gets no tools, forcing the model to conclude.
+- One turn of conversation is a graph; round limit and gates: `gateway-graph.md`.
 - Unrecognized identity -> polite refusal, no model call.
 - The model cannot bypass the executor: unregistered args are rejected; disabled / proposed capabilities are not tools.
 
@@ -39,11 +39,12 @@ Without config, `gideon ask` returns "Qwen gateway not configured".
 
 ## Thinking tiers and priority
 
-- Thinking tier is not hard-coded: the desired tier goes through `thinking.fit` against the server caps (supported -> sent; unsupported -> step down with a warning; none supported or not passed = off). Unsupported tiers fall back to the highest supported one not above the request (xhigh→high→medium→low→minimal). `think_for`, the Pi loop and `THINK_TOKENS`: `local-model-eval.md`.
+- Thinking tier is not hard-coded: the desired tier goes through `thinking.fit` against the server caps (supported -> sent; unsupported -> step down, then up, with a warning; none supported = off; not passed = medium; ⛔ there is
+  no off / minimal / low; the runner's tool-less tiers take xhigh→high→medium→low→minimal, then up, floor medium). `think_for`, the Pi loop and `THINK_TOKENS`: `local-model-eval.md`.
 - Every call carries `priority`: Feishu / `gideon ask` = interactive; batch jobs (summaries etc., `AgentTask(priority="background")`) = background. The library changes the seed itself on retries of the same request.
-- Measured on 3 multi-step arithmetic questions: thinking off 0.7–0.8s, 2 of 3 wrong; medium 2.0–4.6s, all correct.
+- Measured on 3 multi-step arithmetic questions: thinking off 0.7–0.8s, 2 of 3 wrong; medium 2.0–4.6s, all correct (the basis for "at least medium").
 - Truncation: output hits the limit with no tool call -> `LLMTruncated` (an `LLMUnavailable`); the runner's consult loop retries once with "don't guess, ask" (`agents-consult.md`).
-- Tool loops and fallback: same tool + same normalized args (`agent.call_key`: JSON keys sorted, strings lowercased and whitespace-collapsed) in two consecutive rounds -> the second is not executed (returns `repeat`); the next round drops tools and demands a plain answer. If the tool-less final round still emits call text, `parse_text_calls` (Qwen XML / JSON) parses and executes it once before concluding; fall back only if unparseable. Fallback text `partial_text` says "I checked X but haven't found Y" (shared by `max_rounds` / `tool_leak`); `LEAK_FALLBACK` is only the `bot.say` backstop.
+- Tool loops and fallback: same tool + same normalized args (`agent.call_key`: JSON keys sorted, strings lowercased and whitespace-collapsed) in two consecutive rounds -> the second is not executed (returns `repeat`); the next round drops tools and demands a plain answer. If the tool-less final round still emits call text, `parse_text_calls` (Qwen XML / JSON) parses and executes it once (bad names dropped) before concluding; fall back only if unparseable. Fallback text `partial_text` only echoes the user's latest sentence + "checked X" + the capability's plain name (`max_rounds` / `tool_leak` / `deadline` / `malformed_tool`); bad calls / degradation escalate a tier first (`toolloop-escalate.md`); `LEAK_FALLBACK` is only the `bot.say` backstop.
 
 ## Capability catalog injection
 
@@ -66,10 +67,11 @@ Conversation memory: `Reply.calls[*].result` carries executor results for `convo
 
 School routine: prompt rule 7 has Elsa use `school__routine` first (weekday + school calendar, with its basis; ask family if not found); see `docs/design/school-know.md`.
 
-Review before executing: for capabilities in `agent.OWNER_CONFIRM_CAPS` (`gmail.send_reply`, `school.klasso_reply`), if the model picks one and the executor lacks `holds_writes` (only the Feishu `ConfirmGate` has it) -> the tool result is rejected, not executed; so `gideon ask` cannot send email. See `docs/design/gmail-reply.md`, `docs/design/klasso-reply.md`.
+Review before executing: for capabilities in `agent.OWNER_CONFIRM_CAPS` (`gmail.send_reply`, `gmail.send`, `school.klasso_reply`), if the model picks one and the executor lacks `holds_writes` (only the Feishu `ConfirmGate` has it) -> the tool result is rejected, not executed; so `gideon ask` cannot send email. See `docs/design/gmail-reply.md`, `docs/design/klasso-reply.md`.
 
 Exhaust before answering: `handle(exhaust=…)` says unsure without checking all sources -> bounced to call more tools; still unsure -> `Reply.unsure`. The system prompt carries a date table; see `docs/design/answer-effort.md`. In an original-email thread, a question about amount / card / time answered without reading the email is bounced even when confident; if still unread after retries -> `Reply.mail_unread` (`answer-effort-mail.md`).
 
 - `readtools.NETSEC_READ` adds network-audit data (state / reports / cache / latest) to the system thread's global read-only roots (never the audit directory itself, which holds router private keys); `agent.handle(extra_tools=…)` = capabilities always provided regardless of toolpick (system threads always get web.search).
 
 Deal questions: `handle(deals_question=<original question>)` routes the reply through `deals.gate`; when to conclude and how the opportunistic KB lookup feeds later gates: `deals-kb-gate.md`.
+Context-overflow retry: `course-notices.md`. Read-only `persona` tier.

@@ -45,7 +45,7 @@ def _model_text(item: dict, research: dict, runner) -> tuple[str, str, str] | No
         '只输出 JSON:{"title":"英文标题≤90字符","description_en":"简洁英文描述","description_zh":"对应中文简述"}。\n'
         "不写价格、地址、电话、邮箱、家人名或取货地点。" + S.COPY_STYLE)
     res = runner(AgentTask(name="idle-draft", prompt=S.hide_deal_pickup(prompt, ""), expect="json", required_keys=("title", "description_en", "description_zh"),
-                           timeout_sec=300, claude_model="sonnet", priority="background"))
+                           timeout_sec=300, priority="background"))
     if not res.ok or not isinstance(res.data, dict):
         return None
     d = res.data

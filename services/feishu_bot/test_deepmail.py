@@ -2,7 +2,7 @@
 """For follow-up questions in a Gmail-notification thread, Elsa must read the original email herself.
 Replays a real case: Elsa pushed "dance tuition charged" (notify_ctx has mail.from_addr + message_id), the owner asked in the thread
 "which card was charged and how much", and Elsa (Qwen only) answered "the sender address was not stored, send me the sender email or forward it" --
-when one gmail.read_thread message_id=... call would have returned 157.00 / Paid via PAD 3695.
+when one gmail.read_thread message_id=... call would have returned 157.00 / Paid via PAD 0042.
 Fixtures reuse test_bot / test_mailreply (fake model / executor / Feishu, no network). Questions and replies are Chinese by design."""
 from __future__ import annotations
 
@@ -27,9 +27,9 @@ CTX = {"category": "gmail.course", "bot": "elsa", "title": "Example Dance 11月�
        "mail": {"from_addr": ADDR, "from_name": "The Example Dance Centre", "message_id": MID, "subject": "***PAYMENT RECEIVED***"}}
 RECEIPT = ("Payment Summary\n Fee Date Type Student Activity Amount GST Amount Paid\n 11/15/2026\n Tuition Fee\n - Nov\n Mia Smith\n"
            " Pre-Primary Ballet/Tap Combo (Year 2)* (Sat)\n 149.52\n 7.48\n 157.00\n Payment:\n 157.00 \n Billing Information\n"
-           " Paid via PAD 3695\n SUCCESS \n Transaction Date: 11/15/2026 01:29 PM")
+           " Paid via PAD 0042\n SUCCESS \n Transaction Date: 11/15/2026 01:29 PM")
 OTHER = "Old private note to the dance centre about the recital"     # Other messages in the same thread / old replies: must never reach the cloud
-THREAD = {"found": True, "complete": True, "thread_id": "1881961321578528805", "later": [],
+THREAD = {"found": True, "complete": True, "thread_id": "1800000000000000003", "later": [],
           "style": [{"subject": "Re: recital", "text": OTHER}],
           "messages": [{"uid": 1, "from": "alex@example.com", "alex": True, "message_id": "<old@x>", "subject": "recital",
                         "date": "Mon, 2 Nov 2026 10:00:00 +0000", "text": OTHER, "read": True},
@@ -37,7 +37,7 @@ THREAD = {"found": True, "complete": True, "thread_id": "1881961321578528805", "
                         "message_id": MID, "date": "Sun, 15 Nov 2026 21:29:35 +0000", "text": RECEIPT, "read": True}],
           "reply": {"to": ADDR, "in_reply_to": MID, "subject": "Re: ***PAYMENT RECEIVED***"}}
 BAD = "这封通知里没存到发件人地址,要你把发件人邮箱发我或转发邮件给我,我才能查扣了哪张卡。"
-GOOD = "扣了 157.00 加元(含 GST 7.48),是 PAD 预授权银行扣款,账户尾号 3695,Mia 11 月芭蕾 / 踢踏学费。"
+GOOD = "扣了 157.00 加元(含 GST 7.48),是 PAD 预授权银行扣款,账户尾号 0042,Mia 11 月芭蕾 / 踢踏学费。"
 
 
 class Llm(FakeLlm):
@@ -104,7 +104,7 @@ def test_real_case_qwen_gets_mail_tool_and_is_sent_back_to_read_it(reg, tmp_path
     assert "gmail__read_thread" in str(llm.seen[1][-1]["content"])          # Pushback names the original email
     assert [c[1] for c in ex.calls if c[0] == MR.CAP_READ] == [{"message_id": MID}]   # A different Message-ID written by the model is replaced by code with this email
     after = json.dumps(llm.seen[2], ensure_ascii=False)                    # The turn after reading: tool results keep only the pinned email
-    assert "Paid via PAD 3695" in after and OTHER not in after
+    assert "Paid via PAD 0042" in after and OTHER not in after
 
 
 def test_still_pushing_back_escalates_with_pinned_mail(reg, tmp_path, monkeypatch):
@@ -140,12 +140,13 @@ class Run:
     """Fake runner: returns scripted JSON per tier; records prompts."""
 
     def __init__(self, script):
-        self.script, self.prompts = script, []
+        self.script, self.prompts, self.tasks = script, [], []
 
     def __call__(self, task, chain=None, **kw):
         from gideon.agents.base import AgentResult
         be = chain[0]
         self.prompts.append((be, task.prompt))
+        self.tasks.append(task)
         return AgentResult(ok=True, backend=be, data=self.script[be].pop(0))
 
 
@@ -162,17 +163,18 @@ def test_escalate_pins_mail_read_and_rejects_asking_for_material(reg):
                    "result": {"status": "succeeded", "receipt": {"result": THREAD}}}]
     run = Run({"codex": [{"answer": "", "reads": [evil]}, {"answer": "通知里没存到发件人,请把发件人邮箱发给我", "sure": False,
                                                          "missing": "原邮件", "best_guess": "请把邮件转发给我"}],
-               "claude": [{"answer": "", "reads": []},
-                          {"answer": GOOD, "sure": True, "evidence": [{"source": "x", "quote": "Paid via PAD 3695"}]}]})
+               "agy": [{"answer": "", "reads": []},
+                       {"answer": GOOD, "sure": True, "evidence": [{"source": "x", "quote": "Paid via PAD 0042"}]}]})
     out = DA.escalate(Q, B.elsa_ctx_block(CTX), BAD, qwen_calls, reg=reg, read_fn=read_fn, run=run, mail=MR.target(CTX))
-    assert out and out.startswith("扣了 157.00") and "依据:原邮件" in out and "Paid via PAD 3695" in out
+    assert out and out.startswith("扣了 157.00") and "依据:原邮件" in out and "Paid via PAD 0042" in out
     mail_reads = [p for c, p in reads if c == MR.CAP_READ]
     assert mail_reads and all(p == {"message_id": MID} for p in mail_reads)       # Only this thread's email is read
     assert not [c for c, _ in reads if c.startswith("school.")]                  # Original-email thread: never search Klasso / EXS for "which card was charged"
-    assert "依据:原邮件 2026-11-15「Paid via PAD 3695」" in out                   # Email header date converted to the family-timezone date
+    assert "依据:原邮件 2026-11-15「Paid via PAD 0042」" in out                   # Email header date converted to the family-timezone date
     assert "gmail.read_thread" in run.prompts[0][1] and "不许向家长要发件人" in run.prompts[0][1]
+    assert run.tasks and all(t.no_search for t in run.tasks)      # with the original mail, never give agy its un-disableable search
     # Other messages in the thread Qwen read / delegated reads, and the owner's old replies, never enter the cloud prompt; only the pinned email
-    assert all(OTHER not in p and "recital" not in p for _, p in run.prompts) and all("Paid via PAD 3695" in p for _, p in run.prompts)
+    assert all(OTHER not in p and "recital" not in p for _, p in run.prompts) and all("Paid via PAD 0042" in p for _, p in run.prompts)
 
 
 def test_escalate_without_mail_never_offers_gmail(reg):
@@ -196,11 +198,11 @@ def test_valid_reads_pin_replaces_model_params():
 
 def test_code_payment_line_is_not_evidence(reg):
     # read_thread's payment is a code-computed conclusion and never verifies as an original-email quote; quotes from the body still count
-    thread = {**THREAD, "messages": [{**THREAD["messages"][-1], "payment": "扣款:157.00 加元,PAD 预授权银行扣款 尾号 3695"}]}
+    thread = {**THREAD, "messages": [{**THREAD["messages"][-1], "payment": "扣款:157.00 加元,PAD 预授权银行扣款 尾号 0042"}]}
     pool = DA.items_of(MR.CAP_READ, DA.mail_only(thread, {"message_id": MID}))
-    data = {"answer": GOOD, "sure": True, "evidence": [{"quote": "PAD 预授权银行扣款 尾号 3695"}]}
+    data = {"answer": GOOD, "sure": True, "evidence": [{"quote": "PAD 预授权银行扣款 尾号 0042"}]}
     assert DA.parse(data, pool) is None or not DA.parse(data, pool).sure
-    ok = DA.parse({**data, "evidence": [{"quote": "Paid via PAD 3695"}]}, pool)
+    ok = DA.parse({**data, "evidence": [{"quote": "Paid via PAD 0042"}]}, pool)
     assert ok and ok.sure and ok.evidence[0]["source"] == "原邮件"
 
 
@@ -209,21 +211,21 @@ def test_tried_text_without_pin_hides_mail_content():
     calls = [{"capability": "gmail.read_thread", "args": "{}", "status": "succeeded",
               "result": {"status": "succeeded", "receipt": {"result": THREAD}}}]
     assert OTHER not in DA.tried_text(calls) and "Paid via" not in DA.tried_text(calls)
-    assert "Paid via PAD 3695" in DA.tried_text(calls, {"message_id": MID}) and OTHER not in DA.tried_text(calls, {"message_id": MID})
+    assert "Paid via PAD 0042" in DA.tried_text(calls, {"message_id": MID}) and OTHER not in DA.tried_text(calls, {"message_id": MID})
 
 
 def test_reply_missing_amount_gets_payment_detail_line(reg, tmp_path):
     # Real case: Qwen read the email, and the plain-language rewrite kept only "149.52 plus tax 7.48", dropping the 157 total.
     # Red when: code does not check the reply for the email's payment amount / card tail -> silently lost
-    pay = {**THREAD, "messages": [{**m, "payment": "扣款:157.00 加元,PAD 预授权银行扣款 尾号 3695(从银行账户直接扣,不是信用卡)"}
+    pay = {**THREAD, "messages": [{**m, "payment": "扣款:157.00 加元,PAD 预授权银行扣款 尾号 0042(从银行账户直接扣,不是信用卡)"}
                                   for m in THREAD["messages"]]}
-    llm = Llm(call("gmail__read_thread", {"message_id": MID}), {"content": "从尾号 3695 的银行账户扣了学费 149.52 和税 7.48。"})
+    llm = Llm(call("gmail__read_thread", {"message_id": MID}), {"content": "从尾号 0042 的银行账户扣了学费 149.52 和税 7.48。"})
     (tmp_path / "notify_ctx.json").write_text(json.dumps({"om_root": CTX}))
     fs, ex = FakeFs(), MailEx(reg)
     ex.thread = pay
     B.handle_event(ev(Q), fs=fs, reg=reg, executor=ex, llm_factory=lambda: llm, state=tmp_path)
-    assert fs.replies[-1][1].endswith("细节:原邮件扣款:157.00 加元,PAD 预授权银行扣款 尾号 3695(从银行账户直接扣,不是信用卡)")
-    assert DA.keep_payment("扣了 157 加元,尾号 3695 的银行账户", "扣款:157.00 加元,PAD 预授权银行扣款 尾号 3695") == "扣了 157 加元,尾号 3695 的银行账户"
+    assert fs.replies[-1][1].endswith("细节:原邮件扣款:157.00 加元,PAD 预授权银行扣款 尾号 0042(从银行账户直接扣,不是信用卡)")
+    assert DA.keep_payment("扣了 157 加元,尾号 0042 的银行账户", "扣款:157.00 加元,PAD 预授权银行扣款 尾号 0042") == "扣了 157 加元,尾号 0042 的银行账户"
     assert DA.keep_payment("好的", "") == "好的"
 
 
@@ -254,12 +256,12 @@ def test_mail_only_twice_keeps_target():
 
 
 def test_keep_payment_compares_whole_numbers():
-    # 157.99 / 1157 / tail 36951 must not count as the reply already containing 157.00 / tail 3695
-    line = "扣款:157.00 加元,PAD 预授权银行扣款 尾号 3695"
-    for bad in ("扣了 157.99 加元,尾号 3695", "扣了 1157 加元,尾号 3695", "扣了 157 加元,尾号 36951"):
+    # 157.99 / 1157 / tail 00421 must not count as the reply already containing 157.00 / tail 0042
+    line = "扣款:157.00 加元,PAD 预授权银行扣款 尾号 0042"
+    for bad in ("扣了 157.99 加元,尾号 0042", "扣了 1157 加元,尾号 0042", "扣了 157 加元,尾号 00421"):
         assert DA.keep_payment(bad, line).endswith("细节:原邮件" + line), bad
     # A reply mentioning no payment method gets the line too (the original has one), so the "all present" example includes a method
-    assert DA.keep_payment("扣了 157.00 加元,银行账户尾号 3695。", line) == "扣了 157.00 加元,银行账户尾号 3695。"
+    assert DA.keep_payment("扣了 157.00 加元,银行账户尾号 0042。", line) == "扣了 157.00 加元,银行账户尾号 0042。"
 
 
 def test_reply_flow_does_not_force_mail_tool(reg, tmp_path, monkeypatch):
@@ -267,7 +269,8 @@ def test_reply_flow_does_not_force_mail_tool(reg, tmp_path, monkeypatch):
     from gideon.gateway import toolpick as TP
     monkeypatch.setattr(TP, "pick", lambda reg, text: ["calendar.events"])
     monkeypatch.setattr(B, "RUN_AGENT", _tm.Runner())                       # Drafting fallback: fake runner (drafts nothing)
-    (tmp_path / "notify_ctx.json").write_text(json.dumps({"om_root": CTX}))
+    # sender with a replyable address: "reply for me" on a noreply notice goes to the send-on-behalf path to find a recipient first (covered by test_mailcompose)
+    (tmp_path / "notify_ctx.json").write_text(json.dumps({"om_root": {**CTX, "mail": {**CTX["mail"], "from_addr": "office@classportal.example"}}}))
     llm = Llm({"content": "好的"}, {"content": "好的"})
     B.handle_event(ev("帮我回她说收到了"), fs=FakeFs(), reg=reg, executor=MailEx(reg), llm_factory=lambda: llm, state=tmp_path)
     assert llm.tools and "gmail__read_thread" not in llm.tools[0]

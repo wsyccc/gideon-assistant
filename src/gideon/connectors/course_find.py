@@ -30,6 +30,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
+from .. import readonly
 from ..core.executor import BeforeEffectError
 from ..timeutil import home_tz
 
@@ -411,6 +412,7 @@ def load_mycity(path: str | Path) -> dict:
                     sess.append({"date": str(s[0]), "start": str(s[1]), "end": str(s[2]),
                                  "location": str(s[3]) if len(s) > 3 else "", "address": str(s[4]) if len(s) > 4 else ""})
             courses.append({"no": str(no), "title": str(c.get("title") or co.get("name") or ""), "name": str(co.get("name") or ""),
+                            "client": str(co.get("client") or ""),
                             "uid": str(c.get("uid") or ""), "sessions": sess})
         as_of = datetime.fromtimestamp(float(ok_at), home_tz()).strftime("%Y-%m-%d %H:%M") if isinstance(ok_at, (int, float)) else ""
     except (OSError, ValueError, AttributeError, TypeError, OverflowError) as e:      # an out-of-range timestamp also means a bad snapshot; must not fail the lookup
@@ -427,7 +429,7 @@ def _myr_events(snap: dict, q: Question) -> list[dict]:
         if not named and (q.specific or not (q.generic or q.community)):     # course named: other snapshot courses must not count
             continue
         for s in c["sessions"]:
-            out.append({"summary": c["title"] or c["name"], "uid": c["uid"] or f"mycity-{c['no']}",
+            out.append({"summary": c["title"] or c["name"], "uid": c["uid"] or f"mycity-{c['no']}", "client": c.get("client", ""),
                         "start": f"{s['date']}T{s['start']}:00", "end": f"{s['date']}T{s['end']}:00",
                         "location": ", ".join(x for x in (s["location"], s["address"]) if x), "_source": "MyCity 报名"})
     return out
@@ -502,8 +504,9 @@ def _at_class(o: dict, asked: int) -> bool:
 
 def find(question: str, *, read: ReadEvents, today: date, when=None, conf: Conf | None = None,
          mycity: MyCity | None = None, mail: MailSearch | None = None, now: datetime | None = None,
-         owner: bool = False) -> dict:
-    """question: original question or course name; when: capability param date (overrides any day in the question); now: for
+         owner: bool = False, keep: Callable[[list[dict]], list[dict]] | None = None) -> dict:
+    """keep: extra filter on courses from the MyCity snapshot (read-only family tier; the calendar read is already filtered).
+    question: original question or course name; when: capability param date (overrides any day in the question); now: for
     "next occurrence" (asked in the evening, that morning's class does not count); owner: Gmail is searched only when the owner
     asks. A raising read = calendar unreadable, re-raised as-is (failed read)."""
     c = conf or load()
@@ -525,6 +528,8 @@ def find(question: str, *, read: ReadEvents, today: date, when=None, conf: Conf 
     sources = [{"name": "家庭日历", "range": f"{lo.isoformat()}~{hi.isoformat()}", "status": "ok", "hits": len(evs)}]
     snap = (mycity or (lambda: load_mycity(c.mycity_state)))()
     myr = _myr_events(snap, q) if snap.get("status") == "ok" else []
+    if keep:
+        myr = keep(myr)
     cal_uids = {str(e.get("uid") or "") for e in evs}
     extra = [e for e in myr if e["uid"] not in cal_uids and lo <= (_d(e) or lo) <= hi]
     sources.append({"name": "MyCity 报名", "status": snap.get("status", "none"), "as_of": snap.get("as_of", ""),
@@ -771,6 +776,7 @@ OWNER_ACTOR = "alex"       # Gmail is the owner's mailbox: same owner-only rule 
 def find_for(query: str, when, ctx, **kw) -> dict:
     now = ctx.now().astimezone(home_tz())
     kw.setdefault("owner", getattr(ctx, "actor", None) == OWNER_ACTOR)
+    kw.setdefault("keep", lambda evs: readonly.visible_events(ctx, evs))
     return find(query, read=read_family(ctx), today=now.date(), when=when, now=now, **kw)
 
 

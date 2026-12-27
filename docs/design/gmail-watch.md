@@ -42,7 +42,7 @@ exception text. The OAuth project is kept as a fallback.
    message near the mail (`blind_ts`): reject if skip time ≥ Date−120s and the previous full run < Date+120s, or if
    the ledger is missing; not per conversation (prefer the fallback). klasso-watch keeps 500 runs; truncated ones
    move `unpushed_since`. Each piece of evidence covers one mail only (`ss_claimed`).
-   Post links (updates / comments cannot be matched per item) and missing ids are never matched.
+   Posts are recognized from the processing record (`mail_seen`); items without an id are not matched.
    Matched → `skipped_klasso`, body not pushed; calendar still judged, and the result / suggestion is added to the
    group as one line (unsent lines are stored in `notes`, retried each run, exit 1).
    Unmatched within `grace_min` (60) → summary stored in `defer` (counts as seen; images copied to

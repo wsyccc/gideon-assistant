@@ -8,6 +8,8 @@ Only the action Gideon itself asked Muse to do is tapped (caller supplies kind +
   any difference -> deny (the caller DMs the owner what didn't match).
 - kind=renew: the sheet is "renew"; title / price, if present, must equal the registered item's -> allow; otherwise deny.
 - kind=read: the sheet contains only view / read actions -> allow (read-only).
+- kind=price: the sheet is "edit listing" changing only the price (the owner already agreed to the price cut in Lark): item title / link / id matches this item and
+  "new price" = the agreed amount -> allow; mismatch -> deny (the caller may pass mismatch=skip to only hand it to the owner); any other field on the sheet -> skip.
 - Unrecognized action / not the action the caller asked for / fields unreadable / more than one "Allow" on screen -> never tap (skip); the caller asks the owner.
 - Never tap "Always allow" (permission stays ask-every-time).
 Tap only after two consecutive identical reads of the sheet; after tapping (side effect happened) the sheet not read back as gone -> unknown, never re-tap. Phone gates as for muse.chat
@@ -27,7 +29,7 @@ from ..core.executor import BeforeEffectError
 from ._remote import RemoteOutcomeUnknown
 from . import musechat as MC
 
-KINDS = ("publish", "renew", "read")
+KINDS = ("publish", "renew", "read", "price")
 ALLOW_RE = re.compile(r"^(允许(一次|本次)?|仅此一次|allow( once| for this task)?)$", re.I)
 DENY_RE = re.compile(r"^(拒绝|不允许|deny|don'?t allow)$", re.I)
 ALWAYS_RE = re.compile(r"^(始终允许|总是允许|allow always|always allow)$", re.I)
@@ -58,11 +60,14 @@ WRITES = ("relist", "create", "renew", "edit", "delete", "send", "deal")
 # An action chaining a second thing ("view the listing and accept the offer"): can't be judged reliably, never allowed by keyword
 COMPOUND_RE = re.compile(r"并|和|及|然后|同时|以及|[,，、;；&+]|\band\b|\bthen\b|\bplus\b", re.I)
 # Read-only actions must be exactly "view [Marketplace] [listing / ad] [status / details / expiry]" (whitelist; e.g. "view listing then archive" is not)
+# A kind=price sheet may only carry these fields (edit sample: action / listing or item / link / current status / new price); anything extra (description / category /
+# "price" …) = not only a price change, or unclear which is the new price: ⛔ tap
+PRICE_FIELDS = frozenset({"action", "title", "link", "state", "new_price"})
 READ_ONLY_RE = re.compile(r"^(查看|读取|获取|搜索|查询|列出|view|read|get|search|check|look up|list)\s*(marketplace\s*)?"
                           r"(交易帖|商品|广告|listings?|items?)?\s*(的?(状态|详情|到期(时间|日)?|信息|价格)|status|details|expiry)?$",
                           re.I)
 # Marker of a Meta AI approval popup (both real samples show "Muse / 需要批准" (needs approval) at the top): an "Allow" without it is not Muse's approval sheet
-MARKER_RE = re.compile(r"^(需要批准|needs? (your )?approval|approval (needed|required))$", re.I)
+MARKER_RE = MC.APPROVAL_MARK
 NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 # Prices accept only the whole string "[CA$ / C$ / $]number[ CAD / 加元 (CAD)]"; other currencies, negatives, ranges, extra text -> unreadable (counted as mismatch)
 PRICE_RE = re.compile(r"^(?:CA\$|C\$|\$)?\s*(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?\s*(?:CAD|加元|加币)?$", re.I)
@@ -243,13 +248,30 @@ def judge(card: Card, expect: dict) -> tuple[str, list[str]]:
         if acts == {"read"} and basis and all(READ_ONLY_RE.match(_norm(t)) for t in basis):
             return "allow", []
         return "skip", ["认不准审批单只是查看(要有「操作」且整句只是查看)"]
-    want = {"publish": "create", "renew": "renew"}.get(str(kind))
+    want = {"publish": "create", "renew": "renew", "price": "edit"}.get(str(kind))
     if want is None:
         return "skip", [f"不认识的 kind {kind!r}"]
     if writes != {want}:
         what = "/".join(sorted(writes)) or "认不出"
-        return "skip", [f"审批单的动作是 {what},不是 Gideon 叫的{'发布' if want == 'create' else '续期'}"]
+        return "skip", [f"审批单的动作是 {what},不是 Gideon 叫的{ {'create': '发布', 'renew': '续期'}.get(want, '改价')}"]
     f, bad = card.fields, []
+    if kind == "price":
+        if not ("action" in f and "title" in f and "new_price" in f):    # the action comes only from the "操作" (action) field (the plain summary is Muse's own text)
+            return "skip", ["改价审批单上读不到操作 / 是哪条广告(标题)/ 新价格"]
+        extra = sorted(set(f) - PRICE_FIELDS)
+        if extra:
+            return "skip", [f"改价审批单上还有别的字段({'/'.join(extra)}),认不准是不是只改价"]
+        if len(card.loose) > 1:      # the samples' only loose text is Muse's plain summary on top; more may be unrecognised fields ("new title" …)
+            return "skip", [f"改价审批单上有认不出的内容({' / '.join(t[:30] for t in card.loose[1:4])}),认不准是不是只改价"]
+        same_link = bool(f.get("link") and expect.get("link")) and \
+            _norm(f["link"]).rstrip("/") == _norm(expect["link"]).rstrip("/")
+        same_title = bool(expect.get("title")) and _norm(f["title"]) == _norm(expect["title"])
+        if not (same_link or same_title or (f.get("link") and expect.get("link"))):
+            # which listing is unclear: links compare only when both sides have one, else only the title; neither checks out: ⛔ allow another listing with the same amount
+            return "skip", ["改价审批单上认不准是哪条广告(没有可比的链接,标题也对不上)"]
+        got = price_of(f["new_price"])
+        if got is None or round(got, 2) != round(float(expect["price"]), 2):
+            bad.append(f"新价格:审批单「{f['new_price'][:40]}」≠ Alex 同意的 C${float(expect['price']):g}")
     if kind == "publish" and not ("title" in f and "price" in f):
         return "skip", ["审批单上读不到标题 / 价格"]
     if kind == "renew" and "title" not in f:
@@ -258,7 +280,11 @@ def judge(card: Card, expect: dict) -> tuple[str, list[str]]:
         return "skip", ["审批单上的描述显示不全,核对不了"]
     if "link" in f and expect.get("link") and _norm(f["link"]).rstrip("/") != _norm(expect["link"]).rstrip("/"):
         bad.append(f"链接:审批单「{f['link'][:80]}」≠ 这条广告「{str(expect['link'])[:80]}」")
-    if "title" in f and expect.get("title") and _norm(f["title"]) != _norm(expect["title"]):
+    # price change: a sheet link (Marketplace item id) matching this one identifies the item, a different title doesn't count (seen on the device: after listing, the title was rewritten to
+    # "White Clip-On Desk Lamp …" while the stored final draft kept the old title); without a link the title identifies it
+    same_link = bool("link" in f and expect.get("link")) and not any(b.startswith("链接") for b in bad)
+    if "title" in f and expect.get("title") and _norm(f["title"]) != _norm(expect["title"]) \
+            and not (kind == "price" and same_link):
         bad.append(f"标题:审批单「{f['title'][:80]}」≠ 定稿「{str(expect['title'])[:80]}」")
     if "price" in f and expect.get("price") not in (None, ""):
         got = price_of(f["price"])
@@ -274,7 +300,7 @@ def judge(card: Card, expect: dict) -> tuple[str, list[str]]:
         if card.photos_shown != int(expect["photos"]):
             bad.append(f"图数:审批单 {card.photos_shown} 张 ≠ 定稿 {int(expect['photos'])} 张")
     if bad and expect.get("mismatch") == "skip":    # caller can't tell whether this sheet belongs to its message (sheet covers the chat): never tap deny on mismatch either
-        return "skip", bad + ["认不准这张审批单是不是这次的,没点拒绝"]
+        return "skip", bad + ["对不上,调用方要求只交 Alex 看,没点拒绝"]
     return ("deny", bad) if bad else ("allow", [])
 
 
@@ -288,6 +314,9 @@ def _expect(params: dict) -> dict:
         raise BeforeEffectError("核对发布审批单要给定稿的 title 和 price")
     if kind == "renew" and not str(params.get("title") or "").strip():
         raise BeforeEffectError("核对续期审批单要给已登记物品的 title")
+    if kind == "price" and not ((str(params.get("title") or "").strip() or str(params.get("link") or "").strip())
+                                and str(params.get("price") or "").strip()):
+        raise BeforeEffectError("核对改价审批单要给这条广告的 title 或 link,和 Alex 同意的 price")
     out = {"kind": kind}
     for k in ("title", "price", "description", "photos", "ref", "category", "condition", "link", "mismatch"):
         if params.get(k) not in (None, ""):

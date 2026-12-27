@@ -22,6 +22,7 @@ import json
 import os
 import re
 
+from .. import devharnesscut
 from . import swscan_global as SG
 
 ENV = ["env", "HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1", "HOMEBREW_NO_ENV_HINTS=1"]
@@ -105,6 +106,7 @@ def plan_brew(host: str, cfg: dict, run, exists=os.path.exists) -> list[dict]:
     """Items shaped like swscan_global.plan_global (plus eco='brew'): action = auto / ask / report / busy / scan_only /
     handoff (node / pm2 go to dev-harness) / error. No brew installed = []."""
     bcfg = cfg.get("brew", {})
+    dormant = devharnesscut.is_dormant(cfg, real=True)
     brew = find_brew(bcfg, exists)
     if not brew:
         return []
@@ -134,7 +136,10 @@ def plan_brew(host: str, cfg: dict, run, exists=os.path.exists) -> list[dict]:
             continue
         it = {**base, "name": name, "cur": cur, "to": to, "detail": ""}
         if name.split("@")[0] in SG.DEV_HARNESS_OWNED:   # brew node / node@22 / pm2 are also upgraded by dev-harness
-            items.append({**it, "action": "handoff", "level": "", "detail": SG.HANDOFF_DETAIL})
+            if dormant:   # dev-harness is dormant: nobody takes it, but brew swapping node touches the pm2 daemon's node, so auto-upgrade only goes via [[global.tool]]; just report here
+                items.append({**it, "action": "report", "level": "", "detail": "brew node / pm2: reported only, not auto-upgraded (changing the daemon's node goes through the node / pm2 upgrade steps in swscan.toml)"})
+            else:
+                items.append({**it, "action": "handoff", "level": "", "detail": SG.HANDOFF_DETAIL})
         elif f.get("pinned"):
             items.append({**it, "action": "report", "level": "", "detail": "pinned, left alone"})
         elif bmajor(cur) is None or bmajor(cur) != bmajor(to):

@@ -37,3 +37,27 @@ file = "src/gideon/dev/dispatch.py"
 func = "_breaker_check"
 kind = "persist"
 why = "the breaker trips (stops dispatching) and messages once only after the same fault identity hits 2 items; items with a broken account are not parked or pushed one by one"
+
+[[send]]
+file = "src/gideon/dev/dispatch.py"
+func = "alert_state_down"
+kind = "persist"
+why = "The dispatch state DB (NAS gideon) is unreachable: dispatch stops, at most one push per 3 hours from this host; once the DB is back the tick resumes and clears the rate limit"
+
+[[send]]
+file = "src/gideon/dev/dispatch.py"
+func = "ensure_state_imported"
+kind = "human"
+why = "After the one-off import of the old dispatch files into the DB the read-back counts don't match: old files stay untouched, a person has to look (only happens at that switch-over)"
+
+[[send]]
+file = "src/gideon/dev/dispatch.py"
+func = "_scratch_problem"
+kind = "persist"
+why = "External disk unusable (not mounted / hung / not writable / registration unreadable): no dispatch this round, the same fault is pushed once (scratch.gate stamp file), dispatch resumes and the stamp is cleared when the disk is back, ⛔ no fallback to the main disk"
+
+[[send]]
+file = "src/gideon/dev/dispatch.py"
+func = "_audited"
+kind = "human"
+why = "A temp file that should be on the external disk appeared on the main disk during dispatch: only checks and reports the path + item id, no change to the result and no auto cleanup (may be another task's), a person has to find the source"

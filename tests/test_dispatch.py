@@ -21,6 +21,7 @@ from gideon.dev import backlog as B
 from gideon.dev import cli as DCLI
 from gideon.dev import dispatch as D
 from gideon.dev import backlogdb as BD
+from gideon.dev import rebaserecovery
 from gideon.dev import relay as R
 
 SID = "dddddddd-0000-1111-2222-333333333333"
@@ -120,9 +121,9 @@ if st:
     for old in ("open", "doing"):
         s = s.replace('status = "%s"' % old, 'status = "%s"' % st)
     if st == "done":
-        s = s.replace('evidence = ""', 'evidence = "tests/test_x.py 绿;%s"' % plan.get("evidence", "实测:假会话在 worktree 跑过;知识: 无新知识 — 测试夹具里的假会话没有可沉淀内容"))
+        s = s.replace('evidence = ""', 'evidence = "tests/test_x.py green;%s"' % plan.get("evidence", "实测:fake session ran in the worktree;知识: 无新知识 — the fake session in the test fixture has nothing to capture"))
     if st == "blocked":
-        s = s.rstrip("\n") + '\n\n[[log]]\nat = "2026-10-18T10:00:00+00:00"\ntext = "block:要 Alex 在手机上点确认"\n'
+        s = s.rstrip("\n") + '\n\n[[log]]\nat = "2026-10-18T10:00:00+00:00"\ntext = "block:needs Alex to tap confirm on the phone"\n'
     p.write_text(s)
 if plan.get("touch"):                                        # leave an uncommitted file (dirty worktree)
     (pathlib.Path(os.getcwd()) / plan["touch"]).write_text("x\n")
@@ -199,6 +200,49 @@ def distinct_failures(d):
     return d
 
 
+# ---------- dispatch state claim / release (bl-6ab84abf) ----------
+
+def test_session_claims_before_start_and_releases_with_history(env, monkeypatch):
+    # Red: _session doesn't claim before starting (DB mode: item not turned doing, current item empty) / wrap-up doesn't release or omits the result
+    it = env.bl.add("claim wiring", auto=True)
+    env.set_plan(session=True, backlog="done", marker="done", item_file=item_file(env, it))
+    seen = []
+    real_claim, real_release = D.Dispatcher._claim, D.Dispatcher._release
+    monkeypatch.setattr(D.Dispatcher, "_claim", lambda self, item, sid, rec: (
+        seen.append(("claim", item.id, len(env.calls()))), real_claim(self, item, sid, rec))[1])
+    monkeypatch.setattr(D.Dispatcher, "_release", lambda self, item, sid, hist: (
+        seen.append(("release", item, (hist or {}).get("result"))), real_release(self, item, sid, hist))[1])
+    [out] = env.dispatcher(FakeGit()).run(it.id)
+    assert out.result == D.VERIFIED, out
+    assert seen == [("claim", it.id, 0), ("release", it.id, D.VERIFIED)]      # the session hasn't started at claim time
+
+
+def test_claim_released_when_setup_after_claim_raises(env, monkeypatch):
+    # Red: raising after the claim and before the session starts (account / relay / snapshot) → current item not released, item stuck doing, queue never picks it up
+    it = env.bl.add("crash after claim", auto=True)
+    env.set_plan(session=True, backlog="done", marker="done", item_file=item_file(env, it))
+    seen = []
+    real_release = D.Dispatcher._release
+    monkeypatch.setattr(D.Dispatcher, "_release", lambda self, item, sid, hist: (
+        seen.append((item, hist)), real_release(self, item, sid, hist))[1])
+
+    def boom(**kw):
+        raise RuntimeError("account credentials unreadable")
+    with pytest.raises(RuntimeError):
+        env.dispatcher(FakeGit(), relay_factory=boom).run(it.id)
+    assert seen == [(it.id, None)] and not (D.state_dir() / "current.json").exists()
+
+
+def test_refused_claim_starts_no_session(env, monkeypatch):
+    # Red: a refused claim (another item dispatching / DB unreachable) still starts a session
+    it = env.bl.add("claim refused", auto=True)
+    env.set_plan(session=True, backlog="done", marker="done", item_file=item_file(env, it))
+    monkeypatch.setattr(D.Dispatcher, "_claim", lambda self, item, sid, rec: "another item is dispatching (bl-00000001)")
+    [out] = env.dispatcher(FakeGit()).run(it.id)
+    assert out.result == D.DEFERRED and "another item is dispatching" in out.detail
+    assert env.calls() == []
+
+
 # ---------- happy path ----------
 
 def test_happy_path_verified_and_first_run_is_gideon_dev_in_own_worktree(env):
@@ -256,8 +300,8 @@ def test_domain_feature_dispatches_to_domain_expert_as_dev_session(env):
     assert "You are gideon-ha" in argv[-1] and "docs/dev/dev-discipline.md" in argv[-1]
 
 
-FOREIGN_TEXT = ("领域开发闸兜底:gideon-ha 会话落地到 origin/main 的改动(bbbbbbbb..cccccccc)有不归它的:"
-                "rules/x.md(闸本身的文件;提交 abc1234 窗帘)。主会话:核对这些提交")
+FOREIGN_TEXT = ("Domain dev gate backstop: changes the gideon-ha session landed on origin/main (bbbbbbbb..cccccccc) include files it doesn't own: "
+                "rules/x.md (the gate's own files; commit abc1234 curtains). 主会话:check these commits")
 
 
 def test_land_foreign_blocks_hands_off_to_main_session_without_alex(env):
@@ -268,7 +312,7 @@ def test_land_foreign_blocks_hands_off_to_main_session_without_alex(env):
     land = FakeLand(FOREIGN_TEXT)
     d = env.dispatcher(FakeGit(), notify=True, land_check=land)
     [out] = d.run(it.id)
-    assert out.result == D.BLOCKED and out.detail.startswith("落地改动不归它:领域开发闸兜底"), out
+    assert out.result == D.BLOCKED and out.detail.startswith("落地改动不归它:Domain dev gate backstop"), out
     assert it.id not in d._lands          # handing to the main session clears the start snapshot: after the main session reopens, re-dispatch starts from the new origin/main
     assert land.snaps == [D.worktree_dir(it.id)] and land.checks[0][1:] == ("gideon-ha", "b" * 40)
     assert len(env.calls()) == 1 and env.pushed == []                   # no repair round, no re-dispatch, no push to Alex
@@ -471,14 +515,14 @@ def test_ops_missing_live_test_gets_repair_with_expert_agent(env):
     assert first["argv"][first["argv"].index("--agent") + 1] == "gideon-ha" and first["cwd"] == str(env.root)
     assert fix["argv"][fix["argv"].index("--resume") + 1] == SID
     assert fix["argv"][fix["argv"].index("--agent") + 1] == "gideon-ha"
-    assert "git push" not in fix["argv"][-1] and "提交推送" not in fix["argv"][-1]
+    assert "git push" not in fix["argv"][-1] and "commit and push" not in fix["argv"][-1]
     assert "no separate worktree" in fix["argv"][-1]          # tells it explicitly: this item writes no code and has no separate worktree
 
 
 # ---------- single-flight lock ----------
 
 def test_second_dispatch_refused_while_lock_held(env, monkeypatch):
-    monkeypatch.setenv("GIDEON_HOST_ID", "server")      # dispatch commands only run on the server
+    monkeypatch.setenv("GIDEON_HOST_ID", D.dispatch_host())      # bl-bf54434f: dispatch commands only run on the dispatch host (friday since bl-0ba23bee)
     # Fails if: flock removed / lock not checked -> two sessions edit code in one worktree at the same time
     it = env.bl.add("x", auto=True)
     env.set_plan(session=True, backlog="done", marker="done", item_file=item_file(env, it))
@@ -560,7 +604,7 @@ def test_unverified_keeps_worktree_and_rerun_reuses_it(env):
 def test_refuse_done_or_unknown_item(env):
     # Fails if: a session starts for an already done / nonexistent item
     it = env.bl.add("x")
-    env.bl.transition(it.id, "done", "e;实测: n/a — 测试里的假排期")
+    env.bl.transition(it.id, "done", "e;实测: n/a — fake item inside a test")
     assert env.dispatcher(FakeGit()).run(it.id)[0].result == D.REFUSED
     assert env.dispatcher(FakeGit()).run("bl-nope")[0].result == D.REFUSED
     assert env.calls() == []
@@ -592,7 +636,7 @@ def test_verify_returns_each_specific_problem(env):
     assert v.repairable
     f = env.root / B.DIR / f"{it.id}.toml"                                   # bypass backlog done and set done by hand
     f.write_text(f.read_text().replace('status = "open"', 'status = "done"')
-                 .replace('evidence = ""', 'evidence = "tests/test_x.py 绿;实测: n/a"'))   # n/a without a reason
+                 .replace('evidence = ""', 'evidence = "tests/test_x.py green;实测: n/a"'))   # n/a without a reason
     v = env.dispatcher(FakeGit()).verify(it.id, wt)
     assert [p.kind for p in v.problems] == [D.NO_EVIDENCE] and "缺实测" in v.detail and v.repairable
     assert "n/a" in v.detail                                                   # the failure says what is missing
@@ -610,7 +654,7 @@ def test_verify_reports_open_review_debt_without_changing_result(env):
     it = env.bl.add("x", auto=True)
     f = env.root / B.DIR / f"{it.id}.toml"
     f.write_text(f.read_text().replace('status = "open"', 'status = "done"')
-                 .replace('evidence = ""', 'evidence = "tests/test_x.py 绿;实测:dispatch 测试里跑过;知识: 无新知识 — 测试夹具里的假会话没有可沉淀内容"'))
+                 .replace('evidence = ""', 'evidence = "tests/test_x.py green;实测:ran in the dispatch tests;知识: 无新知识 — the fake session in the test fixture has nothing to capture"'))
     debt = env.bl.add(f"{RV.DEBT_TITLE_PREFIX}main", kind="chore", priority="P3")
     v = env.dispatcher(FakeGit()).verify(it.id, env.root)
     assert v.result == D.VERIFIED and debt.id in v.detail
@@ -621,7 +665,7 @@ def test_verify_silent_when_no_review_debt_open(env):
     it = env.bl.add("x", auto=True)
     f = env.root / B.DIR / f"{it.id}.toml"
     f.write_text(f.read_text().replace('status = "open"', 'status = "done"')
-                 .replace('evidence = ""', 'evidence = "tests/test_x.py 绿;实测:dispatch 测试里跑过;知识: 无新知识 — 测试夹具里的假会话没有可沉淀内容"'))
+                 .replace('evidence = ""', 'evidence = "tests/test_x.py green;实测:ran in the dispatch tests;知识: 无新知识 — the fake session in the test fixture has nothing to capture"'))
     v = env.dispatcher(FakeGit()).verify(it.id, env.root)
     assert v.result == D.VERIFIED and "审查欠账" not in v.detail
 
@@ -632,7 +676,7 @@ def test_verify_review_debt_check_never_crashes_a_verified_result(env, monkeypat
     it = env.bl.add("x", auto=True)
     f = env.root / B.DIR / f"{it.id}.toml"
     f.write_text(f.read_text().replace('status = "open"', 'status = "done"')
-                 .replace('evidence = ""', 'evidence = "tests/test_x.py 绿;实测:dispatch 测试里跑过;知识: 无新知识 — 测试夹具里的假会话没有可沉淀内容"'))
+                 .replace('evidence = ""', 'evidence = "tests/test_x.py green;实测:ran in the dispatch tests;知识: 无新知识 — the fake session in the test fixture has nothing to capture"'))
 
     calls = {"n": 0}
 
@@ -665,7 +709,7 @@ def test_blocked_item_reported_as_blocked(env):
     it = env.bl.add("x", auto=True)
     env.set_plan(session=True, backlog="blocked", marker="blocked", item_file=item_file(env, it))
     [out] = env.dispatcher(FakeGit()).run(it.id)
-    assert out.result == D.BLOCKED and "手机" in out.detail
+    assert out.result == D.BLOCKED and "phone" in out.detail
 
 
 # ---------- a session that never started is not waited on ----------
@@ -743,7 +787,7 @@ def test_next_item_skips_dependent_until_dependency_done(env):
     d = env.dispatcher(FakeGit(), sids=SIDS)
     assert d.next_item().id == code.id                        # dependency not done, the ops item is not selected yet
     env.bl.transition(code.id, "start")
-    env.bl.transition(code.id, "done", "x;实测: n/a — 测试里的假排期")
+    env.bl.transition(code.id, "done", "x;实测: n/a — fake item inside a test")
     assert d.next_item().id == ops.id                          # dependency done, its turn now
 
 
@@ -788,7 +832,7 @@ def test_propagate_blocked_deps_survives_concurrent_state_change(env, monkeypatc
         if not raced:                               # inject only on the first snapshot read (otherwise transition() itself
             raced = True                             # calls items() again and recursively triggers the race forever)
             env.bl.transition(b.id, "start")         # after the snapshot is read, b is changed to doing elsewhere first
-            env.bl.transition(b.id, "done", "x;实测: n/a — 测试里的假排期")
+            env.bl.transition(b.id, "done", "x;实测: n/a — fake item inside a test")
         return out
     monkeypatch.setattr(B.Backlog, "items", items_then_race)
     d = env.dispatcher(FakeGit(), sids=SIDS)
@@ -828,7 +872,7 @@ def test_next_item_treats_done_but_parked_dependency_as_not_ready(env):
     code = env.bl.add("change code", priority="P0", auto=True)
     ops = env.bl.add("change config", priority="P0", auto=True, depends_on=[code.id])
     env.bl.transition(code.id, "start")
-    env.bl.transition(code.id, "done", "x;实测: n/a — 测试里的假排期")       # the session wrote the DB directly and has not really pushed
+    env.bl.transition(code.id, "done", "x;实测: n/a — fake item inside a test")       # the session wrote the DB directly and has not really pushed
     D.park(D.Outcome(code.id, D.UNVERIFIED, "未在 origin:有提交没推到 origin/main"))
     d = env.dispatcher(FakeGit(), sids=SIDS)
     assert d.next_item() is None                                            # the code has not really landed; the ops item must not be dispatched
@@ -843,7 +887,7 @@ def test_dispatch_one_does_not_clear_park_marker_when_refusing_a_done_item(env):
     code = env.bl.add("change code", priority="P0", auto=True)
     ops = env.bl.add("change config", priority="P0", auto=True, depends_on=[code.id])
     env.bl.transition(code.id, "start")
-    env.bl.transition(code.id, "done", "x;实测: n/a — 测试里的假排期")       # the session wrote the DB directly and has not really pushed
+    env.bl.transition(code.id, "done", "x;实测: n/a — fake item inside a test")       # the session wrote the DB directly and has not really pushed
     D.park(D.Outcome(code.id, D.UNVERIFIED, "未在 origin:有提交没推到 origin/main"))
     d = env.dispatcher(FakeGit(), sids=SIDS)
     [out] = d.run(code.id)                     # named re-dispatch of itself (status=done, refused)
@@ -859,7 +903,7 @@ def test_dispatch_cli_unpark_clears_marker_after_manual_confirmation(env, monkey
     code = env.bl.add("change code", priority="P0", auto=True)
     ops = env.bl.add("change config", priority="P0", auto=True, depends_on=[code.id])
     env.bl.transition(code.id, "start")
-    env.bl.transition(code.id, "done", "x;实测: n/a — 测试里的假排期")
+    env.bl.transition(code.id, "done", "x;实测: n/a — fake item inside a test")
     D.park(D.Outcome(code.id, D.UNVERIFIED, "未在 origin:有提交没推到 origin/main"))
     assert env.dispatcher(FakeGit(), sids=SIDS).next_item() is None   # before clearing: the ops item must not be dispatched
     monkeypatch.setattr(B.C, "REPO_ROOT", env.root)
@@ -1028,7 +1072,7 @@ def test_status_reports_running_and_recent(env):
 
 
 def test_cli_start_requires_id_xor_queue(env, capsys, monkeypatch):
-    monkeypatch.setenv("GIDEON_HOST_ID", "server")
+    monkeypatch.setenv("GIDEON_HOST_ID", D.dispatch_host())
     # Fails if: start with neither an id nor --queue silently starts a background process
     assert DCLI.main(["dispatch", "start"]) == 2
     assert DCLI.main(["dispatch", "start", "bl-x", "--queue"]) == 2
@@ -1040,6 +1084,14 @@ def test_done_item_but_relay_not_done_is_unverified(env):
     env.set_plan(session=True, backlog="done", marker="blocked", item_file=item_file(env, it))
     [out] = env.dispatcher(FakeGit()).run(it.id)
     assert out.result == D.UNVERIFIED and "relay ended with reason" in out.detail
+
+
+def test_verify_no_code_marker_still_checks_unpushed(env):
+    # Red if: evidence says "no code commit" (bl-c35844e2) and dispatch close-out verification stops checking the worktree for unpushed commits
+    it = env.bl.add("x", auto=True)
+    env.bl.transition(it.id, "done", "no code commit;实测:really ran it once on the server;知识: 无新知识 — fake item inside a test")
+    v = env.dispatcher(FakeGit(ahead=["1"])).verify(it.id, env.root)
+    assert D.NOT_PUSHED in [p.kind for p in v.problems] and v.result == D.UNVERIFIED
 
 
 def test_verify_uses_landed_and_unknown_is_not_not_pushed(env):
@@ -1081,6 +1133,101 @@ def test_tree_problem_with_real_git(tmp_path):
     assert d.tree_problem(fetch=True).startswith("工作树不干净: M a.txt")
     sh("commit", "-q", "-am", "local", cwd=work)
     assert "有 1 个提交没推到 origin/main" == d.tree_problem(fetch=True)
+
+
+@pytest.mark.parametrize("mode", ["recover", "resolved_edits", "paused", "advanced", "ignored", "restarted"])
+def test_stalled_rebase_aborts_and_dispatches_again(env, tmp_path, monkeypatch, mode):
+    # Red if: a new UUID hides the same Python conflict, auto recovery doesn't read back the original commit, or an exception is treated as a human matter.
+    for key, value in {"GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.com",
+                       "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.com",
+                       "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}.items():
+        monkeypatch.setenv(key, value)
+
+    def git(root, *args, expected=0):
+        rc, output = D.default_git(root, *args)
+        assert rc == expected, output
+        return output
+
+    root = env.root
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(root, "init", "-b", "main")
+    git(root, "remote", "add", "origin", str(origin))
+    it = env.bl.add("replay conflict")
+    filename = Path("src/gideon/dev/relay.py")
+    (root / filename).parent.mkdir(parents=True)
+    (root / filename).write_text("value = 'base'\n")
+    (root / ".gitignore").write_text("/keep.local\n")
+    git(root, "add", ".")
+    git(root, "commit", "-m", "base")
+    wt = D.worktree_dir(it.id)
+    wt.parent.mkdir(parents=True)
+    git(root, "worktree", "add", "-b", D.branch_of(it.id), str(wt))
+    if mode == "advanced":
+        (wt / "earlier.txt").write_text("previous replay\n")
+        git(wt, "add", "earlier.txt")
+        git(wt, "commit", "-m", "previous")
+    (wt / filename).write_text("value = 'local'\n")
+    git(wt, "commit", "-am", "local")
+    if mode == "ignored":
+        (wt / "keep.local").write_text("tracked on the original branch\n")
+        git(wt, "add", "-f", "keep.local")
+        git(wt, "commit", "-m", "later")
+    old_head = git(wt, "rev-parse", "HEAD")
+    (root / filename).write_text("value = 'upstream'\n")
+    git(root, "commit", "-am", "upstream")
+    git(root, "push", "-u", "origin", "main")
+    git(wt, "rebase", "main", expected=1)
+    assert "<<<<<<<" in (wt / filename).read_text()
+    assert rebaserecovery.inspect(wt).original == old_head
+    if mode == "resolved_edits":
+        (wt / filename).write_text((wt / filename).read_text() + "# hand-resolved conflict edit\n")
+    if mode == "ignored":
+        (wt / "keep.local").write_text("untracked local work\n")
+
+    env.set_plan(session=True)
+    d = D.Dispatcher(root=root, config_dir=env.cfg, claude_bin=env.exe, new_session_id=lambda: SID, notify=True,
+                     relay_factory=lambda **kw: R.Relay(**kw, wallclock=lambda: R.time.time() + 3600, sleep=lambda _: None))
+    assert d.prepare_worktree(it.id) == (wt, "", False)
+    real_session = d._session
+    prompts = []
+
+    def replay(item, agent, *, wt, ops, extra, skip=frozenset()):
+        prompts.append(extra)
+        if len(prompts) == 1:
+            out = real_session(item, agent, wt=wt, ops=ops, extra=extra)
+            if mode == "paused":
+                B.Backlog(wt).transition(it.id, "block", "paused by a person")
+            if mode == "restarted":
+                git(wt, "rebase", "--abort")
+                git(wt, "rebase", "main", expected=1)
+            return out
+        assert git(wt, "branch", "--show-current") == D.branch_of(it.id)
+        assert git(wt, "rev-parse", "HEAD") == old_head
+        assert git(wt, "status", "--porcelain") == ""
+        assert rebaserecovery.inspect(wt) is None
+        return D.Outcome(it.id, D.VERIFIED, "re-dispatch read-back passed")
+
+    monkeypatch.setattr(d, "_session", replay)
+    out = d._dispatch(it, D.AGENT, wt=wt, ops=False)
+    assert len(env.calls()) == 3
+    if mode == "recover":
+        assert out.result == D.VERIFIED
+        assert len(prompts) == 2 and "was aborted" in prompts[1]
+    else:
+        assert out.result == D.BLOCKED and len(prompts) == 1
+        assert git(wt, "branch", "--show-current") == ""
+        assert "<<<<<<<" in (wt / filename).read_text()
+        if mode == "resolved_edits":
+            assert "# hand-resolved conflict edit" in (wt / filename).read_text()
+        if mode == "paused":
+            assert B.Backlog(wt).get(it.id).status == "blocked"
+        if mode == "ignored":
+            assert (wt / "keep.local").read_text() == "untracked local work\n"
+        if mode == "advanced":
+            assert (wt / "earlier.txt").read_text() == "previous replay\n"
+    assert not env.pushed
+    assert (root / filename).read_text() == "value = 'upstream'\n"
 
 
 def test_end_to_end_with_real_git_worktree(env, tmp_path, monkeypatch):
@@ -1171,11 +1318,11 @@ def test_verify_requires_knowledge_receipt(env):
     it = env.bl.add("x", auto=True)
     f = env.root / B.DIR / f"{it.id}.toml"
     f.write_text(f.read_text().replace('status = "open"', 'status = "done"')
-                 .replace('evidence = ""', 'evidence = "tests/test_x.py 绿;实测:dispatch 测试里跑过"'))
+                 .replace('evidence = ""', 'evidence = "tests/test_x.py green;实测:ran in the dispatch tests"'))
     v = env.dispatcher(FakeGit()).verify(it.id, env.root)
     assert v.result == D.UNVERIFIED and [p.kind for p in v.problems] == [D.NO_KNOWLEDGE] and v.repairable
     assert "缺知识回执" in v.detail
-    f.write_text(f.read_text().replace('实测:dispatch 测试里跑过', '实测:dispatch 测试里跑过;知识: 无新知识 — 测试夹具里的假会话没有可沉淀内容'))
+    f.write_text(f.read_text().replace('实测:ran in the dispatch tests', '实测:ran in the dispatch tests;知识: 无新知识 — the fake session in the test fixture has nothing to capture'))
     assert env.dispatcher(FakeGit()).verify(it.id, env.root).result == D.VERIFIED
 
 
@@ -1249,7 +1396,7 @@ def test_parked_visible_across_machines(env, monkeypatch, tmp_path):
     code = env.bl.add("change code", priority="P0", auto=True)
     ops = env.bl.add("change config", priority="P0", auto=True, depends_on=[code.id])
     env.bl.transition(code.id, "start")
-    env.bl.transition(code.id, "done", "x;实测: n/a — 测试里的假排期")
+    env.bl.transition(code.id, "done", "x;实测: n/a — fake item inside a test")
     state_a, state_b = D.state_dir(), tmp_path / "machine-b"
     D.park(D.Outcome(code.id, D.UNVERIFIED, "host A verification failed"))              # host A marks it
     assert code.id in shared.rows
@@ -1367,7 +1514,7 @@ def test_first_run_and_repair_resume_carry_effort_from_claude_dev_tier(env, monk
 def test_dev_session_model_reads_seed_tier_and_missing_tier_means_no_flag(monkeypatch, capsys):
     # Fails if: when the seed table lacks claude.dev / the tier is missing, dispatch raises and refuses (it should run without --model and warn)
     from gideon.agents import modeltiers as MT
-    assert MT.seed()["claude.dev"].model.startswith("claude-opus")
+    assert MT.seed()["claude.dev"].model == "claude-sonnet-5-6"    # code is written with sonnet 5.6
     assert D.dev_session_model() == MT.seed()["claude.dev"].model     # tests use store=file -> seed value
 
     def boom(b, p="default"):
@@ -1401,7 +1548,7 @@ def test_backlog_reopen_clears_park_local_and_shared_so_queue_picks_it(env, monk
     monkeypatch.setattr(D, "_shared", lambda: shared)
     it = env.bl.add("fixed once then reopened", priority="P0", auto=True)
     env.bl.transition(it.id, "start")
-    env.bl.transition(it.id, "done", "x;实测: n/a — 测试里的假排期")
+    env.bl.transition(it.id, "done", "x;实测: n/a — fake item inside a test")
     D.park(D.Outcome(it.id, D.UNVERIFIED, "verification failed"), seen=env.bl.get(it.id))
     assert it.id in shared.rows and it.id in D.parked_ids() and shared.rows[it.id]["gen"] == 0
     assert _reopen_cli(env, monkeypatch, it.id, "--text", "Alex says redo it") == 0
@@ -1459,7 +1606,7 @@ def test_dependents_still_held_by_any_mark_even_after_reopen(env, monkeypatch):
     seen = env.bl.get(up.id)                                                   # snapshot at session start (gen 0)
     env.bl.transition(up.id, "reopen", "human reopened while the session ran")
     env.bl.transition(up.id, "start")
-    env.bl.transition(up.id, "done", "x;实测: n/a — 测试里的假排期")           # the session then wrote done
+    env.bl.transition(up.id, "done", "x;实测: n/a — fake item inside a test")           # the session then wrote done
     D.park(D.Outcome(up.id, D.UNVERIFIED, "verification failed"), seen=seen)
     d = env.dispatcher(FakeGit(), sids=SIDS)
     assert d.next_item() is None and "not really done yet" in d._dep_problem([up.id])
@@ -1507,7 +1654,7 @@ def test_marks_read_before_and_after_items(env, monkeypatch):
     up = env.bl.add("upstream", priority="P0", auto=True)
     down = env.bl.add("downstream", priority="P0", auto=True, depends_on=[up.id])
     env.bl.transition(up.id, "start")
-    env.bl.transition(up.id, "done", "x;实测: n/a — 测试里的假排期")
+    env.bl.transition(up.id, "done", "x;实测: n/a — fake item inside a test")
     real = D.parked_marks
     for race in ("park_after_first_read", "clear_before_second_read"):
         D.unpark(up.id)
@@ -1651,7 +1798,7 @@ def test_dependents_held_by_any_mark_and_freed_only_by_confirmed_shared_removal(
     D.park(D.Outcome(up.id, D.UNVERIFIED, "host A failed"), seen=env.bl.get(up.id))
     env.bl.transition(up.id, "reopen", "host B reopened")
     env.bl.transition(up.id, "start")
-    env.bl.transition(up.id, "done", "x;实测: n/a — 会话写了 done,还没核验")
+    env.bl.transition(up.id, "done", "x;实测: n/a — session wrote done, not yet verified")
     d = env.dispatcher(FakeGit(), sids=SIDS)
     assert "not really done yet" in d._dep_problem([up.id]) and d.next_item() is None   # shared row still there: blocked (regardless of gen / status)
     shared.rows.clear()                                                        # host B verified and unparked (cannot delete A's local copy)
@@ -1772,3 +1919,16 @@ def test_done_summary_follows_latest_note_and_weak_readback(env, monkeypatch):
     body = env.pushed[0][1]
     assert "有人的屋" not in body and "只用 Echo" in body
     assert "调用成功,但没人确认听到" in body
+
+
+def test_no_readable_model_means_no_dev_session_instead_of_the_cli_default():
+    # Red if (bl-601105f9): a session starts even when the model can't be read (CLI uses its own default); check and start each read once (a read failing in between slips through)
+    from types import SimpleNamespace
+    reads = []
+    fake = SimpleNamespace(codex_tier=lambda: ("", ""), agy_tier=lambda: ("", ""),
+                           dev_tier=lambda: reads.append(1) or ("some-model", "high"))
+    tiers: dict = {}
+    for engine in (D.DE.CODEX, D.DE.AGY):
+        assert "cannot read the model" in D.Dispatcher._model_problem(fake, engine, tiers)
+    assert D.Dispatcher._model_problem(fake, D.DE.CLAUDE, tiers) == "" == D.Dispatcher._model_problem(fake, D.DE.CLAUDE, tiers)
+    assert tiers[D.DE.CLAUDE] == ("some-model", "high") and len(reads) == 1

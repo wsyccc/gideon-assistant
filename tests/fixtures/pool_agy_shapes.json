@@ -1,0 +1,179 @@
+{
+ "report_failed_closed_agy": {
+  "env_file": "",
+  "rc": 0,
+  "result": {
+   "avoid": [],
+   "flow": "gideon-probe2-server",
+   "legs": [
+    {
+     "account": "agy:google",
+     "action": "none",
+     "at": 1797814356.294234,
+     "choice": {
+      "config_dir": ""
+     },
+     "env_file": "<ENV_FILE>",
+     "family": "agy",
+     "model": "gemini-4-neon",
+     "outcome": "failed",
+     "report": {},
+     "ticket": "66316cc4692a4ebc",
+     "tier": "subscription"
+    }
+   ],
+   "machine": "server",
+   "note": "",
+   "remote": true,
+   "status": "failed",
+   "waiting_for": ""
+  },
+  "stderr": "<STDERR scrubbed>"
+ },
+ "start_ticket_login_pool_host": {
+  "env_file": "<ENV_FILE>",
+  "rc": 0,
+  "remote": {
+   "env": {},
+   "env_file": "<ENV_FILE>",
+   "env_from_files": {},
+   "pool_host": true,
+   "usable_remotely": false,
+   "why": "the caller is on the pool host: the child reads the full env_file directly (0600, same user as the pool service; removed after 6 hours); unreadable = wrong machine given"
+  },
+  "result": {
+   "avoid": [],
+   "basis": "none",
+   "blind": false,
+   "calibration": "calibrated 2026-12-20 (registry fleet.machines.friday.calibration_dir)",
+   "carry": {},
+   "choice": {
+    "account": "agy:google",
+    "argv": [],
+    "blind": false,
+    "env": [
+     "GEMINI_API_KEY"
+    ],
+    "evidence": {},
+    "home": "",
+    "key_sha": "",
+    "kind": "choice",
+    "name": "google",
+    "promoted": false,
+    "skipped": {},
+    "tier": "subscription",
+    "why": "agy login (Gemini group quota not exhausted)"
+   },
+   "dur": null,
+   "effort": "high",
+   "env_file": "<ENV_FILE>",
+   "family": "agy",
+   "flow": "gideon-probe2-friday",
+   "id": "0ac8eeba11834b3c",
+   "index": 0,
+   "kind": "ticket",
+   "legs": [],
+   "machine": "friday",
+   "meter": "agy/subscription",
+   "model": "gemini-4-neon",
+   "need": {},
+   "note": "",
+   "probed": false,
+   "readings": {
+    "5h@gemini": {
+     "max": 100.0,
+     "resets_at": 1797826945.0,
+     "used": 6.88
+    },
+    "7d@gemini": {
+     "max": 100.0,
+     "resets_at": 1798324074.0,
+     "used": 4.59
+    }
+   },
+   "remote": false,
+   "skipped": {},
+   "start": 1797814352.7617831,
+   "status": "running",
+   "tier": "subscription",
+   "tokens": {},
+   "usd": null,
+   "waiting_for": "wait_report",
+   "why": "no history, cannot tell whether it is enough; margin (remaining − in flight) 93%"
+  },
+  "stderr": "<STDERR scrubbed>"
+ },
+ "start_ticket_login_remote": {
+  "env_file": "<ENV_FILE>",
+  "rc": 0,
+  "remote": {
+   "env": {
+    "GEMINI_API_KEY": ""
+   },
+   "env_from_files": {},
+   "usable_remotely": true,
+   "why": ""
+  },
+  "result": {
+   "avoid": [],
+   "basis": "none",
+   "blind": false,
+   "calibration": "calibrated 2026-12-20 (registry fleet.machines.friday.calibration_dir)",
+   "carry": {},
+   "choice": {
+    "account": "agy:google",
+    "argv": [],
+    "blind": false,
+    "env": [
+     "GEMINI_API_KEY"
+    ],
+    "evidence": {},
+    "home": "",
+    "key_sha": "",
+    "kind": "choice",
+    "name": "google",
+    "promoted": false,
+    "skipped": {},
+    "tier": "subscription",
+    "why": "agy login (Gemini group quota not exhausted)"
+   },
+   "dur": null,
+   "effort": "high",
+   "env_file": "<ENV_FILE>",
+   "family": "agy",
+   "flow": "gideon-probe2-server",
+   "id": "66316cc4692a4ebc",
+   "index": 0,
+   "kind": "ticket",
+   "legs": [],
+   "machine": "server",
+   "meter": "agy/subscription",
+   "model": "gemini-4-neon",
+   "need": {},
+   "note": "",
+   "probed": false,
+   "readings": {
+    "5h@gemini": {
+     "max": 100.0,
+     "resets_at": 1797826945.0,
+     "used": 6.88
+    },
+    "7d@gemini": {
+     "max": 100.0,
+     "resets_at": 1798324074.0,
+     "used": 4.57
+    }
+   },
+   "remote": true,
+   "skipped": {},
+   "start": 1797814354.556062,
+   "status": "running",
+   "tier": "subscription",
+   "tokens": {},
+   "usd": null,
+   "waiting_for": "wait_report",
+   "why": "no history, cannot tell whether it is enough; margin (remaining − in flight) 93%"
+  },
+  "stderr": "<STDERR scrubbed>"
+ }
+}

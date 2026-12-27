@@ -9,7 +9,7 @@
 
 The owner's question leaves the house in two places: web-search query terms / forum tags (`live._tokens` ->
 `web_query` / `terms`), and the question given to cloud models (`services/deals_kb/live.py::model_question`, which goes
-into Codex / Claude prompts via the runner). Both go through `live._scrub` first; family names are removed separately
+into the cloud-tier prompts via the runner). Both go through `live._scrub` first; family names are removed separately
 (`model_question` replaces them with "家人", family member). The bug this fixes: recognizing only runs of 4+ digits let SIN-style
 3-3-3 numbers, the first two groups of "(416) 555-1234", and full-width digits pass into model prompts unchanged.
 

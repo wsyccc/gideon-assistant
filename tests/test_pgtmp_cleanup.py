@@ -87,3 +87,21 @@ def test_kill_pid_refuses_group_pids(monkeypatch):
     pgtmp._kill_pid(0)
     pgtmp._kill_pid(1)
     assert calls == []
+
+
+def test_pg_env_sets_locale_when_missing(monkeypatch):
+    # Red if: PG starts without LC_ALL filled in — in a macOS headless session (no LANG / LC_ALL) the postmaster
+    # hits "became multithreaded during startup", FATAL, and every PG test errors; or an already set value is overwritten
+    assert pgtmp.pg_env({"PATH": "/bin"}) == {"PATH": "/bin", "LC_ALL": "C"}
+    assert pgtmp.pg_env({"LC_ALL": "en_US.UTF-8"})["LC_ALL"] == "en_US.UTF-8"
+    monkeypatch.delenv("LC_ALL", raising=False)
+    seen = []
+    monkeypatch.setattr(pgtmp.subprocess, "run", lambda argv, **kw: seen.append((Path(argv[0]).name, kw.get("env"))))
+    monkeypatch.setattr(pgtmp, "sweep_stale", lambda: [])
+    c = pgtmp.Cluster.__new__(pgtmp.Cluster)
+    c.bin, c.ctr, c.dir = Path("/x/bin"), "", ""
+    monkeypatch.setattr(c, "_guard", lambda: None)
+    monkeypatch.setattr(c, "sql", lambda *a: "")
+    c.start()
+    assert [n for n, _ in seen] == ["initdb", "pg_ctl"] and all(e and e["LC_ALL"] == "C" for _, e in seen)
+    os.rmdir(c.dir)

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""HA side: show "data from X · N min ago" on the quota dashboard. Run on the HA host with `sudo python3` (stdlib only).
+"""HA side: the studio "AI quota" cards. Run on the HA host with `sudo python3` (stdlib only).
 
-  rest-yaml  <ai_usage_rest.yaml>   add two text sensors after the Claude sensors, sensor.claude_usage_note /
-                                    sensor.claude_all_usage_note (reading /status claude.<account>.data_note); backs up first, idempotent;
-                                    re-reads and compares before replacing; if someone saved meanwhile, redo on the new copy
-  dashboard                         read mushroom-dashboard over the supervisor websocket -> patch the secondary of the 4 quota cards
-                                    (add a data-note line; after a window reset say "reset at …, no new data since") -> save -> read back
+  rest-yaml  <ai_usage_rest.yaml>   add sensors: two text sensors sensor.claude_usage_note / sensor.claude_all_usage_note
+                                    (claude.<account>.data_note) and sensor.ai_quota (attributes = quota.accounts from /status);
+                                    backs up first, idempotent; re-reads and compares before replacing; if someone saved meanwhile, redo on the new copy
+  dashboard                         read mushroom-dashboard over the supervisor websocket -> patch the 4 Claude quota cards,
+                                    add the Codex / agy cards under "AI 额度" -> save -> read back
 
-The note wording is decided in the exporter (data_note); this only places it on the cards. After changing REST run `ha core check` + `rest.reload` (see README).
+"How much is used / is there a 5-hour window" is decided in the exporter (same data the "Gideon models" panel reads); this only lays it out;
+"read N minutes ago" is computed live from read_at. After changing REST run `ha core check` + `rest.reload` (see README).
 The HA host has no aiohttp / websocket library, so below is a minimal websocket client (approach: knowledge/gideon-ha/ha-dashboard-host-card.md).
 """
 
@@ -18,7 +19,6 @@ import io
 import json
 import os
 import re
-import shutil
 import socket
 import stat
 import struct
@@ -28,54 +28,118 @@ import time
 
 DASHBOARD = "mushroom-dashboard"
 STORAGE = "/config/.storage/lovelace.mushroom_dashboard"   # backed up before saving
-# Idempotency marker already embedded in deployed dashboards: keep verbatim (the id inside is data).
-MARKER = "{# gideon:usage-note bl-8a06171b #}"
-NOTE_SENSORS = {"claude": "sensor.claude_usage_note", "claude_all": "sensor.claude_all_usage_note"}
-#: card entity -> (reset-time sensor, data-note sensor for that account)
+# Idempotency marker embedded in deployed dashboards: keep verbatim (the id inside is data).
+MARKER = "{# gideon:quota bl-48374d7d #}"
+QUOTA_SENSOR = "sensor.ai_quota"
+QUOTA_UNIQUE_ID = "ai_usage_quota"                          # its unique_id in the entity registry
+QUOTA_HEADING = "AI 额度"                                   # the studio section holding the quota cards (Chinese by design: HA UI)
+TEMPLATE_CARD = "custom:mushroom-template-card"
+#: Claude card entity (tap for history) -> (account in quota, window, icon colour when usage is low)
 CARDS = {
-    "sensor.claude_5_hour_usage": ("sensor.claude_5_hour_reset", NOTE_SENSORS["claude"]),
-    "sensor.claude_weekly_usage": ("sensor.claude_weekly_reset", NOTE_SENSORS["claude"]),
-    "sensor.claude_all_5_hour_usage": ("sensor.claude_all_5_hour_reset", NOTE_SENSORS["claude_all"]),
-    "sensor.claude_all_weekly_usage": ("sensor.claude_all_weekly_reset", NOTE_SENSORS["claude_all"]),
+    "sensor.claude_5_hour_usage": ("claude:claude", "5h", "green"),
+    "sensor.claude_weekly_usage": ("claude:claude", "7d", "green"),
+    "sensor.claude_all_5_hour_usage": ("claude:claude_all", "5h", "blue"),
+    "sensor.claude_all_weekly_usage": ("claude:claude_all", "7d", "blue"),
 }
+#: one card per provider family (accounts come and go with the pool, never hard-code cards per account): (family, card title)
+FAMILY_CARDS = (("codex", "Codex"), ("agy", "agy"))
+WANTED = set(CARDS) | {family for family, _ in FAMILY_CARDS}
 #: insert before this sensor; name quoted or not and any indentation are accepted (real HA file: 4 spaces unquoted; README example: 6 spaces quoted)
 REST_ANCHOR_RE = re.compile(r'^( *)- name: "?Claude Active Sessions"?[ \t]*$', re.M)
-#: (unique_id, name, account) -- each one checked separately; add only the missing ones
+
+
+def _note_lines(account: str) -> tuple:
+    return ('value_template: "{{ value_json.claude.' + account + '.data_note }}"', "icon: mdi:information-outline")
+
+
+#: (unique_id, name, body lines) -- each one checked separately; add only the missing ones
 REST_SENSORS = (
-    ("ai_usage_claude_note", "Claude Usage Note", "claude"),
-    ("ai_usage_claude_all_note", "Claude All Usage Note", "claude_all"),
+    ("ai_usage_claude_note", "Claude Usage Note", _note_lines("claude")),
+    ("ai_usage_claude_all_note", "Claude All Usage Note", _note_lines("claude_all")),
+    (QUOTA_UNIQUE_ID, "AI Quota", (
+        'value_template: "{{ \'error\' if value_json.quota.error else \'ok\' }}"',
+        'availability: "{{ value_json.quota is defined }}"',
+        'json_attributes_path: "$.quota"',
+        "json_attributes:",
+        "  - accounts",
+        "icon: mdi:robot")),
 )
 
 
-def rest_sensor_block(indent: str, unique_id: str, name: str, account: str) -> str:
+def rest_sensor_block(indent: str, unique_id: str, name: str, lines: tuple) -> str:
     inner = indent + "  "
-    return (indent + "- name: " + name + "\n"
-            + inner + "unique_id: " + unique_id + "\n"
-            + inner + 'value_template: "{{ value_json.claude.' + account + '.data_note }}"\n'
-            + inner + "icon: mdi:information-outline\n")
+    return indent + "- name: " + name + "\n" + "".join(
+        inner + line + "\n" for line in ("unique_id: " + unique_id, *lines))
 
 
-# Card template text below is shown to the family on the HA dashboard (Chinese by design).
-def secondary(usage: str, reset: str, note: str) -> str:
-    return (
-        MARKER + "\n"
-        "{% set usage = states('" + usage + "') %}\n"
-        "{% set reset = states('" + reset + "') %}\n"
-        "{% set bad = ['unknown', 'unavailable', 'none', ''] %}\n"
-        "{% if usage in bad %}\n"
-        "  {% if reset not in bad and as_timestamp(reset, 0) < as_timestamp(now()) %}\n"
-        "  已于 {{ as_timestamp(reset) | timestamp_custom('%m-%d %H:%M', true) }} 重置,之后还没有新数据\n"
-        "  {% else %}\n"
-        "  暂无额度数据\n"
-        "  {% endif %}\n"
-        "{% else %}\n"
-        "  已使用 {{ usage | float(0) | round(0) }}%\n"
-        "  {% if reset not in bad %}\n"
-        "  重置：{{ as_timestamp(reset) | timestamp_custom('%m-%d %H:%M', true) }}\n"
-        "  {% endif %}\n"
-        "{% endif %}\n"
-        "{{ states('" + note + "') }}"
-    )
+# Chinese by design: card template text is read by the family on the HA dashboard.
+#: "read N minutes ago" uses the same bands as the exporter's `age_text` / the panel's `core._age` (tests check); sep in line: newline on Claude cards, · on family cards
+MACROS = MARKER + """
+{%- macro age(t) -%}
+{%- set s = [as_timestamp(now()) - t, 0] | max -%}
+{%- if s < 120 -%}刚刚{%- elif s < 3600 -%}{{ (s // 60) | int }} 分钟前{%- elif s < 172800 -%}{{ (s // 3600) | int }} 小时前{%- else -%}{{ (s // 86400) | int }} 天前{%- endif -%}读的
+{%- endmacro -%}
+{%- macro line(w, sep) -%}
+{{- w['text'] -}}
+{%- if w['reset_at'] -%}{{ sep }}{{ '已于 ' if w['reset_at'] <= as_timestamp(now()) else '' }}{{ w['reset_at'] | timestamp_custom('%m-%d %H:%M', true) }} 重置{%- endif -%}
+{%- if w['read_at'] -%}{{ sep }}{{ age(w['read_at']) }}{%- endif -%}
+{%- endmacro -%}
+{%- set state = states('""" + QUOTA_SENSOR + """') -%}
+{%- set accounts = state_attr('""" + QUOTA_SENSOR + """', 'accounts') if state == 'ok' else {} -%}
+{%- set accounts = accounts or {} -%}
+"""
+UNREADABLE = ("{%- if state != 'ok' -%}"
+              "{{ '号池读不到额度' if state == 'error' else '读不到用量导出器' }}")
+
+
+def _window(account: str, window: str) -> str:
+    return ("{%- set a = accounts.get('" + account + "') -%}"
+            "{%- set w = (a['windows'] if a else []) | selectattr('key', 'eq', '" + window + "') | list -%}")
+
+
+def _color(low: str) -> str:
+    return ("{% if u < 0 %}grey{% elif u >= 90 %}red{% elif u >= 70 %}orange{% elif u >= 40 %}yellow"
+            "{% else %}" + low + "{% endif %}")
+
+
+def claude_card(entity: str) -> dict:
+    """The fields to change on a Claude card (title, icon, tap action untouched)."""
+    account, window, low = CARDS[entity]
+    return {
+        "secondary": MACROS + _window(account, window) + UNREADABLE
+        + "{%- elif not w -%}号池里没有这个号{%- else -%}{{ line(w[0], '\\n') }}{%- endif -%}",
+        "icon_color": MARKER + "{% set accounts = state_attr('" + QUOTA_SENSOR + "', 'accounts') or {} %}"
+        + _window(account, window)
+        + "{% set u = w[0]['used'] if w and w[0]['used'] is not none else -1 %}" + _color(low),
+        "multiline_secondary": True,
+    }
+
+
+def _family_rows(family: str) -> str:
+    return "accounts.values() | selectattr('family', 'eq', '" + family + "')"
+
+
+def _family_tag(family: str) -> str:
+    """Fixed marker of a family card (Jinja comment, not shown): cards are recognised by it, not by the hand-editable title / filter."""
+    return "{# gideon:quota-family " + family + " #}"
+
+
+def family_card(family: str, title: str) -> dict:
+    rows = _family_rows(family)
+    return {
+        "type": TEMPLATE_CARD, "entity": QUOTA_SENSOR, "primary": title,
+        "secondary": MACROS + _family_tag(family) + UNREADABLE + "{%- else -%}{%- set rows = " + rows + " | list -%}"
+        "{%- if not rows -%}号池里没有这一家的号{%- endif -%}"
+        "{%- for a in rows -%}{{ '\\n\\n' if not loop.first else '' }}{{ a['name'] }}"
+        "{%- for w in a['windows'] -%}{{ '\\n' }}{{ w['label'] }} {{ line(w, ' · ') }}"
+        "{%- else -%}{{ '\\n' }}还没有读数{%- endfor -%}"
+        "{%- endfor -%}{%- endif -%}",
+        "icon": "mdi:robot-outline",
+        "icon_color": MARKER + "{% set accounts = state_attr('" + QUOTA_SENSOR + "', 'accounts') or {} %}"
+        "{% set used = " + rows + " | map(attribute='windows') | sum(start=[]) | map(attribute='used')"
+        " | reject('none') | list %}{% set u = used | max if used else -1 %}" + _color("green"),
+        "multiline_secondary": True, "fill_container": True, "tap_action": {"action": "more-info"},
+    }
 
 
 def _cards(value):
@@ -88,26 +152,62 @@ def _cards(value):
             yield from _cards(child)
 
 
+def _apply(card: dict, want: dict) -> int:
+    if all(card.get(key) == value for key, value in want.items()):
+        return 0
+    card.update(want)
+    return 1
+
+
+def _is_quota_stack(card: dict) -> bool:
+    return card.get("type") == "vertical-stack" and any(
+        isinstance(c, dict) and c.get("type") == "heading" and c.get("heading") == QUOTA_HEADING
+        for c in card.get("cards") or [])
+
+
+def _is_family_card(card: dict, family: str) -> bool:
+    """Is this the family card this script installed: it must carry this script's marker (never overwrite hand-made cards), then the family marker (recognised and written back even if the bound entity was edited);
+    no family marker = installed by the previous version: entity must match and the filter identifies it (hand-edited quotes / spaces accepted); the family marker is written next time."""
+    if card.get("type") != TEMPLATE_CARD:
+        return False
+    text = str(card.get("secondary"))
+    if "gideon:quota bl-48374d7d" not in text:
+        return False
+    tag = re.search(r"gideon:quota-family\s+(\w+)", text)
+    if tag:
+        return tag.group(1) == family
+    return card.get("entity") == QUOTA_SENSOR and re.search(r"""selectattr\(\s*['"]family['"]\s*,\s*['"]eq['"]\s*,\s*['"]""" + family + r"""['"]""",
+                     text) is not None
+
+
 def patch_config(config: dict) -> tuple[set, int]:
-    """-> (quota-entity cards found, cards changed). Idempotent: cards already on the target template are left alone."""
+    """-> (cards found / installed, cards changed); complete = `WANTED`. Idempotent: cards already on the target template are left alone; family cards are recognised by marker, never appended twice."""
     found: set = set()
     changed = 0
     for card in _cards(config):
-        if card.get("type") != "custom:mushroom-template-card" or card.get("entity") not in CARDS:
+        if card.get("type") != TEMPLATE_CARD or card.get("entity") not in CARDS:
             continue
         found.add(card["entity"])
-        reset, note = CARDS[card["entity"]]
-        want = secondary(card["entity"], reset, note)
-        if card.get("secondary") != want or card.get("multiline_secondary") is not True:
-            card["secondary"] = want
-            card["multiline_secondary"] = True
+        changed += _apply(card, claude_card(card["entity"]))
+    stacks = [c for c in _cards(config) if _is_quota_stack(c)]
+    for family, title in FAMILY_CARDS:
+        want = family_card(family, title)
+        mine = [c for c in _cards(config) if _is_family_card(c, family)]   # search the whole dashboard: a moved card isn't appended again
+        if mine:
+            changed += sum(_apply(c, want) for c in mine)                  # copies are updated and read back together
+        elif len(stacks) == 1:                # none / several = layout changed, don't guess where to put it
+            stacks[0]["cards"].append(want)
             changed += 1
+        else:
+            continue
+        found.add(family)
     return found, changed
 
 
 def patch_rest_yaml(text: str) -> tuple[str, bool]:
     # Only uncommented lines count (only whitespace allowed before the content)
-    missing = [row for row in REST_SENSORS if not re.search(r"^[ \t]*unique_id: *" + row[0] + r"[ \t]*$", text, re.M)]
+    missing = [row for row in REST_SENSORS
+               if not re.search(r"""^[ \t]*unique_id: *(["']?)""" + row[0] + r"""\1[ \t]*(?:[ \t]#.*)?$""", text, re.M)]
     if not missing:
         return text, False
     anchors = list(REST_ANCHOR_RE.finditer(text))
@@ -199,10 +299,39 @@ def call(ws: WS, msg_id: int, **body) -> dict:
 SAVE_ATTEMPTS = 3
 
 
-def update_dashboard(ws: WS, token: str) -> dict:
-    """Read -> patch 4 quota cards -> re-read before saving; if it differs from the first read (someone saved another card in the UI meanwhile),
+def backup_storage(config: dict, path: str = STORAGE) -> str | None:
+    """Save a copy of the dashboard storage file's envelope + `config` (the version read from HA that is about to be replaced; disk may lag HA's memory)
+    (unique name, 0600); no such file = None, unreadable = raise (do not save). Restore = save the backup's `data.config` back via
+    lovelace/config/save; never overwrite .storage while HA is running."""
+    if not os.path.exists(path):
+        return None
+    doc = json.loads(read_snapshot(path)[1])
+    doc["data"]["config"] = config
+    return write_backup(path, json.dumps(doc, ensure_ascii=False, indent=2).encode())
+
+
+def check_quota_sensor(ws: WS, ids) -> None:
+    """Cards read `QUOTA_SENSOR` by entity id: if it is missing (renamed), someone else's (ours got a suffix), disabled or has no data now (REST config removed,
+    registry entry left; exporter unreadable), raise; never save cards that read no data."""
+    entry = call(ws, next(ids), type="config/entity_registry/get", entity_id=QUOTA_SENSOR)["result"]
+    if (not isinstance(entry, dict) or entry.get("unique_id") != QUOTA_UNIQUE_ID
+            or entry.get("platform") != "rest" or entry.get("disabled_by")):
+        raise RuntimeError("%s is not the enabled REST sensor %s — fix it in HA, nothing saved"
+                           % (QUOTA_SENSOR, QUOTA_UNIQUE_ID))
+    states = call(ws, next(ids), type="get_states")["result"]
+    live = next((s for s in states or [] if s.get("entity_id") == QUOTA_SENSOR), {})
+    state, accounts = live.get("state"), (live.get("attributes") or {}).get("accounts")
+    if state not in ("ok", "error") or not isinstance(accounts, dict):   # error = pool unreadable, the sensor itself is serving data
+        raise RuntimeError("%s has no data (state=%s, accounts=%s) — check the REST config / exporter, rerun later;"
+                           " nothing saved" % (QUOTA_SENSOR, state, type(accounts).__name__))
+
+
+def update_dashboard(ws: WS, token: str, backup=lambda config: None) -> dict:
+    """Read -> patch / add quota cards -> back up -> re-read before saving; if it differs from the first read (someone saved another card in the UI meanwhile),
     do not save; redo on the new copy (a whole-config save would silently overwrite their change) -> save -> read back. HA lovelace/config/save has no If-Match,
-    so the single round trip between "re-read -> save" can still collide; this is the narrowest window possible. The .storage copy (main) is backed up first.
+    so the single round trip between "re-read -> save" can still collide; this is the narrowest window possible, put nothing else in it. `backup(current)` is called before the re-read:
+    it saves only if the re-read still equals what we hold, so the last backup is the replaced version (including others' changes meanwhile); if it raises, nothing is saved.
+    First verifies `QUOTA_SENSOR` is our sensor (`check_quota_sensor`).
     Read-back equals what we saved -> `readback_matches_saved`; otherwise (someone saved after us) it is verified as long as the quota cards are still right."""
     if ws.recv().get("type") != "auth_required":
         raise RuntimeError("unexpected greeting")
@@ -215,15 +344,18 @@ def update_dashboard(ws: WS, token: str) -> dict:
         result = call(ws, next(ids), type="lovelace/config", url_path=DASHBOARD)["result"]
         return result if isinstance(result, dict) else {}
 
-    current, saved, found, changed = read(), None, set(), 0
+    check_quota_sensor(ws, ids)
+    current, saved, found, changed, kept = read(), None, set(), 0, None
     for _ in range(SAVE_ATTEMPTS):
         config = json.loads(json.dumps(current))
         found, changed = patch_config(config)
-        if found != set(CARDS):
+        if found != WANTED:
             raise RuntimeError("usage cards missing: %s — dashboard layout changed, fix by hand"
-                               % sorted(set(CARDS) - found))
+                               % sorted(WANTED - found))
         if not changed:
+            kept = None            # nothing to change this time: don't point at a snapshot left by an abandoned attempt
             break
+        kept = backup(current)
         latest = read()
         if latest != current:      # someone saved meanwhile: never overwrite with the old copy; redo on the new one
             current = latest
@@ -235,8 +367,14 @@ def update_dashboard(ws: WS, token: str) -> dict:
         raise RuntimeError("dashboard kept changing while patching (%d tries); nothing saved, rerun later" % SAVE_ATTEMPTS)
     readback = read()
     back_found, back_changed = patch_config(json.loads(json.dumps(readback)))
-    return {"found": len(found), "changed": changed if saved is not None else 0,
-            "verified": back_found == set(CARDS) and back_changed == 0,
+    verified = back_found == WANTED and back_changed == 0
+    if saved is not None:
+        try:
+            check_quota_sensor(ws, ids)        # sensor renamed / disabled while saving: cards saved but read nothing, don't report success
+        except RuntimeError:
+            verified = False
+    return {"found": len(found), "changed": changed if saved is not None else 0, "backup": kept,
+            "verified": verified,
             "readback_matches_saved": None if saved is None else readback == saved}
 
 
@@ -365,9 +503,7 @@ def main(argv: list[str]) -> int:
         return 0 if result["changed"] is False or result["verified"] else 1
     if argv == ["dashboard"]:
         token = open("/run/s6/container_environment/SUPERVISOR_TOKEN").read().strip()  # credgate: ok — the HA host's own supervisor token, read only on HA, never persisted or sent elsewhere (same as node/ha_*.py)
-        if os.path.exists(STORAGE):
-            shutil.copy2(STORAGE, STORAGE + ".bak_" + time.strftime("%Y%m%d_%H%M%S"))
-        result = update_dashboard(WS(), token)
+        result = update_dashboard(WS(), token, backup=backup_storage)
         print(json.dumps(result))
         return 0 if result["verified"] else 1
     print(__doc__)

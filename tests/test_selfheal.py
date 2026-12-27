@@ -131,9 +131,10 @@ def test_failed_push_is_flushed_on_next_tick(env, monkeypatch):
     monkeypatch.setattr(D.R, "push_passive", lambda t, b, category="x": "推送未成功")
     it, d, outs = _run_one(env, FakeGit(), [(D.BLOCKED, "block:要 Alex 拍板", ())])
     assert len(d.ledger().unsent_all()) == 1
+    d.backlog.transition(it.id, "start", "")                       # only still-stuck items are re-sent (backlog status checked first)
     sent = []
     monkeypatch.setattr(D.R, "push_passive", lambda t, b, category="x": sent.append(t) or "")
-    assert D.flush_unsent(d.ledger()) == 1 and sent[0].startswith(it.id)
+    assert D.flush_unsent(d.ledger(), d.backlog) == 1 and sent[0].startswith(it.id)
     assert d.ledger().unsent_all() == [] and d.ledger().get(SH.fault_id(it.id, SH.HUMAN, outs[0].detail))["reported"]
 
 

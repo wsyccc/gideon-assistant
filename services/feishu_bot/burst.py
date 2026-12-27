@@ -37,13 +37,19 @@ def merge_events(evs: list[dict]) -> dict:
     got = [e["recv_ts"] for e in evs if e.get("recv_ts") is not None]
     if got:                          # Batch takes the earliest receive time: if any message predates delivery, the new version counts as unseen.
         last["recv_ts"] = min(got)
+        last["last_recv_ts"] = max(got)   # time of this batch's last message: orders which thread / DM results go back to
     if len(evs) == 1:
         return last
-    # In groups each message has its own @-mentions (bot._handle requires every message to @Elsa for "addressed"; never look only at the last); mention_ids is the union.
+    # In groups each message has its own @-mentions (turnintake.observe requires every message to @Elsa for "addressed"; never look only at the last); mention_ids is the union.
     # Image-only batches must aggregate too: doing this after the image-only early return would judge the group only by the last image's @.
-    last["part_mention_ids"] = [list(e.get("mention_ids") or ()) for e in evs]
+    # File messages cannot carry an @: ⛔ let one make the @Elsa sentence in the same batch count as not addressed
+    said = [e for e in evs if e.get("msg_type") != "file" or str(e.get("text") or "").strip()] or evs
+    last["part_mention_ids"] = [list(e.get("mention_ids") or ()) for e in said]
     last["mention_ids"] = list(dict.fromkeys(i for p in last["part_mention_ids"] for i in p))
+    last["part_reply_to"] = [e.get("parent_id") or "" for e in evs]   # what each message replies to (deciding a conflict card in a group needs every one to reply to it)
     last["images"] = [x for e in evs for x in e.get("images") or ()]   # One-line resale: carry every message's photos in the batch (in order).
+    if any(e.get("files") for e in evs):
+        last["files"] = [x for e in evs for x in e.get("files") or ()]
     if not any(str(e.get("text") or "").strip() for e in evs):    # Images only: there is no text; never synthesize the "sent N messages" preamble as if it were text.
         last["parts"] = [e.get("text") or "" for e in evs]
         return last
@@ -144,6 +150,7 @@ class Burst:
         order = batch.pop("_private_order", None)
         sender = batch.get("sender")
         batch["seal_preview"] = lambda preview: self._seal(sc, guard, preview, sender=sender, order=order)
+        batch["busy"] = self.busy             # while processing, asks "is another thread still unfinished" (for send-mail confirmation)
         self._out[sc] = self._out.get(sc, 0) + 1
         self.submit(key, batch)
 
@@ -153,7 +160,10 @@ class Burst:
         with self._lock:
             return self._busy(thread)
 
-    def _busy(self, thread: str | None) -> bool:
+    def _busy(self, thread: str | tuple | None) -> bool:
+        if isinstance(thread, tuple):          # busy if either of the two threads is busy; group batch keys carry the speaker ("thread|person")
+            keys = {k for k in (*self._pending, *self._out) for t in thread if k == t or str(k).startswith(f"{t}|")}
+            return any(bool(self._pending.get(k)) or self._out.get(k, 0) > 0 for k in keys)
         if thread is None:
             return bool(self._pending) or any(self._out.values())
         return bool(self._pending.get(thread)) or self._out.get(thread, 0) > 0

@@ -6,7 +6,7 @@
 Requirements: a catalog "play topic → channel / merchant" (gift cards → Canadian Tire / Dollarama / Shoppers; MS (manufactured
 spending); retention; point transfers); methods distilled from many conversations (what, conditions, steps, risks, timestamped sources,
 first / last mention, latest feedback); scheduled review (dead / cut / bans → dead or lower credibility with evidence; silence → review);
-Elsa answers read-only behind the offer KB's output gate, stating dead methods plainly. Chain skips Qwen: Codex → Claude.
+Elsa answers read-only behind the offer KB's output gate and states dead methods plainly. Skips Qwen: Codex → agy → Claude.
 
 ## Methods vs offers
 
@@ -57,18 +57,19 @@ card to buy gift cards with at Canadian Tire for CT Money, calling for retention
 
 ## Distillation / query / output gate
 
-See `deals-methods-flow.md`: distillation from `deals_raw`, `deals.search` routing (lib = methods, 〔M<id>〕 refs), per-line gate rules.
+See `deals-methods-flow.md`: distillation from `deals_raw` (Codex → agy → Claude; code checks citations and verbatim quotes), `deals.search`
+routing (lib = methods, 〔M<id>〕 refs), per-line gate rules (working ones carry the conversation date, risky ones state the risk,
+dead ones are said plainly). The date of one method need appear only once in an answer; lines saying 「两天前 / 上星期」 (two
+days ago / last week) are still checked (`status_problem(dated=)`).
 
 ## Build vs reuse
 
-- Options: ① dump group chat / forum text into a vector store (LlamaIndex / Qdrant) for retrieval-augmented answers; ② hand-curated
-  Notion / Obsidian notes; ③ existing deals wikis (US-card forum highlights, Doctor of Credit's MS guides) as the KB; ④ in-house: NAS
-  PG tables + code-derived status from feedback + output gate.
-- Maintenance: ①③ cannot tell whether a play still works today (latest feedback / cut / bans) — the exact risk to guard against; ② manual.
-- License: LlamaIndex / Qdrant MIT / Apache-2.0; ③ is website content, cannot be copied wholesale.
-- Safety: ① a new always-on service holding chat content; ④ existing NAS PG, no new services.
-- Decision: in-house — status derived by code from latest feedback, dead ones said plainly, answers only from the KB; none of the
-  options do this. Reuses the offer KB's material numbering, checks and output gate.
+- Options: ① vector store over chat / forum text (LlamaIndex / Qdrant); ② hand-kept notes; ③ existing deals wikis as the KB;
+  ④ in-house: NAS PG + code-derived status + output gate.
+- Maintenance: ①③ cannot tell whether a play still works today, the very risk to guard against; ② manual.
+- License: MIT / Apache-2.0; ③ is website content that cannot be copied wholesale.
+- Safety: ① a new always-on service holding chat content; ④ no new services.
+- Decision: in-house; reuses the offer KB's material numbering, checks and output gate.
 
 ## Sources of truth and polling
 
@@ -86,8 +87,8 @@ See `deals-methods-flow.md`: distillation from `deals_raw`, `deals.search` routi
 ## What will change / when things break
 
 - New topics / channels: edit `config/deals_methods.toml` (committed); move entries before deleting a node.
-- New sources (WeChat groups / Zsxq / Xiaohongshu): each writes into `deals_raw`, method extraction follows automatically; WeChat text
-  still goes through `extract.redact_members` before the cloud.
+- New sources (WeChat groups / Zsxq / Xiaohongshu): each writes into `deals_raw`, method extraction follows automatically; WeChat group
+  members keep their real names, and `cloud_safe` still masks the text.
 - Wrong status: `methodctl.py show M3` for source conversations and history; add feedback manually via `methodctl.py add` (with source).
 - Tight quota: lower `[extract] max_per_run` (0 = off).
 - Unclear write = `UnknownWrite`, ⛔ rerun, `show` first. Schema changes go in a new migration (⛔ edit 0028).

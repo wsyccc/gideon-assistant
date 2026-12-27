@@ -37,6 +37,7 @@ class DbLockError(RuntimeError):
 
 HOLDER_SQL = (f"SELECT coalesce(string_agg(a.application_name, ','), '') FROM pg_locks l "
               f"JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.classid = 0 "
+              f"AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) "   # advisory locks are per database
               f"AND l.objid = {KEY} AND l.objsubid = 1 AND l.granted;")
 
 

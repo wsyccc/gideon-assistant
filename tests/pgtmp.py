@@ -46,11 +46,15 @@ from gideon.dev import backlogdb as BD
 
 NEEDED = ("initdb", "pg_ctl", "postgres", "psql")
 IMAGE = "postgres:17-alpine"
+#: Disk-write trimming for throwaway DBs: 1MB WAL segments (default 16MB, ~100MB of segment files per run) + no replication WAL + a small WAL cap (max 24MB)
+WAL_SEGSIZE_MB = 1
+LEAN_OPTS = "-c wal_level=minimal -c max_wal_senders=0 -c min_wal_size=8MB -c max_wal_size=24MB"
 ROLES_SQL = "CREATE ROLE gideon_admin LOGIN; CREATE ROLE gideon_rw LOGIN; CREATE ROLE gideon_ro LOGIN;"
 #: Install instructions given when a dev_clone machine (config/machines.toml) has no PG runtime; unregistered machines get the fallback hint.
 INSTALL_HINT = {
     "mac": "brew install postgresql@17 (or start Docker and pull postgres:17-alpine)",
     "rusty": "brew install postgresql@17 (or start Docker and pull postgres:17-alpine)",
+    "friday": "brew install postgresql@17 (the dispatch host / pre-push runs here, PG tests must really run)",
     "server": "with sudo: sudo apt install postgresql-16; without sudo (and not in the docker group, so no Docker either): "
               "build from source into ~/.local/opt/postgresql@16 (ready-made commands in this module's docstring, measured; "
               "no root, nothing under /usr — the deb binaries are built with --disable-rpath and a hard-coded /usr/share datadir, "
@@ -127,6 +131,23 @@ WATCHDOG = ('while kill -0 "$1" 2>/dev/null; do sleep 3; done; '
             '"$2" -D "$3/data" -m immediate stop >/dev/null 2>&1; rm -rf "$3"')
 
 
+def pg_env(base: dict | None = None) -> dict:
+    """Environment for starting PG: set LC_ALL=C if unset. On macOS a postmaster started without a locale becomes multithreaded and dies
+    ("postmaster became multithreaded during startup / Set the LC_ALL") — headless dispatch sessions have no
+    LANG / LC_ALL, so every PG test errors there."""
+    env = dict(os.environ if base is None else base)
+    if not env.get("LC_ALL"):
+        env["LC_ALL"] = "C"
+    return env
+
+
+def short_tmp(nested: int = 0) -> str | None:
+    """Parent dir for a cluster: None (the normal TMPDIR) if its unix socket path fits, else /tmp. The OS limit is 103 bytes on
+    macOS, and its default TMPDIR (/var/folders/…) plus the per-run dirs of pytest-xdist goes past that. nested = extra path bytes."""
+    room = len(os.fsencode(tempfile.gettempdir())) + nested + len("/gpgxxxxxxxx/.s.PGSQL.5432")
+    return None if room <= 100 else "/tmp"
+
+
 class Cluster:
     """One per session; psql_argv(user, db) gives the psql command prefix to connect (SQL via stdin, the same path as production)."""
 
@@ -140,13 +161,16 @@ class Cluster:
     def start(self) -> "Cluster":
         if self.bin is not None:
             sweep_stale()
-            self.dir = tempfile.mkdtemp(prefix="gpg")        # unix socket paths have a length limit; don't nest too deep
+            self.dir = tempfile.mkdtemp(prefix="gpg", dir=short_tmp())        # unix socket paths have a length limit; don't nest too deep
             self._guard()
             data = os.path.join(self.dir, "data")
+            env = pg_env()
             subprocess.run([str(self.bin / "initdb"), "-D", data, "-U", "postgres", "-A", "trust", "--no-sync",
-                            "-E", "UTF8", "--locale=C"], check=True, capture_output=True)
+                            "-E", "UTF8", "--locale=C", f"--wal-segsize={WAL_SEGSIZE_MB}"], check=True,
+                           capture_output=True, env=env)
             subprocess.run([str(self.bin / "pg_ctl"), "-D", data, "-w", "-l", os.path.join(self.dir, "log"),
-                            "-o", f"-k {self.dir} -c listen_addresses='' -F", "start"], check=True, capture_output=True)
+                            "-o", f"-k {self.dir} -c listen_addresses='' -F {LEAN_OPTS}", "start"], check=True,
+                           capture_output=True, env=env)
         else:
             self.ctr = "gideon-test-pg-" + secrets.token_hex(4)
             subprocess.run(["docker", "run", "-d", "--rm", "--name", self.ctr, "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
@@ -203,6 +227,13 @@ class Cluster:
 
     def sql(self, user: str, db: str, sql: str) -> str:
         return self.pg(user, db).run(sql)
+
+    def drop_db(self, name: str) -> None:
+        """Drop the DB after the test (FORCE kicks leftover connections); a failed drop does not fail the test — the whole cluster is removed at the end anyway."""
+        try:
+            self.sql("postgres", "postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE);")
+        except (BD.DbError, OSError, subprocess.SubprocessError):
+            pass
 
     def new_db(self) -> str:
         """New DB + schema gideon (owned by gideon_admin), same as created on the NAS by the owner."""

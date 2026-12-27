@@ -188,12 +188,37 @@ def _drop_lead_title(text: str) -> str:
     return text
 
 
+def system_card_paragraphs(text: str) -> list[str]:
+    """Purely explanatory system cards use the plain text component with visible bullet lists. Content needing rich-text syntax renders as usual."""
+    structure = "\n".join(match.group(2) if (match := _DETAIL.match(line)) else line
+                          for line in text.splitlines())
+    if (any(pattern.search(text) for pattern in (_BOLD, _ITALIC, _CODE_INLINE, _LINK))
+            or re.search(r"(?m)^\s*#|https?://|<[a-zA-Z]|:[A-Z][A-Z0-9_]*:", structure)
+            or any(b.kind in ("table", "code", "quote") for b in parse(structure))):
+        return []
+    return [p.strip() for p in re.split(r"\n[ \t]*\n", strip_md(text.replace("\r\n", "\n"))) if p.strip()]
+
+
 def build_card(text: str, style: str = "elsa") -> dict:
+    paragraphs = system_card_paragraphs(text) if style == "system" else []
+    if paragraphs:
+        elements = [{"tag": "div", "text": {"tag": "plain_text", "content": p}} for p in paragraphs]
+    else:
+        elements = _rich_card_elements(text)
+    return {"schema": "2.0", "config": {"wide_screen_mode": True},
+            "header": {"title": {"tag": "plain_text", "content": title_of(text, style)}, "template": tone_for(text, style)},
+            "body": {"elements": elements}}
+
+
+def _rich_card_elements(text: str) -> list[dict]:
     from .lark_cards import panel
+
     els: list[dict] = []
     for b in parse(_drop_lead_title(text)):
         if b.kind == "table":
-            head, body = b.rows[0], b.rows[1:]
+            body = b.rows[1:]
+            width = max(len(r) for r in b.rows)      # data rows wider than the header: pad the header with empty columns, ⛔ never drop extra cells
+            head = b.rows[0] + [""] * (width - len(b.rows[0]))
             cols = [{"name": f"c{n}", "display_name": h or " ", "data_type": "lark_md", "width": "auto"} for n, h in enumerate(head)]
             rows = [{f"c{n}": (r[n] if n < len(r) else "") for n in range(len(head))} for r in body]
             els.append({"tag": "table", "page_size": 10, "row_height": "auto", "header_style": {"bold": True},
@@ -206,9 +231,7 @@ def build_card(text: str, style: str = "elsa") -> dict:
             els.append({"tag": "markdown", "content": _md(b.text)})
     if not els:
         els.append({"tag": "markdown", "content": " "})
-    return {"schema": "2.0", "config": {"wide_screen_mode": True},
-            "header": {"title": {"tag": "plain_text", "content": title_of(text, style)}, "template": tone_for(text, style)},
-            "body": {"elements": els}}
+    return els
 
 
 def build_post(text: str, title: str = "") -> dict:

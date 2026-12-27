@@ -202,7 +202,7 @@ def test_budget_flags_oversize_capability_doc(eroot):
 def test_budget_flags_combined_overflow_even_when_each_within_own_cap(eroot):
     # Red when: neither exceeds its own cap but the combined "index + one capability" budget is exceeded and not caught
     (eroot / ".claude/agents/gideon-ha.md").write_text("x" * (EG.INDEX_MAX_BYTES - 500))
-    (eroot / "docs/features/fakeha.md").write_text(CARD + "x" * (EG.CAPABILITY_DOC_MAX_BYTES - 1500))
+    (eroot / "docs/features/fakeha.md").write_text(CARD + "x" * (EG.CAPABILITY_DOC_MAX_BYTES - 1200))
     n = (eroot / ".claude/agents/gideon-ha.md").stat().st_size
     cn = (eroot / "docs/features/fakeha.md").stat().st_size
     assert n <= EG.INDEX_MAX_BYTES and cn <= EG.CAPABILITY_DOC_MAX_BYTES and n + cn > EG.COMBINED_MAX_BYTES

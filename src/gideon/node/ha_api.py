@@ -16,7 +16,10 @@ from __future__ import annotations
 import base64
 import json
 import re
+import signal
+import socket
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,19 +30,69 @@ ENTITY_RE = re.compile(r"^[a-z_]+\.[a-z0-9_]+$")
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 
 
+TIMEOUT_S = 20          # per-request cap: HA usually takes about 8 s, 20 s = stuck, raising it doesn't help (retry once more instead)
+BUDGET_S = 50           # total budget of one get: the outer ssh (connectors/ha.py) kills the process at 60 s; 10 s left to return an error
+MAX_TRIES = 3           # up to 3 tries on 502/503/504; at most 1 more on timeout (timeouts below)
+
+
+class Wall(object):
+    """Wall-clock cap of one request: urlopen's timeout only limits each blocking step (connect / headers / each body chunk, 20 s each), which can add
+    up to far more; SIGALRM holds the whole request to `seconds` (TimeoutError). Off the main thread / without setitimer: not set (socket timeout only)."""
+
+    def __init__(self, seconds):
+        self.seconds, self.armed, self.old = seconds, False, None
+
+    def _fire(self, *_):
+        raise TimeoutError("request exceeded %s seconds" % self.seconds)
+
+    def __enter__(self):
+        if hasattr(signal, "setitimer"):
+            try:
+                self.old = signal.signal(signal.SIGALRM, self._fire)
+                signal.setitimer(signal.ITIMER_REAL, self.seconds)
+                self.armed = True
+            except ValueError:      # not on the main thread
+                self.armed = False
+        return self
+
+    def __exit__(self, *exc):
+        if self.armed:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, self.old)
+        return False
+
+
+def _is_timeout(e):
+    """Timeout: a read request got no answer (socket.timeout / TimeoutError, or those wrapped in URLError by urllib)."""
+    r = e.reason if isinstance(e, urllib.error.URLError) else e
+    return isinstance(r, (socket.timeout, TimeoutError))
+
+
 def get(path):
     with open(TOKEN_FILE) as fh:
         token = fh.read().strip()
     req = urllib.request.Request(BASE + path, headers={"Authorization": "Bearer " + token})
     last = None
-    for _ in range(3):              # HA occasionally returns 502 when busy (AGENT_NOTES §2); GET is safe to retry
+    t0 = time.monotonic()
+    timeouts = 0
+    for i in range(MAX_TRIES):      # HA occasionally returns 502 when busy (AGENT_NOTES §2) or read-times out; GET is safe to retry
+        if i and time.monotonic() - t0 + TIMEOUT_S > BUDGET_S:
+            break                   # another try would exceed the budget: don't let the outer ssh kill the process (then there's not even an error text)
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
-                return json.load(r)
+            with Wall(TIMEOUT_S):
+                with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
+                    return json.load(r)
         except urllib.error.HTTPError as e:
             last = e
             if e.code not in (502, 503, 504):
                 raise
+        except (socket.timeout, TimeoutError, urllib.error.URLError) as e:
+            if not _is_timeout(e):
+                raise
+            last = e
+            timeouts += 1
+            if timeouts > 1:        # only one extra try on timeout
+                break
     raise last
 
 

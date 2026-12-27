@@ -18,6 +18,14 @@ Clicks on conversations 5–8 in the list repeatedly left the URL on the previou
   (`old` earlier, or fewer than half a page = the whole conversation; the first screen holds only 20 messages). So one unopenable conversation stalling the whole-run ok_ts no longer causes a re-push of what was pushed here.
   New messages pushed from a preview only (no full text) go into `unpushed` and are not evidence. A message in the API that is not recalled but has no id (or message is null) = not fully read:
   no conv_ok, signature not recorded, whole-run ok_ts does not advance (same as shell).
+- **URL unchanged after a click**: before clicking, the conversation in the URL is noted (usually the one the panel auto-opened and this run did not click because its signature is known / "You:"),
+  and after reading the list that item is identified (`same_conv`: the preview without its "sender: " prefix starts the last message from its API; only without the API is the right-pane text compared, ≥12 chars;
+  ⛔ no whole-page substring, short / broadcast messages would match history; more than one match = unidentified).
+  Clicked another item and the URL still shows that one → treated as not opened (signature not recorded, counted `conv_unopened`); ⛔ never record its content under the target's new signature.
+  Clicked that very item / it can't be identified in the list (⛔ don't stall every item) → counted as opened. ⛔ "new requests after the click" is no proof of opening: the panel refreshes on its own.
+- **New responses are judged by when the request was sent**: `cdp.Page` records `req_at[requestId] = wallTime` on `Network.requestWillBeSent` (unaffected by the event cap),
+  `net_bodies` carry `sent`; before clicking, the page's `Date.now()` is read (same machine, same clock), and only conversation responses sent no earlier count as "arrived after opening".
+  ⛔ Don't count copies by when the body was fetched: an old request sent before the click but arriving after it would end the wait early and confirm the new signature from a stale snapshot (missed push). Responses without a captured send time fall back to counting (among themselves). Redirects keep only the first send time.
 - **Stuck-ok_ts alert**: no advance for more than `OK_STALE_S` (3 hours) -> system bot (`klasso.ops`) tells the owner once, with the last complete run time and where this run is stuck
   (cannot open / truncated / shell / API not read / not fully pushed). Keyed by stall start `ok_stale` (if there was never an ok_ts, from the first non-advancing run); it speaks again only after recovering and stalling again.
   "Sending" + title / body / request_id are persisted before pushing: if the process dies after pushing, the next run resends with the same id (the executor replays the receipt, no double push); an explicit failure uses a new id next time.

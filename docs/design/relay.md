@@ -35,8 +35,8 @@ When Claude Code hits a limit it appends a synthetic message to the session JSON
 
 Prefer `quotaLimits.resetsAt` (exact, from the server); otherwise parse the banner (no timezone → **local time**,
 not UTC); otherwise fall back to 30 minutes. **No requests are sent while waiting.** Logic in
-`src/gideon/dev/quota.py`; only the **last** transcript record counts, and only if it is the synthetic limit
-message -- discussing limits in the body never triggers it.
+not UTC); otherwise fall back to 30 minutes. **No requests are sent while waiting.** The logic lives in the account
+pool (see `pool-judge-transcript.md`); only the **last** transcript record counts, and only if it is the synthetic limit
 
 ## Behaviour
 
@@ -46,7 +46,7 @@ message -- discussing limits in the body never triggers it.
 | limited, reset already passed (first time) | resume immediately |
 | hit again after resuming, reset still not in the future | back off 5 / 15 / 45 / 135 min / 6 h; never hammer |
 | 529 / network or other transient error | wait 2 / 5 / 15 / 30 min, then resume |
-| Cloudflare 403 block page ("Attention Required! \| Cloudflare" / cf-ray; the CLI labels it authentication_failed) | transient (`quota.is_cloudflare`, checked before auth, same order as `agents.claude.classify_failure`): no cooldown, no switch; resume after 5 and 15 min; still blocked → block with `Q.CF_BLOCK_TAG` (fixed wording, never page text). Interrupted waits do not count; leaving the block resets the count. dispatch self-heal backs off / hands to the main session; the owner is not pushed |
+| Cloudflare 403 block page ("Attention Required! \| Cloudflare" / cf-ray; the CLI labels it authentication_failed) | transient (`quota.is_cloudflare`, a pool marker, checked before auth, same order as `agents.claude.classify_failure`): no cooldown, no switch; resume after 5 and 15 min; still blocked → block with `Q.CF_BLOCK_TAG` (fixed wording, never page text). Interrupted waits do not count; leaving the block resets the count. dispatch self-heal backs off / hands to the main session; the owner is not pushed |
 | auth failure | write a block marker and exit (waiting will not help) |
 | ended normally / stuck, with `--nudge-idle-min` | nudge after N idle minutes; if our own resume round ended without done → nudge again after 2 min |
 | new records appear while waiting (someone resumed by hand) | yield and go back to watching |
@@ -67,29 +67,29 @@ message -- discussing limits in the body never triggers it.
 
 ## Managed accounts (used by dispatch on the server)
 
-`Relay(auth=SessionAuth)`: before each resume, pick an account not cooling down (token via env
-`CLAUDE_CODE_OAUTH_TOKEN`); on a limit, cool the current account first; if another frees up sooner, switch and
-resume immediately (not counted as a repeat hit); if all are cooling, sleep until the earliest thaw. Auth failure
-re-reads the source of truth, then switches. No `auth` = legacy behaviour (the account logged in under
-`config_dir`). Details in `docs/design/dispatch-server.md`.
+`Relay(auth=SessionAuth)`: before each resume, get an account from a pool flow ticket (token via env). **On a limit relay no longer sleeps
+locally until resetsAt**: `_limited_via_pool` only reports it to the pool. A new ticket = resume at once (`pool_swap`); only on "all full" does it
+sleep until **the recovery time the pool gives** + 90 s; no account and no time = switch engine / block; pool unreachable = ask again in 5 minutes.
+Each limit is reported once. codex / agy still use the old path.
+
+`accounts_cooling.wait_reasons` records the reason per account. A ticket race gets one short wait and retry; any other `Wait(until=None)` records the
+reason and stops waiting. Resumes keep the session's ticket, settled as ok only when the session wraps up successfully.
 
 ## Codex sessions
 
 `Relay(codex=CodexSession, auth=CodexSessionAuth)`: the session file is the rollout under its CODEX_HOME; state comes
 from `codexdev.session_state` (same SessionState); resume is `codex exec resume <thread>` with the prompt on stdin;
 switching / cooldowns as above, `after_run` deletes auth.json; `before_run` renews dev credentials before each
-round. Started only by dispatch (manual `relay start` handles Claude only); see `docs/design/codex-dev.md`.
+round. Started only by dispatch; see `docs/design/codex-dev.md`. agy plugs in the same way, see `docs/design/agy-dev.md`.
 
 ## A broken account is not a stuck backlog item
 
 Rationale: an org-level restriction (`codex_byok_restricted_by_api_credit_promo`) once read as a permanent error
 parked a whole night's queue item by item instead of switching to the other Codex account.
 
-- **Single vocabulary** in `src/gideon/agents/acctfault.py`: quota first (`insufficient_quota` and others that reset
-  on schedule → limited), then auth (`token_revoked`, `codex_byok_restricted`, API Credits benefit, 401, exhausted
-  balance / hard billing cap (no scheduled reset, waiting only spins) → auth). `agents.codex.classify` (runner tier 2,
-  dispatch's first-round Codex account switch, `codexdev._classify` session state) all read it; oversized context
-  etc. remain FATAL.
+- **Single judge = the account pool's `classify_text`** (`acctfault.py` via `poolclient.judge_text`, no local word list): rate limit → limited;
+  auth / org restriction / no money → auth; overload is not the account's fault; pool unreachable = `unknown`: FATAL is retried as transient
+  (parked only after 4 failed judgements), no switching, ⛔ no fallback to a local word list (`pool-client.md`). Oversized context etc. remain FATAL.
 - **relay**: state is FATAL but the text carries these words → treat as AUTH / LIMITED (report `auth_failed` /
   `limited` to the account pool; switch and resume if another account exists). No other account → the blocked
   reason carries `ACCOUNT_TAG` and a structured `Relay.fault = {engine, account, kind, detail}` is kept; no usable
@@ -98,7 +98,9 @@ parked a whole night's queue item by item instead of switching to the other Code
   same-named subscription count separately). 3 switched resumes in a row without progress, stopped on an account fault → report the last
   account and keep `fault`; never record it as "no progress".
 - **dispatch side** (switch engine and redispatch, never park, circuit breaker): see `dispatch-selfheal.md`.
-- Locked by `tests/test_account_fault.py` (including the original error text and a replay of the failed night).
+- Locked by `tests/test_account_fault.py` (including the original error text and a replay of the failed night) and `tests/test_pool_judge.py`.
+- A local codex killed by SIGILL is not an account problem: `binary_fault` (kind=`broken`, ⛔ no cooldown / switch; if the wrap-up marker was
+  written before the crash, close out by it), see `codex-binary-guard.md`.
 
 ## Known limits
 
@@ -111,3 +113,5 @@ parked a whole night's queue item by item instead of switching to the other Code
   lock, then keep watching; `extra_env` passes the variable to resume children, while a plain watch's `child_env`
   drops an inherited one.
 - Without managed accounts (manual watches), waiting is the only option.
+
+Dispatch stop-loss: see [rebase recovery](hook-gate-errors.md).

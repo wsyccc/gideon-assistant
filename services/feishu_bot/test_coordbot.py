@@ -41,12 +41,6 @@ class CoordEx:
         return Outcome("succeeded", cap_id, "ok", receipt=SimpleNamespace(result=res))
 
 
-@pytest.fixture(autouse=True)
-def _isolated_state(tmp_path, monkeypatch):
-    """Queue order.txt / pause flag live in the state dir: services/ lacks tests/conftest isolation, so isolate here and never touch real dispatch state."""
-    monkeypatch.setenv("GIDEON_STATE_DIR", str(tmp_path / "gideon-state"))
-
-
 @pytest.fixture
 def env(tmp_path):
     bl = B.Backlog(tmp_path / "repo")
@@ -690,3 +684,26 @@ def test_redelivered_confirm_after_lost_reply_does_not_auto_retry_failed_step(en
     assert D.order_ids() == [ref.id]
     call("om_new")                                                          # Owner confirms again -> new id, real retry
     assert D.order_ids() == [ref.id, ins.id]
+
+
+def test_proposal_matching_its_own_queue_anchor_is_not_inserted_after_itself(env):
+    # Red if: the item dedupe recognises is exactly the one to "insert after" → the queue rejects and the plan can never finish confirming
+    old = env.bl.add("Klasso 去重键加版本", kind="bug", priority="P1", acceptance=["实测:x"])
+    D.set_order([old.id])
+    plan = AN.Plan("c", proposals=[AN.Proposal("Klasso 去重键加版本", ["实测:连抓两次只推一次"], "P1", "bug", f"after:{old.id}")])
+    say(env, "为啥排期 X", analyze=lambda *a, **k: plan)
+    r = say(env, "就这样派吧")
+    assert "位置不动" in r and D.order_ids() == [old.id] and CB._read(env.shared)["om_root"].get("plan") is None
+
+
+def test_replay_does_not_treat_an_unlanded_note_as_filed(env, monkeypatch):
+    # Red if: seeing the marker in the overlay view counts as created (not in the DB yet) → the plan content is lost outside the DB and the confirm state cleared
+    plan = AN.Plan("c", proposals=[AN.Proposal("插队的", ["实测:x"], "P1", "bug", "end")])
+    say(env, "为啥排期 X", analyze=lambda *a, **k: plan)
+    real = env.ex.execute
+    env.ex.execute = lambda cap, *a, **k: Outcome("failed", cap, "boom") if cap == "queue.add" else real(cap, *a, **k)
+    say(env, "就这样派吧")
+    env.ex.execute = real
+    monkeypatch.setattr(env.bl, "read_back", lambda i: None)
+    r = say(env, "就这样派吧")
+    assert "还没写进排期库" in r and D.order_ids() == [] and CB._read(env.shared)["om_root"].get("plan")

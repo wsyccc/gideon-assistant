@@ -68,19 +68,21 @@ def test_parse_duration_and_cron_period():
         H.parse_duration("0h")
     assert H.cron_period_sec("*/5 * * * *") == 300 and H.cron_period_sec("0 3 * * *") == 86400
     assert H.cron_period_sec("0 3 * * 1") is None
+    # staggered spelling: H/N = N minutes, H = hourly / daily, * = every minute; misread and the max_silence floor is validated wrongly
+    assert H.cron_period_sec("H/5 * * * *") == 300 and H.cron_period_sec("H * * * *") == 3600
+    assert H.cron_period_sec("H 4 * * *") == 86400 and H.cron_period_sec("* * * * *") == 60
 
 
 # ---------------- Stamp after the command ----------------
 
-def test_cron_line_stamps_exit_code_after_command():
-    # Red when: the cron line no longer stamps after the command, or chains it with `&&` (failed runs would not be recorded)
+def test_cron_line_stamps_exit_code_in_the_same_process():
+    # Red when: the cron line no longer stamps via cronrun (no health light), or spawns a separate `health stamp` process after the command again
     root = Path("/home/alex/Personal/Gideon")
     ln = D.cron_line(_sv(log="/var/log/n.log"), root)
-    cmd, _, tail = ln.partition("; ")
-    assert "x.py >> /var/log/n.log 2>&1" in cmd
-    assert tail.startswith(f"{root}/bin/gideon-dev health stamp photo-backup $?")
+    assert f"cd {root} && bin/gideon-python {D.CRONRUN} photo-backup -- bin/gideon-python x.py >> /var/log/n.log 2>&1" in ln
+    assert "health stamp" not in ln and "$?" not in ln
     assert ln.endswith("# gideon:photo-backup")
-    assert "health stamp" not in D.cron_line(_sv(kind="manual", success="none", success_note="x"), root)
+    assert D.CRONRUN not in D.cron_line(_sv(kind="manual", success="none", success_note="x"), root)
 
 
 def test_launchd_plist_stamps_exit_code():
@@ -253,7 +255,7 @@ def test_load_services_rejects_missing_declaration(tmp_path):
         if s.kind == "pm2":
             (tmp_path / s.script).parent.mkdir(parents=True, exist_ok=True)
             (tmp_path / s.script).write_text("")
-    with pytest.raises(C.ConfigError, match="logship-server: max_silence"):
+    with pytest.raises(C.ConfigError, match="procguard-server: max_silence"):
         D.load_services(tmp_path)
 
 

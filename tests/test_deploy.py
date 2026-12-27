@@ -77,8 +77,8 @@ def test_android_checkin_runs_on_server_with_local_time_tick():
     sv = {s.id: s for s in D.load_services(ROOT)}
     for sid in ("android-checkin-gate", "android-checkin-usbwatch"):
         assert sv[sid].host == "server" and sv[sid].kind == "cron"
-    assert sv["android-checkin-gate"].schedule == "*/10 * * * *"
-    assert sv["android-checkin-usbwatch"].schedule == "*/5 * * * *"
+    assert sv["android-checkin-gate"].schedule == "H/10 * * * *"           # minute staggered by deploy
+    assert sv["android-checkin-usbwatch"].schedule == "H/5 * * * *"
 
 
 def test_retire_residue_is_drift_and_apply_retires_it():
@@ -393,7 +393,7 @@ def test_reload_stale_requests_dispatch_reload_when_its_deps_changed(monkeypatch
 
 
 def test_reload_stale_ignores_dispatch_on_hosts_without_the_queue():
-    # rusty is retired (no services), and has no dispatch-queue — code changes must not involve dispatch
+    # rusty only has session archiving and autosync, no dispatch-queue — code changes must not involve dispatch
     assert D.reload_stale("rusty", ["src/gideon/dev/dispatch.py"], ROOT) == []
 
 
@@ -590,3 +590,22 @@ def test_container_service_must_be_on_ubuntu4(tmp_path):
     with pytest.raises(C.ConfigError, match="can only run on ubuntu4"):
         D.load_services(tmp_path)
     assert {s.id: s for s in D.load_services(ROOT)}["tesla-fleet-telemetry"].needs_container
+
+
+def test_mycity_registration_follows_login_cadence_and_round_heartbeat():
+    # Red if: the login hour / cadence in watch.py changes and the registered title does not follow (the silent-service alert text quotes it);
+    # or max_silence is scaled to the login cadence (it measures the exit0 of each 15-minute round; scaled = cron dead for days before an alert)
+    from gideon.dev import svchealth as H
+    from services.mycity import watch as W
+    sv = {s.id: s for s in D.load_services(ROOT)}["mycity-watch"]
+    every = "once a day" if W.LOGIN_DAYS == 1 else f"every {W.LOGIN_DAYS} days"
+    assert f"{every} from {W.LOGIN_HOUR}:00 local it logs in" in sv.title
+    assert sv.schedule == "H/15 * * * *" and H.parse_duration(sv.max_silence) <= 3 * 3600
+
+
+def test_session_archive_runs_where_personal_projects_are_developed():
+    # Red if: session archiving not registered on friday (three external repos developed there) / rusty (check-in project) → changing only the ownership rule has no effect
+    sv = D.load_services(ROOT)
+    hosts = sorted(s.host for s in sv if s.command == "bin/gideon-dev sessions sync" and s.kind == "launchd")
+    assert hosts == ["friday", "mac", "rusty"]
+    assert {"sessions-sync", "sessions-sync-friday", "sessions-sync-rusty"} <= {s.id for s in sv}

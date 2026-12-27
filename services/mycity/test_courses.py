@@ -31,7 +31,7 @@ def weekly(no, first, n, st, en, name, skip=(), **kw):
     return [item(no, d.isoformat(), st, en, name, **kw) for d in days if d.isoformat() not in skip]
 
 
-PHONICS = weekly("00569362", "2027-01-11", 9, "15:45", "16:30", "123, ABC'S - PHONICS AND MATH - PRESCHOOLERS", skip=("2027-02-15",))
+PHONICS = weekly("00100001", "2027-01-11", 9, "15:45", "16:30", "123, ABC'S - PHONICS AND MATH - PRESCHOOLERS", skip=("2027-02-15",))
 CANTO = weekly("00571659", "2027-01-09", 10, "14:30", "15:30", "CANTONESE FUN FOR PRESCHOOLERS - PRESCHOOLERS", skip=("2027-02-13",),
                venue="City Centre Community Centre", room="Multipurpose Room 3", addr="5900 Civic Blvd, Example City, V0X 1A1")
 OLD = weekly("00333922", "2024-10-26", 7, "09:15", "10:00", "BALLET - PRESCHOOLERS", venue="Eastside Community Centre", room="Studio")
@@ -44,8 +44,8 @@ def cur(items, today=TODAY):
 def test_parse_groups_sessions_and_drops_finished():
     # Regression: not merged by course number / finished courses (an old ballet class) still tracked / holiday week not detected
     c = cur(PHONICS + CANTO + OLD)
-    assert sorted(c) == ["00569362", "00571659"]
-    p = c["00569362"]
+    assert sorted(c) == ["00100001", "00571659"]
+    p = c["00100001"]
     assert (p.first, p.last, p.hours, p.weekdays) == ("2027-01-11", "2027-03-08", ("15:45", "16:30"), (0,))
     assert len(p.sessions) == 8 and K.skipped(p) == ["2027-02-15"]
     assert p.title == "Mia 123, ABC's - Phonics and Math"
@@ -64,7 +64,7 @@ def test_parse_rejects_unknown_shapes(bad):
 
 def test_snapshot_roundtrip():
     # Regression: snapshot stores too few fields, next diff reports everything as "venue / room changed"
-    p = cur(PHONICS)["00569362"]
+    p = cur(PHONICS)["00100001"]
     q = K.Course.from_snapshot(p.snapshot())
     assert (q.title, q.hours, q.place, q.dates(), K.sig(q)) == (p.title, p.hours, p.place, p.dates(), K.sig(p))
 
@@ -74,17 +74,17 @@ def test_changes_cover_each_kind():
     old = cur(PHONICS + CANTO)
     moved = [dict(i, StartTime="16:00", EndTime="16:45") for i in PHONICS]
     roomed = [dict(i, VenueDetails="Studio 2") for i in CANTO if i["ActivityDate"] != "2027-02-20"]
-    hip = weekly("00575554", "2027-01-12", 3, "16:00", "16:45", "HIP HOP - PRESCHOOLERS")
+    hip = weekly("00100002", "2027-01-12", 3, "16:00", "16:45", "HIP HOP - PRESCHOOLERS")
     new = cur(moved + roomed + hip)
     kinds = {(c.no, c.kind) for c in K.changes(old, new, TODAY)}
-    assert ("00569362", "time") in kinds and ("00571659", "room") in kinds and ("00571659", "dropped") in kinds
-    assert ("00575554", "new") in kinds
+    assert ("00100001", "time") in kinds and ("00571659", "room") in kinds and ("00571659", "dropped") in kinds
+    assert ("00100002", "new") in kinds
     gone = K.changes(old, cur(PHONICS), TODAY)
     assert [(c.no, c.kind) for c in gone] == [("00571659", "gone")]
     venue = cur([dict(i, VenueName="Northside Community Centre", VenueAddress="5151 Linden Ave") for i in PHONICS])
-    assert [c.kind for c in K.changes(old, venue, TODAY) if c.no == "00569362"] == ["venue"]
-    extra = cur(PHONICS + [item("00569362", "2027-03-15", "15:45", "16:30", PHONICS[0]["EventName"])])
-    assert [c.kind for c in K.changes({"00569362": old["00569362"]}, extra, TODAY)] == ["added"]
+    assert [c.kind for c in K.changes(old, venue, TODAY) if c.no == "00100001"] == ["venue"]
+    extra = cur(PHONICS + [item("00100001", "2027-03-15", "15:45", "16:30", PHONICS[0]["EventName"])])
+    assert [c.kind for c in K.changes({"00100001": old["00100001"]}, extra, TODAY)] == ["added"]
 
 
 def test_finished_course_leaving_is_not_a_cancel():
@@ -135,36 +135,36 @@ def where(o):
 
 def test_create_series_then_follow_until_settled():
     # Regression: series without UNTIL / wrong BYDAY / holiday week not cancelled / follow-up ids not content-derived / steps rescheduled every run after being recorded
-    p = cur(PHONICS)["00569362"]
+    p = cur(PHONICS)["00100001"]
     op = K.create_op(p, 0)
     c0 = op.params
-    assert op.cap == "calendar.create_recurring" and op.rid == f"myr-00569362-{K.sig(p)}-v0"
+    assert op.cap == "calendar.create_recurring" and op.rid == f"myr-00100001-{K.sig(p)}-v0"
     assert (c0["date"], c0["start"], c0["duration_min"], c0["rrule"], c0["until"]) == ("2027-01-11", "15:45", 45, "FREQ=WEEKLY;BYDAY=MO", "2027-03-08")
     assert "force_new" not in c0 and K.create_op(p, 0, force=True).params["force_new"] is True
     rec = rec_for(p)
     ops = K.follow_ops(p, rec, today=TODAY, fresh=True)
     assert [o.cap for o in ops] == ["calendar.update_event", "calendar.cancel_occurrence"]
     assert ops[1].params == {"uid": rec["uid"], "occurrence": "2027-02-15T15:45:00"}
-    assert "00569362" in ops[0].params["notes"] and "Annex" in ops[0].params["notes"]
+    assert "00100001" in ops[0].params["notes"] and "Annex" in ops[0].params["notes"]
     assert [o.rid for o in K.follow_ops(p, rec, today=TODAY, fresh=True)] == [o.rid for o in ops]
     assert K.follow_ops(p, apply(rec, ops), today=TODAY) == []
 
 
 def test_series_rid_changes_with_content_and_generation():
     # Regression: series id unchanged after time / venue / room change (no new series) / reverting reuses a deleted series id (executor replays the old receipt)
-    base = K.series_rid(cur(PHONICS)["00569362"])
+    base = K.series_rid(cur(PHONICS)["00100001"])
     for f in (lambda i: dict(i, StartTime="16:00"), lambda i: dict(i, VenueName="Other Hall"), lambda i: dict(i, VenueDetails="Gym")):
-        assert K.series_rid(cur([f(i) for i in PHONICS])["00569362"]) != base
-    assert K.series_rid(cur(PHONICS)["00569362"], 2) != base
-    assert K.SERIES_UID_RE.fullmatch(K.uid_of(base) + "-r1").group(1) == "00569362"
+        assert K.series_rid(cur([f(i) for i in PHONICS])["00100001"]) != base
+    assert K.series_rid(cur(PHONICS)["00100001"], 2) != base
+    assert K.SERIES_UID_RE.fullmatch(K.uid_of(base) + "-r1").group(1) == "00100001"
 
 
 def test_makeup_off_time_and_second_session_same_day():
     # Regression: a make-up Wednesday treated as regular (every Wednesday scheduled) / single re-time not applied / a second session that day merged into one instance (only one left)
     name = PHONICS[0]["EventName"]
-    items = PHONICS + [item("00569362", "2027-02-17", "15:45", "16:30", name), item("00569362", "2027-02-01", "17:00", "17:45", name)]
+    items = PHONICS + [item("00100001", "2027-02-17", "15:45", "16:30", name), item("00100001", "2027-02-01", "17:00", "17:45", name)]
     items = [dict(i, StartTime="17:00", EndTime="17:45") if i["ActivityDate"] == "2027-01-25" else i for i in items]
-    p = cur(items)["00569362"]
+    p = cur(items)["00100001"]
     assert p.weekdays == (0,)
     ops = K.follow_ops(p, rec_for(p), today=TODAY, fresh=True)
     got = [(o.cap, where(o)) for o in ops]
@@ -177,14 +177,14 @@ def test_makeup_off_time_and_second_session_same_day():
 def test_series_starts_on_first_regular_day():
     # Regression: an off-weekday make-up first session used as series start (capability rejects it against BYDAY, the whole course never reaches the calendar)
     name = PHONICS[0]["EventName"]
-    p = cur([item("00569362", "2027-01-06", "15:45", "16:30", name)] + PHONICS)["00569362"]
+    p = cur([item("00100001", "2027-01-06", "15:45", "16:30", name)] + PHONICS)["00100001"]
     assert K.create_op(p, 0).params["date"] == "2027-01-11"
     assert ("calendar.create_event", "2027-01-06") in [(o.cap, where(o)) for o in K.follow_ops(p, rec_for(p), today=TODAY, fresh=True)]
 
 
 def test_restored_session_and_moved_back():
     # Regression: a cancelled session that was restored not re-added / an overridden session back at the regular time not reverted
-    p = cur(PHONICS)["00569362"]
+    p = cur(PHONICS)["00100001"]
     rec = rec_for(p, notes=K._h(K.notes(p)), cancelled=["2027-01-18", "2027-02-15"],
                   over={"2027-01-25": ["17:00", "17:45", p.location]})
     got = {(o.cap, where(o)): o for o in K.follow_ops(p, rec, today=TODAY)}
@@ -195,12 +195,12 @@ def test_restored_session_and_moved_back():
 
 def test_back_and_forth_gets_new_request_ids():
     # Regression: 17->18->17->18 replays the first 18:00 receipt (calendar stuck at 17:00)
-    p = cur(PHONICS)["00569362"]
+    p = cur(PHONICS)["00100001"]
     rec = apply(rec_for(p), K.follow_ops(p, rec_for(p), today=TODAY, fresh=True))
     seen = []
     for hh in ("18", "15", "18"):
         q = cur([dict(i, StartTime=f"{hh}:{'00' if hh == '18' else '45'}", EndTime=f"{hh}:{'45' if hh == '18' else '30'}")
-                 if i["ActivityDate"] == "2027-01-25" else i for i in PHONICS])["00569362"]
+                 if i["ActivityDate"] == "2027-01-25" else i for i in PHONICS])["00100001"]
         ops = [o for o in K.follow_ops(q, rec, today=TODAY) if o.ident == "o20270125"]
         assert len(ops) == 1
         seen.append(ops[0].rid)
@@ -210,11 +210,11 @@ def test_back_and_forth_gets_new_request_ids():
 
 def test_makeup_dropped_is_deleted_and_past_dates_left_alone():
     # Regression: extra session left in the calendar after its make-up was cancelled / past days cancelled after the series is created
-    p = cur(PHONICS)["00569362"]
+    p = cur(PHONICS)["00100001"]
     rec = rec_for(p, notes=K._h(K.notes(p)), cancelled=["2027-02-15"], extra={"2027-02-17T15:45": "gideon-old-extra"})
     ops = K.follow_ops(p, rec, today=TODAY)
     assert [(o.cap, o.params) for o in ops] == [("calendar.delete_event", {"uid": "gideon-old-extra", "start": "2027-02-17T15:45:00"})]
-    mid = cur([i for i in PHONICS if i["ActivityDate"] != "2027-01-18"], date(2027, 1, 20))["00569362"]
+    mid = cur([i for i in PHONICS if i["ActivityDate"] != "2027-01-18"], date(2027, 1, 20))["00100001"]
     rec2 = rec_for(mid, notes=K._h(K.notes(mid)), cancelled=["2027-02-15"])
     assert "x20270118" not in {o.ident for o in K.follow_ops(mid, rec2, today=date(2027, 1, 20))}
     assert "x20270118" in {o.ident for o in K.follow_ops(mid, rec2, today=date(2027, 1, 20), fresh=True)}
@@ -222,7 +222,7 @@ def test_makeup_dropped_is_deleted_and_past_dates_left_alone():
 
 def test_covered_day_is_cancelled_not_recreated():
     # Regression: Alex added that session himself, yet the series shows another one that day (duplicate) / created separately again
-    p = cur(PHONICS)["00569362"]
+    p = cur(PHONICS)["00100001"]
     ops = K.follow_ops(p, rec_for(p, covered=["2027-01-11"]), today=TODAY, fresh=True)
     got = [(o.cap, where(o)) for o in ops]
     assert ("calendar.cancel_occurrence", "2027-01-11T15:45:00") in got
@@ -256,22 +256,22 @@ def test_blank_or_object_course_name_is_parse_error():
 def test_sig_changes_with_single_vs_series_and_series_start():
     # Regression: a single-session course gaining a second session that day / first regular session cancelled (make-up still first) keeps the signature -> calendar not updated
     name = PHONICS[0]["EventName"]
-    one = [item("00569362", "2027-01-11", "15:45", "16:30", name)]
-    two = one + [item("00569362", "2027-01-11", "17:00", "17:45", name)]
-    assert K.sig(cur(one)["00569362"]) != K.sig(cur(two)["00569362"])
-    mk = [item("00569362", "2027-01-06", "15:45", "16:30", name)]
-    a = cur(mk + PHONICS)["00569362"]
-    b = cur(mk + [i for i in PHONICS if i["ActivityDate"] != "2027-01-11"])["00569362"]
+    one = [item("00100001", "2027-01-11", "15:45", "16:30", name)]
+    two = one + [item("00100001", "2027-01-11", "17:00", "17:45", name)]
+    assert K.sig(cur(one)["00100001"]) != K.sig(cur(two)["00100001"])
+    mk = [item("00100001", "2027-01-06", "15:45", "16:30", name)]
+    a = cur(mk + PHONICS)["00100001"]
+    b = cur(mk + [i for i in PHONICS if i["ActivityDate"] != "2027-01-11"])["00100001"]
     assert (a.first, a.last) == (b.first, b.last) and K.sig(a) != K.sig(b)
 
 
 def test_makeup_end_or_place_change_updates_that_event():
     # Regression: extra session's end time / venue changed but treated as matched by day + start time only
     name = PHONICS[0]["EventName"]
-    p = cur(PHONICS + [item("00569362", "2027-02-17", "15:45", "16:30", name)])["00569362"]
+    p = cur(PHONICS + [item("00100001", "2027-02-17", "15:45", "16:30", name)])["00100001"]
     rec = apply(rec_for(p), K.follow_ops(p, rec_for(p), today=TODAY, fresh=True))
     assert K.follow_ops(p, rec, today=TODAY) == []
-    q = cur(PHONICS + [item("00569362", "2027-02-17", "15:45", "17:00", name, venue="Other Hall")])["00569362"]
+    q = cur(PHONICS + [item("00100001", "2027-02-17", "15:45", "17:00", name, venue="Other Hall")])["00100001"]
     [op] = K.follow_ops(q, rec, today=TODAY)
     assert op.cap == "calendar.update_event" and op.params["uid"] == rec["extra"]["2027-02-17T15:45"]
     assert op.params["require_single"] is True and op.params["end"] == "2027-02-17T17:00:00" and "Other Hall" in op.params["location"]
@@ -294,7 +294,7 @@ def test_time_checked_whole_and_conflicting_duplicates_order_free():
 def test_covered_by_alex_skips_exactly_the_session_he_added():
     # Regression: he added the earlier session that day, but the regular session was skipped (earlier duplicated, regular missing)
     name = PHONICS[0]["EventName"]
-    p = cur(PHONICS + [item("00569362", "2027-01-11", "13:00", "13:45", name)])["00569362"]
+    p = cur(PHONICS + [item("00100001", "2027-01-11", "13:00", "13:45", name)])["00100001"]
     got = [(o.cap, where(o), o.params.get("start")) for o in K.follow_ops(p, rec_for(p, covered=["2027-01-11T13:00"]), today=TODAY, fresh=True)]
     assert not [g for g in got if g[1] in ("2027-01-11", "2027-01-11T15:45:00")]
 
@@ -302,7 +302,7 @@ def test_covered_by_alex_skips_exactly_the_session_he_added():
 def test_covered_day_still_gets_second_session():
     # Regression: Alex added only the regular session that day, yet the second session that day was also treated as "already added"
     name = PHONICS[0]["EventName"]
-    p = cur(PHONICS + [item("00569362", "2027-01-11", "17:00", "17:45", name)])["00569362"]
+    p = cur(PHONICS + [item("00100001", "2027-01-11", "17:00", "17:45", name)])["00100001"]
     got = [(o.cap, where(o), o.params.get("start")) for o in K.follow_ops(p, rec_for(p, covered=["2027-01-11"]), today=TODAY, fresh=True)]
     assert ("calendar.create_event", "2027-01-11", "17:00") in got
     assert not [g for g in got if g[0] == "calendar.create_event" and g[2] == "15:45"]
@@ -314,9 +314,9 @@ def test_changes_look_only_at_sessions_ahead():
     today = date(2027, 2, 20)                              # 5 past sessions at 15:00, 3 upcoming at 15:45 (always so)
     old = cur(early, today)
     new = cur([i for i in early if i["ActivityDate"] >= "2027-02-20"], today)
-    assert old["00569362"].hours != new["00569362"].hours and [c.kind for c in K.changes(old, new, today)] == []
+    assert old["00100001"].hours != new["00100001"].hours and [c.kind for c in K.changes(old, new, today)] == []
     name = PHONICS[0]["EventName"]
-    more = cur(PHONICS + [item("00569362", "2027-02-01", "17:00", "17:45", name)])
+    more = cur(PHONICS + [item("00100001", "2027-02-01", "17:00", "17:45", name)])
     got = {c.kind: c.line for c in K.changes(cur(PHONICS), more, TODAY)}
     assert "2月1日 15:45–16:30 → 15:45–16:30、17:00–17:45" in got["moved"]
 
@@ -324,7 +324,7 @@ def test_changes_look_only_at_sessions_ahead():
 def test_two_family_members_on_one_course():
     # Regression: parent-and-child class with two family members on one course number -> title has only the first person
     both = PHONICS + [dict(i, ClientName="Alex Smith") for i in PHONICS]
-    p = cur(both)["00569362"]
+    p = cur(both)["00100001"]
     assert p.title == "Alex & Mia 123, ABC's - Phonics and Math" and len(p.sessions) == 8
 
 

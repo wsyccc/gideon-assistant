@@ -74,5 +74,6 @@ fail the whole lookup. Mail only catches `MAIL_ERRORS` (MailError / IMAP protoco
 ## Exit-gate material
 
 `prompt_block` / `check_reply` / `RETRY`: see `course-find-ops.md`.
+Read-only family member profile: MyCity snapshot filtered by registrant, no Gmail search (`family-readonly.md`).
 
 Wiring, options, source of truth, inference, fallback, future changes: see `course-find-ops.md` (split for the 8KB one-page limit).

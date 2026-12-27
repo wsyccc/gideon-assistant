@@ -20,7 +20,7 @@ involved only when it returns "needs a human".
 | On timeout, a sandbox extraction (`sandbox_operation.rb`) among this brew run's descendants has been alive >= `HANG_SECS` (5 min) | `needs_human` (hang): killtree <this brew's pid>, then hand to the owner's GUI terminal |
 | Other failures (rc != 0, formula not at target, network) | Report rc / log as-is; never suggest a GUI terminal |
 | Cross-major | Not upgraded without `allow_major=true` (design decision: minor auto, major asks the owner) |
-| Target or a dependency that would be upgraded / newly installed along is node / node@N / pm2 | Not upgraded; handed back to dev-harness (the pm2 daemon is shared; same criterion as `swscan_global.DEV_HARNESS_OWNED`) |
+| While dev-harness is awake, the target or a dependency upgraded / newly installed along is node / node@N / pm2 | Not upgraded; handed back to dev-harness (the pm2 daemon is shared). Once it is dormant this is allowed and judged by the other rows (node / pm2 ownership section of `host-upgrade-deps.md`) |
 | target given and installed >= target | `already`, untouched (often upgraded by another path before the task arrives) |
 | Target or an outdated dependency listed in `config/swscan.toml [[brew.busy]]` (colima / docker / tmux ...) is in use | Not upgraded; retry with a new request_id when idle |
 | An outdated dependency `brew upgrade` would pull along crosses a major / is pinned / formula older than installed / needs a source build (apt: `apt-get -s` shows other packages installed / upgraded / removed / configured) | Not upgraded (apt / source builds go to a human); `allow_major` only covers the target; dependencies judged by the in-use keg (`host-upgrade-deps.md`) |
@@ -55,15 +55,15 @@ Options A / B and the one-time command the owner runs: `docs/design/host-upgrade
 "needs a human (server sudo)" with the exact command. File present but the passwordless entry in `sudo -n -l` does not match (package added
 to the whitelist without reinstalling) -> also "needs a human"; the real upgrade sudo is never attempted.
 
-## Existing options considered
+## Off-the-shelf evaluation
 
 (1) Run by hand (every task stalls); (2) dev-harness's upgrade task flow (rules + asking the owner to run sudo; not a reusable executor);
 (3) unattended-upgrades (apt option A, host-upgrade-apt.md); (4) swscan's `swscan_brew.apply_brew` (batch state machine, wrong shape for
 per-package calls). All tools are upstream-maintained system tools (BSD-2 / GPL), no new dependencies, no ports or credentials.
-Decision: a thin custom layer reusing swscan's `swscan_brew.bkey / bmajor` and `[[brew.busy]]` for brew and dpkg's version comparison for
+Conclusion: build a thin custom layer reusing swscan's `swscan_brew.bkey / bmajor` and `[[brew.busy]]` for brew and dpkg's version comparison for
 apt; it only adds "run for real, decide human-or-not from real errors, read back". apt authorization uses option B (verbatim whitelist).
 
-## Sources of truth
+## Source of truth
 
 Installed versions: rusty `brew list --formula|--cask --versions`, server `dpkg-query -W`; versions to install: `brew outdated --json=v2`
 (after `brew update`) / the `apt-cache policy` Candidate. Needs-a-human criteria live only in `HUMAN_SIGNS`. If a future macOS / Homebrew

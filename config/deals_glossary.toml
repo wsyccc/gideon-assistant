@@ -1140,3 +1140,55 @@ example = "PoT 说这张卡年底有 boost"
 sources = ["https://frugalflyer.ca/glossary/"]
 first_seen = "2026-11-30"
 confirmed = "2026-11-30"
+
+# ---------------------------------------------------------------- ambiguous / typos (bl-1f669939)
+
+[[term]]
+term = "SB"
+aliases = ["Scotiabank", "Scotia", "丰业", "丰业银行"]
+meaning = "多义,按上下文选:加拿大语境(群里「sb One4all 礼品卡」「sb o4a 买 100 送」、Scene+ / 丰业活动)= Scotiabank 丰业银行;美国返利语境(买东西返 SB 点)才是 Swagbucks。判不准别硬选,标存疑"
+context = "加卡 / 微信群(Swagbucks 只在美国返利语境)"
+example = "这周 sb o4a 买 100 送,是 every100 吗"
+sources = ["https://www.scotiabank.com/ca/en/personal.html", "https://www.swagbucks.com/"]
+first_seen = "2026-12-20"
+confirmed = "2026-12-20"
+
+[[term]]
+term = "O4A"
+aliases = ["One4all", "One 4 all"]
+meaning = "One4all 礼品卡(加拿大的多商家通用礼品卡,常有「买 100 送 X」的银行 / 商家活动,跟 sb = Scotiabank 搭着出现)"
+context = "加卡 / 微信群"
+example = "sb o4a 买 100 送"
+sources = ["https://www.one4all.ca/"]
+first_seen = "2026-12-20"
+confirmed = "2026-12-20"
+
+[[term]]
+term = "ENC"
+aliases = ["ENC Mobile", "迎客移动"]
+meaning = "多义,按上下文选:手机卡 / 运营商语境(「手机卡选 enc」)= ENC Mobile 迎客移动(面向在美华人的预付费手机卡,无需 SSN);酒店 / 里程语境才可能是 Elite Night Credit 定级房晚,⛔ 手机卡语境别套这个"
+context = "美卡 / 星球 / 微信群"
+example = "手机卡选 enc 还是 mint"
+sources = ["https://www.dealmoon.com/en/plus-enjoy-20-visa-cashback-get-15-for-referrals-enc-mobile-back-to-school-season-unlimited-plans-as-low-as-14-99-month/5033830.html"]
+first_seen = "2026-12-20"
+confirmed = "2026-12-20"
+
+[[term]]
+term = "CP565"
+aliases = ["CP 565", "CP-565"]
+meaning = "IRS 的 CP565 通知函:ITIN 申请(W-7)批下来后寄的「已分配 ITIN」通知,不用回复;拿它能证明 ITIN 号码,开银行 / 券商户常被问到"
+context = "美卡 / 星球 / 微信群"
+example = "cp565 到了就能去开户了"
+sources = ["https://www.irs.gov/individuals/understanding-your-cp565-notice"]
+first_seen = "2026-12-20"
+confirmed = "2026-12-20"
+
+[[term]]
+term = "init"
+aliases = ["INIT"]
+meaning = "多半是 ITIN 打错了字母顺序(「init 就可以开美国老虎?」= 用 ITIN 能不能开美国老虎证券);真是别的意思的 init 按上下文判,判不准标存疑"
+context = "美卡 / 微信群"
+example = "init 就可以开美国老虎?"
+sources = ["https://www.irs.gov/individuals/individual-taxpayer-identification-number"]
+first_seen = "2026-12-20"
+confirmed = "2026-12-20"

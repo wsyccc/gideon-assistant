@@ -99,15 +99,17 @@ def test_design_docs_fit_one_page():
 
 
 def test_agents_gate_table_one_line_per_gate_with_card():
-    # Red when: the AGENTS.md hard-gate table puts detail back into the entry layer (multi-line / too long rows) or doesn't point to existing feature cards
+    # Red if: the AGENTS.md hard-gate table puts detail back into the entry layer (multi-line / too long rows) or points to a missing feature card
+    # (the table is generated from config/gates.toml; the last column is the card id = docs/features/<id>.md)
     text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
     sec = re.split(r"^## (?:硬闸|Hard gates).*$", text, maxsplit=1, flags=re.M)[1].split("\n## ", 1)[0]
     rows = [ln for ln in sec.splitlines() if ln.startswith("| ") and not ln.startswith(("| 闸", "| Gate", "| ---"))]
     assert len(rows) >= 8
     for ln in rows:
         assert len(ln) <= 160, f"hard-gate table row too long, move detail into the card: {ln}"
-        cards = re.findall(r"`(docs/features/[a-z0-9-]+\.md)`", ln)
-        assert cards and all((ROOT / c).exists() for c in cards), f"hard-gate table row doesn't point to an existing feature card: {ln}"
+        card = ln.rstrip(" |").rsplit("|", 1)[-1].strip()
+        assert re.fullmatch(r"[a-z0-9-]+", card) and (ROOT / "docs/features" / f"{card}.md").exists(), \
+            f"hard-gate table row doesn't point to an existing feature card: {ln}"
 
 
 # ---------- temp repo ----------
@@ -248,61 +250,101 @@ def test_post_edit_of_card_counts_as_read(repo, monkeypatch):
     assert hooks.pre_write("s1", [str(repo / "src/alpha/a.py")]) == (0, "")
 
 
-# ---------- open backlog items attached to a card are also required reading (require-backlog-read) ----------
-
-def test_required_for_includes_open_backlog_linked_to_card(repo_cfg):
-    # Red when: an open item attached to a card is missing from the required list; a closed item still occupies it
-    from gideon.dev import backlog as BL
-    repo = repo_cfg
-    bl = BL.Backlog(repo)
-    it = bl.add("leftover issue on the card", cards=["alpha"])
-    need = dict(RL.required_for(repo, RL.load_rules(repo), ["src/alpha/a.py"]))
-    cache = str(BL.DIR / f"{it.id}.toml")
-    assert cache in need and it.id in need[cache] and "alpha" in need[cache]
-    bl.transition(it.id, "done", "e;实测: n/a — fake backlog item in a test")
-    need2 = dict(RL.required_for(repo, RL.load_rules(repo), ["src/alpha/a.py"]))
-    assert cache not in need2                                   # once closed it is no longer required
-
-
-def test_required_for_backlog_entries_always_point_to_existing_files(repo_cfg):
-    # Red when: the backlog cache path emitted by required_for is built wrong (e.g. from the wrong field) — forcing Claude to read an unreadable file
-    from gideon.dev import backlog as BL
-    repo = repo_cfg
-    BL.Backlog(repo).add("placeholder", cards=["alpha"])
-    need = dict(RL.required_for(repo, RL.load_rules(repo), ["src/alpha/a.py"]))
-    backlog_entries = [f for f in need if f.startswith(str(BL.DIR) + "/")]
-    assert backlog_entries and all((repo / f).is_file() for f in backlog_entries)
-
-
-def test_write_gate_requires_open_backlog_linked_to_card(repo_cfg):
-    # Red when: the write gate doesn't require reading an open item attached to the card; reading rules and card but not the item still passes
-    from gideon.dev import backlog as BL
-    repo = repo_cfg
-    bl = BL.Backlog(repo)
-    it = bl.add("leftover issue on the card", cards=["alpha"])
+def test_post_edit_of_agents_and_rules_counts_as_read(repo, monkeypatch):
+    # red if: right after editing AGENTS.md / a rule file with the write tool, writing another file is blocked by the version just written (demands a re-read);
+    # ordinary docs (not in the required pack) shouldn't get a receipt on the side
     _read_rules_only(repo, "s1")
     RL.Receipts(repo, "s1").mark("docs/features/alpha.md")
-    rc, msg = hooks.pre_write("s1", [str(repo / "src/alpha/a.py")])
-    assert rc == 2 and it.id in msg and "planning/backlog" in msg
-    RL.Receipts(repo, "s1").mark(str(BL.DIR / f"{it.id}.toml"))
+    rule = repo / next(f for f, _ in RL.required_for(repo, RL.load_rules(repo), []) if f.startswith("rules/"))
+    for f in (repo / "AGENTS.md", rule):
+        for need, _ in RL.unread(repo, "s1", [str(f.relative_to(repo))]):
+            RL.Receipts(repo, "s1").mark(need)                      # required pack for editing it
+        assert hooks.pre_write("s1", [str(f)]) == (0, "")       # write tool's pre-write: that version was read before writing
+        f.write_text(f.read_text() + "\none change\n")
+        assert hooks.pre_write("s1", [str(repo / "src/alpha/a.py")])[0] == 2       # changed, not recorded → blocked (locks the premise)
+        _feed(monkeypatch, "post-edit", {"session_id": "s1", "tool_input": {"file_path": str(f)}})
+        assert hooks.pre_write("s1", [str(repo / "src/alpha/a.py")]) == (0, ""), f
+    design = repo / "docs/design/x.md"
+    _feed(monkeypatch, "post-edit", {"session_id": "s1", "tool_input": {"file_path": str(design)}})
+    assert not RL.Receipts(repo, "s1").has("docs/design/x.md")
+
+
+def test_post_edit_of_never_read_rule_is_not_a_receipt(repo, monkeypatch):
+    # red if: a rule file never read in full gets a free receipt after a partial edit with the write tool
+    rule = next(f for f, _ in RL.required_for(repo, RL.load_rules(repo), []) if f.startswith("rules/"))
+    _feed(monkeypatch, "post-edit", {"session_id": "s9", "tool_input": {"file_path": str(repo / rule)}})
+    assert not RL.Receipts(repo, "s9").has(rule)
+
+
+def test_post_edit_of_rule_changed_by_others_since_read_is_not_a_receipt(repo, monkeypatch):
+    # red if: after reading the old version and another session changing it, a partial edit yields a receipt for the whole file including their change
+    _read_rules_only(repo, "s1")
+    rule = repo / next(f for f, _ in RL.required_for(repo, RL.load_rules(repo), []) if f.startswith("rules/"))
+    rule.write_text(rule.read_text() + "\na line added by another session\n")
+    hooks.pre_write("s1", [str(rule)])                           # pre-write receipt is stale: no "read that version"
+    rule.write_text(rule.read_text() + "\na line changed by this session\n")
+    _feed(monkeypatch, "post-edit", {"session_id": "s1", "tool_input": {"file_path": str(rule)}})
+    assert not RL.Receipts(repo, "s1").has(str(rule.relative_to(repo)))
+
+
+def test_qwen_read_offset_one_is_not_full_read(repo, monkeypatch):
+    # red if: Qwen read_file's offset counts from 0, offset=1 skips the first line yet records a full receipt
+    _read_rules_only(repo, "s1")
+    card = repo / "docs/features/alpha.md"
+    _feed(monkeypatch, "post-read", {"session_id": "s1", "tool_input": {"absolute_path": str(card), "offset": 1}})
+    assert not RL.Receipts(repo, "s1").has("docs/features/alpha.md")
+    _feed(monkeypatch, "post-read", {"session_id": "s1", "tool_input": {"absolute_path": str(card), "offset": 0}})
+    assert RL.Receipts(repo, "s1").has("docs/features/alpha.md")
+
+
+
+def test_post_read_offset_one_without_limit_counts(repo, monkeypatch):
+    # red if: Read with offset=1 and no limit (= full read from the start) records no receipt and stays blocked; a mid-file start / with a limit records one
+    _read_rules_only(repo, "s1")
+    card = repo / "docs/features/alpha.md"
+    for ti in ({"offset": 5}, {"limit": 3}, {"offset": 1, "limit": 3}):
+        _feed(monkeypatch, "post-read", {"session_id": "s1", "tool_input": {"file_path": str(card), **ti}})
+        assert not RL.Receipts(repo, "s1").has("docs/features/alpha.md"), ti
+    _feed(monkeypatch, "post-read", {"session_id": "s1", "tool_input": {"file_path": str(card), "offset": 1}})
     assert hooks.pre_write("s1", [str(repo / "src/alpha/a.py")]) == (0, "")
-    bl.transition(it.id, "done", "e;实测: n/a — fake backlog item in a test")           # once closed, new sessions that never read it are no longer blocked
-    _read_rules_only(repo, "s2")
-    RL.Receipts(repo, "s2").mark("docs/features/alpha.md")
-    assert hooks.pre_write("s2", [str(repo / "src/alpha/a.py")]) == (0, "")
 
 
-def test_backlog_linked_items_not_counted_in_read_budget(repo_cfg):
-    # Red when: open items attached to a card count against the reading budget — item count / content changes all the time; the budget must not float with it
+# ---------- open backlog items on a card are ⛔ not required reading, only hinted ----------
+
+def test_required_for_excludes_open_backlog_linked_to_card(repo_cfg):
+    # red if: open items on a card get merged into the required list again (dozens per card: editing one rule file meant reading dozens of files)
+    from gideon.dev import backlog as BL
+    repo = repo_cfg
+    it = BL.Backlog(repo).add("leftover issue on the card", cards=["alpha"])
+    need = dict(RL.required_for(repo, RL.load_rules(repo), ["src/alpha/a.py"]))
+    assert "docs/features/alpha.md" in need                     # the card itself is still required
+    assert not any(f.startswith(str(BL.DIR) + "/") for f in need), need
+    assert it.id not in " ".join(need.values())
+
+
+def test_write_gate_does_not_require_open_backlog(repo_cfg):
+    # red if: rules and card read, an open item on the card unread, and the write gate still blocks
+    from gideon.dev import backlog as BL
+    repo = repo_cfg
+    BL.Backlog(repo).add("leftover issue on the card", cards=["alpha"])
+    _read_rules_only(repo, "s1")
+    RL.Receipts(repo, "s1").mark("docs/features/alpha.md")
+    assert hooks.pre_write("s1", [str(repo / "src/alpha/a.py")]) == (0, "")
+
+
+def test_render_pack_hints_open_backlog_without_bundling(repo_cfg):
+    # red if: the pack doesn't end with a hint of the card's open items (can't be found), or stuffs their full text into the pack; still hints after closing
     from gideon.dev import backlog as BL
     repo = repo_cfg
     bl = BL.Backlog(repo)
-    it = bl.add("placeholder big item", cards=["alpha"], notes="n" * 30000)
-    cache = repo / BL.DIR / f"{it.id}.toml"
-    assert cache.stat().st_size > F.load_budget(repo).max_bytes    # this one item alone blows the budget
-    assert F.over_budget(repo) == []                                # but over_budget doesn't count it
-    need = dict(RL.required_for(repo, RL.load_rules(repo), ["src/alpha/a.py"]))
-    assert str(BL.DIR / f"{it.id}.toml") in need                    # it is still in the write gate's required list
+    items = [bl.add(f"leftover {i}", cards=["alpha"], notes="n" * 5000) for i in range(RL.HINT_IDS + 1)]
+    text, files = F.render_pack(repo, ["src/alpha/a.py"])
+    ids = sorted(it.id for it in items)                  # hint lists the first HINT_IDS by cache file name (= id, random): ⛔ don't assert "the first created" is in it (flaky ~1/7)
+    assert f"alpha: {len(items)} (" in text and ids[0] in text and ids[-1] not in text and " …" in text
+    assert "n" * 5000 not in text and not any(f.startswith(str(BL.DIR)) for f in files)
+    for it in items:
+        bl.transition(it.id, "done", "e;实测: n/a — fake backlog item in a test")
+    assert RL.open_backlog_hint(repo, ["src/alpha/a.py"]) == ""
 
 
 def test_qwen_pre_gates_write_and_shell(repo, monkeypatch, capsys):
@@ -431,8 +473,9 @@ def test_commit_receipts(repo, monkeypatch):
     assert G.unread_cards(repo, [("M", "tests/test_a.py")], cards, "s1") == []
 
 
-def test_commit_gate_real_git_requires_card_receipt(repo, monkeypatch, tmp_path):
-    # End to end: in real git, stage card-governed code + test + design doc; no receipt -> rejected; after context records receipts -> allowed
+def test_commit_gate_real_git_card_receipt_is_hint_only(repo, monkeypatch, tmp_path, capsys):
+    # End to end: in real git, stage card-governed code + test + design doc; no receipt -> hint only, not blocked (receipts are checked only before writing);
+    # red if: the commit gate blocks on a missing receipt again, or gives no hint; still hints after the receipt is recorded
     git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@x", "-c", "core.hooksPath=/dev/null"]
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     subprocess.run([*git, "add", "-A"], check=True)
@@ -445,9 +488,11 @@ def test_commit_gate_real_git_requires_card_receipt(repo, monkeypatch, tmp_path)
     msg = tmp_path / "msg"
     msg.write_text("feat\n")
     monkeypatch.setenv("GIDEON_SESSION", "c1")
-    assert G.check(repo, msg) == 1
+    assert G.check(repo, msg) == 0
+    assert "docs/features/alpha.md" in capsys.readouterr().out
     RL.Receipts(repo, "c1").mark("docs/features/alpha.md")
     assert G.check(repo, msg) == 0
+    assert "no receipt" not in capsys.readouterr().out
 
 
 def test_commit_gate_real_git_blocks_capability_without_expert(repo_cfg, tmp_path, capsys):

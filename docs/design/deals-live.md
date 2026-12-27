@@ -24,11 +24,11 @@ Design decision: the KB is not the only answer - when it has nothing, search liv
 3. Dedup (`deals/live/<job id>.json`, decided under a file lock): same question = one `ask_words` set contains the other
    (mere overlap isn't: two different credits on the same card are two questions). A running search isn't restarted; a
    search whose DM was confirmed delivered is reused for 6 hours; an unconfirmed DM (unknown / pushed but not recorded) answers
-   "not confirmed sent" for 30 minutes; an incomplete search with no results can rerun after 10 minutes; a failed DM (dev
+   "not confirmed sent" (unknown: 30 minutes; pushed but not recorded: 60 minutes from the claim); an incomplete search with no results can rerun after 10 minutes (same when a "how do I do it" question got no summary because the model was briefly down); a failed DM (dev
    dry-run) doesn't count as searched.
 4. Start: `setsid -f bin/gideon-python services/deals_kb/live.py run --job <job id>` returns immediately (detached from the
    Feishu bot process). The job claims itself under the lock (`claim`, one process only); unclaimed after 90 s = interpreter
-   didn't start, restart on the next ask; re-checked under the lock before pushing (`begin_push`: still our claim, not over 15
+   didn't start, restart on the next ask; re-checked under the lock before pushing (`begin_push`: still our claim, not over 30
    minutes - otherwise a replacement may exist, so never push). Failure to start -> `error`, reported honestly; a broken
    state dir / lock error only warns and never fails the KB lookup.
 5. Reply (`gate.render`, copied by Elsa / used by the exit gate as fallback): empty KB -> "nothing recorded... searching live
@@ -44,20 +44,20 @@ Design decision: the KB is not the only answer - when it has nothing, search liv
    non-https posts and malformed links (only that one) dropped. Rank: merchant official site (domain = merchant.com / .ca, max
    2) -> group posts -> forum posts (more specific words in title -> in opening -> newer) -> other pages; at most 8; an item
    failing the plain-language gate is retried without its summary, else dropped. Connected sources failing / partly unread =
-   incomplete (skipped doesn't count); unexpected errors -> DM as "search failed" (never stuck in running).
+   incomplete (skipped doesn't count); unexpected errors -> DM as "search failed" (never stuck in running). The whole job is a LangGraph graph, see `deals-flow-graph.md`.
 7. DM (`notify.owner_push`, category deals, request_id = `deals-live-<job id>`): format, model summary and exit gate in
    `deals-answer.md`; passes the plain-language gate (links delivered verbatim, `deals-push.md`), no truncation, overflow
    continues in the thread; the body carries the search time (so the same result hours later isn't swallowed by the 24-hour
    same-content push dedup); "nothing found" / "failed" are DMed too. A push exception = unknown, never re-pushed.
+   A recorded `reply_to` (the thread the question was asked in) means reply in that thread instead of DM, see `reply-to-thread.md`.
 
 Source probing notes: `knowledge/gideon-deals/deals-live-search-sources-and-detach.md`.
 
 ## Not done yet
 
-- **Write-back to the KB**: summaries verified by code go in via `KB.put` (source marked "live search", never "verified"),
-  so the next ask is answered from the KB.
-- Group full-text search, forum full-text search and name-aware term extraction are done (`deals-live-search.md`); method KB
-  / deals mailbox / chat groups / RFD are connected (lookups in `services/deals_kb/live.py`, shared with buy planning).
+- **Write-back**: finished summaries go into the method KB (`deals-flow.md`); the offer-KB half is still open.
+- Source notes (the "searched / not checked" part of Elsa's reply) must not say 「有效 / 能用」 ("valid / works"): without an id the exit gate rejects it as urging action (the method KB writes "N matching plays").
+- Done: Zsxq in-site search / forum full-text search (`deals-live-search.md`); method KB / mailbox / chat groups / RFD connected.
 
 ## Build vs. buy
 
@@ -80,8 +80,8 @@ Source probing notes: `knowledge/gideon-deals/deals-live-search-sources-and-deta
 
 ## Agent fallback
 
-- This part calls no model: whether to search, what, filtering / ranking and the DM body are all code. Model summary is the
-  later step (runner, Codex -> Claude); all failing falls back to the leads DM.
+- This part calls no model: whether to search, what, filtering / ranking and the DM body are all code. The two model steps are in
+  `deals-flow.md`; all failing falls back to the leads DM.
 
 ## Change / failure handling
 

@@ -9,12 +9,14 @@ import ast
 import importlib.util
 import io
 import json
+import re
 import shlex
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SVC = ROOT / "services" / "ai_usage_exporter"
@@ -575,28 +577,51 @@ def cards(tmp_path, monkeypatch):
     return _load("ha_usage_cards", monkeypatch, tmp_path)
 
 
-def _dashboard():
+def _dashboard(heading="AI 额度"):
     def card(entity):
         return {"type": "custom:mushroom-template-card", "entity": entity, "primary": entity,
                 "secondary": "{% set usage = states('" + entity + "') %}\n暂无额度数据"}
     return {"views": [{"cards": [{"type": "vertical-stack", "cards": [
-        {"type": "horizontal-stack", "cards": [card("sensor.claude_5_hour_usage"), card("sensor.claude_weekly_usage")]},
-        {"type": "horizontal-stack", "cards": [card("sensor.claude_all_5_hour_usage"), card("sensor.claude_all_weekly_usage")]},
+        {"type": "heading", "heading": heading},
+        {"type": "grid", "cards": [card("sensor.claude_5_hour_usage"), card("sensor.claude_weekly_usage")]},
+        {"type": "grid", "cards": [card("sensor.claude_all_5_hour_usage"), card("sensor.claude_all_weekly_usage")]},
         {"type": "custom:mushroom-template-card", "entity": "sensor.ubuntu_cpu", "secondary": "keep"}]}]}]}
 
 
-def test_cards_get_note_line_per_account_and_idempotent(cards):
-    # Fails if: cards do not show the "from X · N min ago" line, the two accounts' notes are swapped, or a rerun edits again
+def test_cards_read_the_quota_sensor_and_families_are_added_once(cards):
+    # Red if: the two accounts / windows are swapped; a card computes usage itself or says "剩" (left); codex / agy cards are not added, or a rerun adds another
     config = _dashboard()
-    assert cards.patch_config(config) == (set(cards.CARDS), 4)
+    assert cards.patch_config(config) == (cards.WANTED, 6)
     stack = config["views"][0]["cards"][0]["cards"]
-    five, weekly = stack[0]["cards"]
-    all_five = stack[1]["cards"][0]
-    assert five["secondary"].endswith("{{ states('sensor.claude_usage_note') }}")
-    assert "sensor.claude_5_hour_reset" in five["secondary"] and "sensor.claude_weekly_reset" in weekly["secondary"]
-    assert all_five["secondary"].endswith("{{ states('sensor.claude_all_usage_note') }}")
-    assert "重置,之后还没有新数据" in five["secondary"] and stack[2]["secondary"] == "keep"
-    assert cards.patch_config(config) == (set(cards.CARDS), 0)
+    five, weekly = stack[1]["cards"]
+    all_weekly = stack[2]["cards"][1]
+    for card, account, window in ((five, "claude:claude", "5h"), (weekly, "claude:claude", "7d"),
+                                  (all_weekly, "claude:claude_all", "7d")):
+        for field in ("secondary", "icon_color"):
+            assert "accounts.get('" + account + "')" in card[field] and "'eq', '" + window + "'" in card[field]
+        assert card["multiline_secondary"] is True and "剩" not in card["secondary"]
+    assert stack[3]["secondary"] == "keep"
+    assert [(c["primary"], c["entity"]) for c in stack[4:]] == [("Codex", "sensor.ai_quota"), ("agy", "sensor.ai_quota")]
+    assert "'family', 'eq', 'codex'" in stack[4]["secondary"] and "'family', 'eq', 'agy'" in stack[5]["secondary"]
+    assert "还没有读数{%- endfor -%}" in stack[5]["secondary"]          # account present with no window: ⛔ not just a bare name
+    assert cards.patch_config(config) == (cards.WANTED, 0) and len(stack) == 6
+    stack[4]["primary"] = "my own title"
+    assert cards.patch_config(config) == (cards.WANTED, 1) and len(stack) == 6
+    assert cards.patch_config(_dashboard("Other section"))[0] == set(cards.CARDS)     # heading not found: ⛔ do not guess
+
+
+def test_card_templates_only_use_fields_the_exporter_sends(cards, tmp_path, monkeypatch):
+    # Red if: the exporter renames quota fields and the card still reads the old ones (silently blank in HA); read-time buckets disagree with age_text
+    ex = _load("exporter", monkeypatch, tmp_path)
+    row = {"account": "codex:a", "family": "codex", "windows": {"7d": {"used_pct": 1}}}
+    account = ex.quota_view({"accounts": [row]}, error=None, now=1.0)["accounts"]["codex:a"]
+    keys = set(account) | set(account["windows"][0])
+    templates = [cards.family_card("codex", "Codex")] + [cards.claude_card(e) for e in cards.CARDS]
+    text = "".join(c["secondary"] + c["icon_color"] for c in templates)
+    used = set(re.findall(r"\['(\w+)'\]", text)) | set(re.findall(r"selectattr\('(\w+)'", text))
+    assert used and used <= keys and {"text", "reset_at", "read_at", "used"} <= used
+    for edge in (120, 3600, 48 * 3600):
+        assert f"s < {edge}" in cards.MACROS and ex.age_text(edge - 1) != ex.age_text(edge)
 
 
 def test_rest_yaml_adds_note_sensors_once(cards):
@@ -607,6 +632,9 @@ def test_rest_yaml_adds_note_sensors_once(cards):
     assert changed and new.index("ai_usage_claude_note") < new.index("Claude Active Sessions")
     assert "    - name: Claude Usage Note\n      unique_id: ai_usage_claude_note\n" in new
     assert "value_json.claude.claude_all.data_note" in new
+    assert ('    - name: AI Quota\n      unique_id: ai_usage_quota\n' in new
+            and '      json_attributes_path: "$.quota"\n      json_attributes:\n        - accounts\n' in new)
+    assert yaml.safe_load(new)["sensor"][-2]["name"] == "AI Quota"
     assert cards.patch_rest_yaml(new) == (new, False)
     with pytest.raises(ValueError):
         cards.patch_rest_yaml("nothing here")
@@ -622,17 +650,37 @@ def test_rest_yaml_readme_style_anchor_and_partial_install(cards):
                           + '      - name: "Claude Active Sessions"')
     new, changed = cards.patch_rest_yaml(half)
     assert changed and new.count("ai_usage_claude_note") == 1 and new.count("ai_usage_claude_all_note") == 1
+    assert new.count("ai_usage_quota") == 1
+    # hand-edited with quotes / a trailing comment: ⛔ do not treat as absent and insert a second one with the same id
+    for written in ('unique_id: "ai_usage_quota"', "unique_id: 'ai_usage_quota'  # quota", "unique_id: ai_usage_quota # x"):
+        edited = new.replace("unique_id: ai_usage_quota", written)
+        assert cards.patch_rest_yaml(edited) == (edited, False), written
 
 
 class _FakeWS:
-    def __init__(self, replies):
-        self.replies, self.sent = list(replies), []
+    """The entity registry / state queries are answered from `entry` / `states` (entry=None = no such entity); others reply in order, id following the request."""
+
+    def __init__(self, replies, entry={"unique_id": "ai_usage_quota", "platform": "rest"},
+                 states=({"entity_id": "sensor.ai_quota", "state": "ok", "attributes": {"accounts": {}}},)):
+        self.replies, self.sent, self.entry, self.pending = list(replies), [], entry, None
+        self.states = list(states)
 
     def send(self, obj):
         self.sent.append(obj)
+        if "id" in obj:
+            self.pending = obj
 
     def recv(self):
-        return self.replies.pop(0)
+        if self.pending and self.pending["type"] == "config/entity_registry/get":
+            sent, self.pending = self.pending, None
+            if self.entry is None:
+                return {"id": sent["id"], "success": False, "error": {"code": "not_found"}}
+            return {"id": sent["id"], "success": True, "result": dict(self.entry, entity_id=sent["entity_id"])}
+        if self.pending and self.pending["type"] == "get_states":
+            sent, self.pending = self.pending, None
+            return {"id": sent["id"], "success": True, "result": self.states}
+        reply = self.replies.pop(0)
+        return dict(reply, id=self.pending["id"]) if "id" in reply else reply
 
 
 def test_update_dashboard_saves_then_reads_back(cards):
@@ -645,15 +693,25 @@ def test_update_dashboard_saves_then_reads_back(cards):
                   {"id": 2, "success": True, "result": config},
                   {"id": 3, "success": True, "result": None},
                   {"id": 4, "success": True, "result": patched}])
-    assert cards.update_dashboard(ws, "tok") == {"found": 4, "changed": 4, "verified": True, "readback_matches_saved": True}
-    assert [m.get("type") for m in ws.sent] == ["auth", "lovelace/config", "lovelace/config", "lovelace/config/save",
-                                                "lovelace/config"]
+    assert cards.update_dashboard(ws, "tok") == {"found": 6, "changed": 6, "verified": True,
+                                                 "readback_matches_saved": True, "backup": None}
+    assert [m.get("type") for m in ws.sent] == ["auth", "config/entity_registry/get", "get_states", "lovelace/config",
+                                                "lovelace/config", "lovelace/config/save", "lovelace/config",
+                                                "config/entity_registry/get", "get_states"]
+    ws = _FakeWS([{"type": "auth_required"}, {"type": "auth_ok"}, {"id": 1, "success": True, "result": config},
+                  {"id": 2, "success": True, "result": config}, {"id": 3, "success": True, "result": None},
+                  {"id": 4, "success": True, "result": patched}])
+
+    def renamed(config):
+        ws.entry = None                  # renamed during the save, after the initial check
+
+    assert cards.update_dashboard(ws, "tok", backup=renamed)["verified"] is False
     ws = _FakeWS([{"type": "auth_required"}, {"type": "auth_ok"}, {"id": 1, "success": True, "result": config},
                   {"id": 2, "success": True, "result": config}, {"id": 3, "success": True, "result": None},
                   {"id": 4, "success": True, "result": {"views": []}}])
     assert cards.update_dashboard(ws, "tok")["verified"] is False   # an empty read-back does not count as success
     dup = _dashboard()
-    dup["views"][0]["cards"][0]["cards"][1]["cards"][1]["entity"] = "sensor.claude_all_5_hour_usage"
+    dup["views"][0]["cards"][0]["cards"][2]["cards"][1]["entity"] = "sensor.claude_all_5_hour_usage"
     ws = _FakeWS([{"type": "auth_required"}, {"type": "auth_ok"}, {"id": 1, "success": True, "result": dup}])
     with pytest.raises(RuntimeError):   # duplicate among the 4 cards / claude_all_weekly missing: must not save
         cards.update_dashboard(ws, "tok")
@@ -662,6 +720,95 @@ def test_update_dashboard_saves_then_reads_back(cards):
     with pytest.raises(RuntimeError):
         cards.update_dashboard(ws, "tok")
     assert all(m.get("type") != "lovelace/config/save" for m in ws.sent)
+
+
+def test_family_cards_are_recognised_after_hand_edits_and_old_install(cards):
+    # Red if: after hand edits to filter quotes / spaces or a move out of the section, a rerun appends another; the previous install (no family tag) is not recognised; a user's own card is overwritten
+    config = _dashboard()
+    cards.patch_config(config)
+    stack = config["views"][0]["cards"][0]["cards"]
+    codex, agy = stack[4], stack[5]
+    codex["secondary"] = codex["secondary"].replace("'family', 'eq', 'codex'", '"family",  "eq",  "codex"')
+    agy["secondary"] = agy["secondary"].replace(cards._family_tag("agy"), "")          # as the previous install left it
+    own = {"type": cards.TEMPLATE_CARD, "entity": cards.QUOTA_SENSOR,
+           "secondary": "{{ accounts.values() | selectattr('family', 'eq', 'codex') | list | count }}"}
+    config["views"][0]["cards"].append({"type": "vertical-stack", "cards": [own, stack.pop(4)]})
+    before = dict(own)
+    codex["entity"] = "sensor.ubuntu_cpu"                       # only the bound entity changed: still recognised while the tag is there
+    assert cards.patch_config(config) == (cards.WANTED, 2)
+    assert codex["entity"] == cards.QUOTA_SENSOR
+    assert own == before
+    managed = [c for c in cards._cards(config) if c.get("entity") == cards.QUOTA_SENSOR and c is not own]
+    assert sorted(c["secondary"] for c in managed) == sorted(
+        cards.family_card(f, t)["secondary"] for f, t in cards.FAMILY_CARDS)
+    assert cards.patch_config(config) == (cards.WANTED, 0)
+    copy = dict(managed[0], secondary=managed[0]["secondary"] + " old")        # a copy that was not updated
+    stack.append(copy)
+    assert cards.patch_config(config) == (cards.WANTED, 1) and copy["secondary"] == managed[0]["secondary"]
+
+
+def test_dashboard_backup_holds_what_the_save_replaces(cards, tmp_path):
+    # Red if: another backup slips between the recheck read and the save (others' saves from then get overwritten); the backup is the stale on-disk version, not the one in HA
+    # about to be replaced; or the save goes ahead after a failed backup
+    old = _dashboard()
+    newer = _dashboard()
+    newer["title"] = "just saved by someone else"
+    patched = json.loads(json.dumps(newer))
+    cards.patch_config(patched)
+    storage = tmp_path / "lovelace.mushroom_dashboard"
+    storage.write_text(json.dumps({"version": 1, "key": "lovelace.mushroom_dashboard", "data": {"config": old}}),
+                       encoding="utf-8")                              # disk stays old (HA has not flushed)
+    ws = _FakeWS([{"type": "auth_required"}, {"type": "auth_ok"},
+                  {"id": 1, "success": True, "result": old},
+                  {"id": 2, "success": True, "result": newer},
+                  {"id": 3, "success": True, "result": newer},
+                  {"id": 4, "success": True, "result": None},
+                  {"id": 5, "success": True, "result": patched}])
+
+    def backup(config):
+        ws.sent.append({"type": "backup"})
+        return cards.backup_storage(config, str(storage))
+
+    result = cards.update_dashboard(ws, "tok", backup=backup)
+    assert [m["type"] for m in ws.sent if m["type"] in ("backup", "lovelace/config", "lovelace/config/save")][-4:] == [
+        "backup", "lovelace/config", "lovelace/config/save", "lovelace/config"]
+    assert json.loads(Path(result["backup"]).read_text(encoding="utf-8")) == {
+        "version": 1, "key": "lovelace.mushroom_dashboard", "data": {"config": newer}}   # same envelope, config is HA's version
+    assert cards.backup_storage(newer, str(tmp_path / "nope")) is None
+
+    ws = _FakeWS([{"type": "auth_required"}, {"type": "auth_ok"},
+                  {"id": 1, "success": True, "result": old}, {"id": 2, "success": True, "result": old}])
+
+    def broken(config):
+        raise OSError("disk full")
+
+    with pytest.raises(OSError):
+        cards.update_dashboard(ws, "tok", backup=broken)
+    assert all(m.get("type") != "lovelace/config/save" for m in ws.sent)
+
+
+@pytest.mark.parametrize("entry", [None, {"unique_id": "someone_elses", "platform": "rest"},
+                                   {"unique_id": "ai_usage_quota", "platform": "template"},
+                                   {"unique_id": "ai_usage_quota", "platform": "rest", "disabled_by": "user"}])
+def test_dashboard_refuses_when_the_quota_sensor_is_not_ours(cards, entry):
+    # Red if: the sensor was renamed / got a suffix (sensor.ai_quota missing or someone else's) and the card is saved, reads the wrong entity and still reports verified
+    ws = _FakeWS([{"type": "auth_required"}, {"type": "auth_ok"},
+                  {"id": 1, "success": True, "result": _dashboard()}], entry=entry)
+    with pytest.raises(RuntimeError, match="sensor.ai_quota|not_found"):
+        cards.update_dashboard(ws, "tok")
+    assert [m.get("type") for m in ws.sent] == ["auth", "config/entity_registry/get"]
+
+
+@pytest.mark.parametrize("states", [(), ({"entity_id": "sensor.ai_quota", "state": "unavailable",
+                                          "attributes": {"restored": True}},),
+                                    ({"entity_id": "sensor.ai_quota", "state": "ok", "attributes": {}},)])
+def test_dashboard_refuses_when_the_quota_sensor_has_no_data(cards, states):
+    # Red if: the REST config is gone but the registration remains (or the exporter is unreadable), and switching the card still reports verified
+    ws = _FakeWS([{"type": "auth_required"}, {"type": "auth_ok"},
+                  {"id": 1, "success": True, "result": _dashboard()}], states=states)
+    with pytest.raises(RuntimeError, match="no data"):
+        cards.update_dashboard(ws, "tok")
+    assert all(not str(m.get("type")).startswith("lovelace/") for m in ws.sent)
 
 
 def test_ws_frames_roundtrip_large_fragmented_and_ping(cards):
@@ -708,7 +855,7 @@ def test_rest_yaml_ignores_commented_sensor_and_cards_fix_multiline(cards):
     assert changed and "\n      unique_id: ai_usage_claude_note\n" in new
     config = _dashboard()
     cards.patch_config(config)
-    config["views"][0]["cards"][0]["cards"][0]["cards"][0]["multiline_secondary"] = False
+    config["views"][0]["cards"][0]["cards"][1]["cards"][0]["multiline_secondary"] = False
     assert cards.patch_config(config)[1] == 1
 
 
@@ -1225,10 +1372,15 @@ def test_update_dashboard_rereads_before_save_and_keeps_concurrent_edit(cards):
                   {"id": 5, "success": True, "result": want}])
     result = cards.update_dashboard(ws, "tok")
     [save] = [m for m in ws.sent if m.get("type") == "lovelace/config/save"]
-    assert save["config"] == want and save["id"] == 4                 # what is saved includes the other person's edit
-    assert result == {"found": 4, "changed": 4, "verified": True, "readback_matches_saved": True}
+    assert save["config"] == want and save["id"] == 6                 # what is saved includes the other person's change
+    assert result == {"found": 6, "changed": 6, "verified": True, "readback_matches_saved": True, "backup": None}
     ids = [m["id"] for m in ws.sent if "id" in m]
     assert ids == sorted(ids) and len(set(ids)) == len(ids)           # HA requires increasing ids
+    ws = _FakeWS([{"type": "auth_required"}, {"type": "auth_ok"},     # reread finds someone already installed it: nothing changed this time
+                  {"id": 1, "success": True, "result": first}, {"id": 2, "success": True, "result": want},
+                  {"id": 3, "success": True, "result": want}])
+    result = cards.update_dashboard(ws, "tok", backup=lambda config: "/x.bak")
+    assert result["changed"] == 0 and result["backup"] is None        # ⛔ do not point at the old snapshot of the abandoned attempt
     busy = [{"type": "auth_required"}, {"type": "auth_ok"}]
     for i in range(1, 1 + 2 * cards.SAVE_ATTEMPTS):                   # someone keeps editing: never save
         version = _dashboard()

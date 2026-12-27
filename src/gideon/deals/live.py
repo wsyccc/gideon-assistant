@@ -42,12 +42,13 @@ OWNER = "alex"  # recipient of result DMs (the deals category goes only to the o
 #: Only entry points where someone is asking start a live search: Elsa chat (feishu) and the local CLI (cli). Public MCP /
 #: HA / system bots that merely query the KB never do (a read capability's side effect = DMing the asker leads for their question).
 PRINCIPAL_KINDS = ("feishu", "cli")
-CLAIM_WAIT_S = 90  # started but unclaimed this long (interpreter / script failed; setsid still returns 0) = not started, may restart
-RUNNING_MAX_S = 15 * 60  # claimed but still running this long = job died (killed / host restart), may restart
-DONE_TTL_S = 6 * 3600  # searched and DM delivered: no new search for the same question within this
-UNSURE_TTL_S = 30 * 60  # DM outcome unknown (unknown / pushed but not recorded): no new search within this (never push again right away)
-FAILED_RETRY_S = 10 * 60  # all sources failed: may search again after this
-KEEP_S = 7 * 86400  # record retention (older ones are purged)
+CLAIM_WAIT_S = 90               # started but unclaimed this long (interpreter / script failed; setsid still returns 0) = not started, may restart
+RUNNING_MAX_S = 30 * 60         # claimed but still running this long = job died (killed / host restart), may restart;
+#                                 KB validity check + live search + summary each walk the four-tier model fallback; 15 minutes was too short for the last two tiers
+DONE_TTL_S = 6 * 3600           # searched and DM delivered: no new search for the same question within this
+UNSURE_TTL_S = 30 * 60          # DM outcome unknown (unknown / pushed but not recorded): no new search within this (never push again right away)
+FAILED_RETRY_S = 10 * 60        # all sources failed: may search again after this
+KEEP_S = 7 * 86400              # record retention (older ones are purged)
 QUERY_MAX = 200
 MAX_TERMS = 6
 JOB_RE = re.compile(r"[0-9a-f]{12}-\d{9,11}")
@@ -257,8 +258,59 @@ def search_table(path: Path | None = None) -> list[dict]:
         zh = [x.strip() for x in w.get("zh") or [] if isinstance(x, str) and len(x.strip()) >= 2 and _has_cjk(x)]
         en = [x.strip() for x in w.get("en") or [] if isinstance(x, str) and len(x.strip()) >= 3 and x.strip().isascii()]
         if zh or en:
-            out.append({"kind": "name" if w.get("kind") == "name" else "topic", "zh": zh, "en": en})
+            row = {"kind": "name" if w.get("kind") == "name" else "topic", "zh": zh, "en": en}
+            if isinstance(w.get("cat"), str) and w["cat"].strip():
+                row["cat"] = w["cat"].strip()
+            out.append(row)
     return out
+
+
+def imply_rules(path: Path | None = None) -> list[dict]:
+    """The word table's [[imply]] rules -> [{"cat", "with": [...], "add"}]; unreadable / malformed entries are skipped (only fewer implications)."""
+    try:
+        d = tomllib.loads(Path(path or SEARCH_TABLE).read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
+    out = []
+    rows = d.get("imply")
+    for r in rows if isinstance(rows, list) else []:      # valid TOML with wrong types (imply / with not a list) only means fewer implications, ⛔ no raising
+        if not isinstance(r, dict):
+            continue
+        cat, add = str(r.get("cat") or "").strip(), str(r.get("add") or "").strip()
+        w = r.get("with")
+        with_ = [x.strip() for x in (w if isinstance(w, list) else []) if isinstance(x, str) and len(x.strip()) >= 2]
+        if cat and add and with_:
+            out.append({"cat": cat, "with": with_, "add": add})
+    return out
+
+
+def _implied(query: str, out: list[dict], rows: list[dict], rules: list[dict]) -> list[dict]:
+    """Implied concept groups: the question has a recognized name of some class (cat), also mentions a word in `with`, and the point in `add` isn't recognized yet
+    -> add the topic row containing `add` (marked implied). ⛔ Don't build the group from `add` as written: spellings follow the word table (web / English posts need the English one)."""
+    got: list[dict] = []
+    for r in rules:
+        names = [x for row in rows if row.get("cat") == r["cat"] for x in row["zh"] + row["en"]]
+        if not any(x in g["zh"] or x in g["en"] for g in out for x in names):
+            continue
+        if not any((w in query) if _has_cjk(w) else _en_rx(w).search(query) for w in r["with"]):
+            continue
+        if any(r["add"] in g["zh"] for g in out + got):
+            continue
+        row = next((x for x in rows if x["kind"] == "topic" and r["add"] in x["zh"]), None)
+        if row is not None:
+            got.append({"kind": "topic", "zh": list(row["zh"]), "en": list(row["en"]), "implied": True})
+    return got
+
+
+def expand(query: str, cat: C.Catalog | None = None) -> str:
+    """Question + implied points (first Chinese spelling), for catalog location / method-library lookup (e.g. "how to get the airline credit out of the Biz Plat card" -> add "航空报销",
+    so the method library can locate the airline-credit category). Nothing implied / extraction error -> the original question."""
+    try:
+        gs = groups(query, cat or C.load())
+    except Exception:  # catalog / word table broken: only fewer implications, ⛔ never fail the KB lookup
+        return query
+    add = [g["zh"][0] for g in gs if g.get("implied") and g.get("zh") and g["zh"][0] not in query]
+    return f"{query} {' '.join(add)}" if add else query
 
 
 def _glossary() -> list:
@@ -274,7 +326,8 @@ def _en_rx(w: str) -> re.Pattern:
     return re.compile(r"(?i)(?<![A-Za-z0-9])" + re.escape(w) + r"(?![A-Za-z0-9])")
 
 
-def groups(query: str, cat: C.Catalog, *, table: list[dict] | None = None, glossary: list | None = None) -> list[dict]:
+def groups(query: str, cat: C.Catalog, *, table: list[dict] | None = None, glossary: list | None = None,
+           rules: list[dict] | None = None) -> list[dict]:
     """Question -> concept groups [{"kind", "zh": [...], "en": [...]}] (emails / links / long numbers / family names removed
     first, as `_scrub`). A group = one concept's
     Chinese and English spellings; matched text is blanked before the next layer (so "航空报销" (airline credit) is one
@@ -283,7 +336,7 @@ def groups(query: str, cat: C.Catalog, *, table: list[dict] | None = None, gloss
     the question: csr, stubhub; slang: "商白" = Amex Business Platinum;
     Chinese catalog words: "开户奖励" = sign-up bonus) -> chunk (unrecognised Chinese fragments, 2-6 chars after removing source names /
     phrasing / function words) -> merchant (catalog node aliases: amex,
-    ranked last, not evidence of relevance). At most MAX_GROUPS groups."""
+    ranked last, not evidence of relevance). Implied groups (`_implied`, marked implied) come before fragments / merchants. At most MAX_GROUPS groups."""
     fam = _family()
     work = _scrub(query)
     for name in sorted(fam, key=len, reverse=True):
@@ -357,6 +410,8 @@ def groups(query: str, cat: C.Catalog, *, table: list[dict] | None = None, gloss
     stage(gl, need_zh=True)
     stage([("topic", [w], []) for w in sorted({w for w in cat.alias_words() if w and _has_cjk(w) and w.lower() not in node_words},
                                               key=len, reverse=True)])
+    # implication: Biz Plat + Southwest -> add "航空报销"; without rules, read the word table's [[imply]] (tests injecting a table don't)
+    out += _implied(_scrub(query), out, rows, rules if rules is not None else (imply_rules() if table is None else []))
     chunks: list[str] = []
     for run in CJK_RUN_RE.findall(work):
         for piece in CHUNK_STOP_RE.split(run):
@@ -433,13 +488,23 @@ def wanted(res: dict, query: str, cat: C.Catalog | None = None) -> bool:
        credit card would block live search)."""
     if not (query or "").strip() or res.get("routed") == "offer" or res.get("detail"):
         return False
+    cat = cat or C.load()
+    from . import owncard as OC                         # owncard recognizes cards with this module's groups
+    # the opened-card criterion comes before "how to get it now" (else "I opened an Amex, how do I get the sign-up bonus" with an unrecognized card would still start a live search)
+    if res.get("intent") == OC.INTENT or OC.asks(query):
+        # asking about the spend task of one's own opened card: search if the KB has no validity-verified entry for this card (unverified ⛔ doesn't count as answered; unrecognized card: no search)
+        return OC.need_live(res, query, cat)
     if S.qtype(query) == "method":
         return True
     offers = [v for v in res.get("offers") or [] if isinstance(v, dict)]
     if not offers:
         return True
-    cat = cat or C.load()
     gs = groups(query, cat)
+    ident = OC.identity(query, cat, gs) if OC.card_question(query, gs) else []
+    if ident:
+        # asking about a card's sign-up bonus: answered only by a validity-verified entry for this card (every card-name group mentioned, business / personal matching)
+        # otherwise entries about the brand's point sales / discounts and an unverified personal card would block the live search
+        return OC.need_live(res, query, cat)
     blobs = [" ".join(str(v.get(k) or "") for k in ("title", "reward", "conditions", "merchant")) for v in offers]
     if any(g["kind"] not in ("merchant", "chunk") for g in gs):
         # judge by concept groups (looking only at English words let any Amex sign-up entry "answer" an Amex airline-credit question)
@@ -564,17 +629,17 @@ def _words(rec: dict) -> list[str]:
     return list(rec.get("ask") or rec.get("terms") or [])
 
 
-def decide(recs: list[dict], words: list[str], now: datetime, method: bool | None = None) -> tuple[str, dict | None]:
-    """-> (new / running / done / unsure / failed, that record). Among records of the same question (`ask_words` overlap), the
-    newest still-valid one decides.
-    If method is given, the question type must match too (after "still valid?" got leads, a "how to" ask searches anew
-    instead of reusing the 6-hour result).
-    running: claimed and within RUNNING_MAX_S, or just started and within CLAIM_WAIT_S (setsid returning 0 doesn't mean the
-    interpreter started);
-    unsure: DM outcome unknown (unknown / exited before recording) within UNSURE_TTL_S - the reply says "not confirmed
-    delivered", never "DM sent", and never re-pushes right away."""
-    mine = sorted((r for r in recs if same(_words(r), words)
-                   and (method is None or (r.get("qtype") == "method") == method)),
+def decide(recs: list[dict], words: list[str], now: datetime, method: bool | None = None,
+           card: str = "") -> tuple[str, dict | None]:
+    """-> (new / running / done / unsure / failed, that record). Among records of the same question (`ask_words` overlap), the newest still-valid one decides.
+    If method is given, the question type must match too (after "still valid?" got leads, a "how to" ask searches anew instead of reusing the 6-hour result).
+    running: claimed and within RUNNING_MAX_S, or just started and within CLAIM_WAIT_S (setsid returning 0 doesn't mean the interpreter started);
+    unsure: DM outcome unknown (unknown / exited before recording) within UNSURE_TTL_S - the reply says "not confirmed delivered", ⛔ never "DM sent" and never re-pushes right away."""
+    # card = card-name key when asking a card's sign-up bonus (`card_key`): the same card also counts as the same question (in one round the model may search with a rewritten
+    # "<card> sign-up bonus spend task" and code then with the original "I opened ... spend task", neither word set containing the other: ⛔ no two jobs and two DMs)
+    # matching card names ignore the question type (a broad search goes to list, the original "how to get the bonus" to method: ⛔ not one DM each)
+    mine = sorted((r for r in recs if _same_card(card, str(r.get("card") or ""))
+                   or (same(_words(r), words) and (method is None or (r.get("qtype") == "method") == method))),
                   key=lambda r: r.get("started_at") or "", reverse=True)
     for r in mine:
         st = r.get("status")
@@ -587,7 +652,8 @@ def decide(recs: list[dict], words: list[str], now: datetime, method: bool | Non
         if st == "pushing":
             if _age_s(r, "claimed_at", now) < RUNNING_MAX_S:
                 return "running", r
-            if _age_s(r, "started_at", now) < UNSURE_TTL_S:
+            # pushed halfway without recording: UNSURE_TTL_S counts after RUNNING_MAX_S has elapsed (counting from start would leave no "unconfirmed" window)
+            if _age_s(r, "claimed_at", now) < RUNNING_MAX_S + UNSURE_TTL_S:     # counted from claim, like the running branch
                 return "unsure", r
             continue
         if st == "done" and delivered(r) and _age_s(r, "finished_at", now) < DONE_TTL_S:
@@ -704,7 +770,17 @@ def error_view() -> dict:
     return {"state": "error", "coverage": {"did": did, "missed": missed, "plan": False, "results": res}}
 
 
-def _view(state: str, rec: dict | None, now: datetime) -> dict:
+def where_to(state: str, rec: dict | None, origin) -> str:
+    """Where the result goes: here = the thread of this ask / other = another thread asked earlier (job already pushing / pushed) / dm = direct message
+    (no thread recorded, or the reply was rejected and fell back to DM `delivered_via = dm`)."""
+    from .. import replyto as RT
+    rt = (rec or {}).get("reply_to")
+    if not rt or (rec or {}).get("delivered_via") == "dm":
+        return "dm"
+    return "here" if (state == "started" or RT.same_topic(origin, rt)) else "other"
+
+
+def _view(state: str, rec: dict | None, now: datetime, origin=None) -> dict:
     v: dict = {"state": state}
     if rec:
         t = (_ts(rec.get("finished_at")) if state in ("done", "failed", "unsure") else None) or _ts(rec.get("started_at"))
@@ -712,6 +788,12 @@ def _view(state: str, rec: dict | None, now: datetime) -> dict:
         v["leads"] = int(rec.get("leads_n") or 0)
         v["job"] = rec.get("job", "")
         v["analysis"] = bool(rec.get("analysis"))
+        v["kb_only"] = rec.get("path") == "kb"     # the valid KB entries were enough, no live search: the reply ⛔ must not say "just searched live"
+        where = where_to(state, rec, origin)       # result is posted in the thread: the reply says "posted in this thread", ⛔ not "DM"
+        if where == "here":
+            v["in_thread"] = True
+        elif where == "other":
+            v["other_topic"] = True
     cov = coverage(rec, plan=state in ("started", "running"))
     if cov:
         v["coverage"] = cov
@@ -719,6 +801,7 @@ def _view(state: str, rec: dict | None, now: datetime) -> dict:
 
 
 KB_BRIEF_MAX = 6
+KB_LINK_MAX = 1000                  # max length of a KB source URL (same as the KB stores); longer ones are omitted
 
 
 def kb_brief(res: dict) -> dict:
@@ -726,11 +809,25 @@ def kb_brief(res: dict) -> dict:
     background job no longer connects to the DB):
     the first KB_BRIEF_MAX valid entries (id / title / reward / deadline / status) + the count of inactive ones."""
     def one(v: dict) -> dict:
-        return {k: str(v.get(k) or "")[:120] for k in ("ref", "title", "reward", "end_day", "status", "status_note")}
-    valid = [one(v) for v in res.get("offers") or [] if isinstance(v, dict)][:KB_BRIEF_MAX]
-    return {"valid": valid, "valid_n": len([v for v in res.get("offers") or [] if isinstance(v, dict)]),
-            "inactive_n": len([v for v in res.get("inactive") or [] if isinstance(v, dict)]),
-            "routed": str(res.get("routed") or "")}
+        out = {k: str(v.get(k) or "")[:120] for k in ("ref", "title", "reward", "start_day", "end_day", "status", "status_note", "seen_day")}
+        # the KB-first step feeds KB entries to the model as leads and the DM carries the original post link: first https source
+        link = next((str(x.get("url")) for x in v.get("sources") or [] if isinstance(x, dict)
+                     and str(x.get("url") or "").startswith("https://")), "")
+        out["link"] = link if len(link) <= KB_LINK_MAX else ""     # ⛔ no truncation: a cut URL still looks like a link and opens the wrong page
+        return out
+    offers = [v for v in res.get("offers") or [] if isinstance(v, dict)]
+    out = {"valid": [one(v) for v in offers][:KB_BRIEF_MAX], "valid_n": len(offers),
+           # validity-verified / no end date are counted separately (no end date = unverified, ⛔ never handed to the model as "valid" together with verified ones)
+           # not yet started is counted separately (consistent with the front end, ⛔ not counted as currently valid)
+           "active_n": len([v for v in offers if _started_active(v, res.get("today"))]),
+           "upcoming_n": len([v for v in offers if v.get("status") == "active" and not _started_active(v, res.get("today"))]),
+           "unverified_n": len([v for v in offers if v.get("status") == "unverified"]),
+           "inactive_n": len([v for v in res.get("inactive") or [] if isinstance(v, dict)]),
+           "routed": str(res.get("routed") or "")}
+    card = res.get("card") if isinstance(res.get("card"), dict) else None
+    if res.get("intent") and card:          # asking the spend task of an opened card: the summary answers with this card's threshold / deadline / progress
+        out.update(intent=str(res["intent"]), card=str(card.get("label") or "")[:60], progress=str(card.get("progress") or "")[:120])
+    return out
 
 
 def new_record(query: str, cat: C.Catalog, *, actor: str, now: datetime, nodes=(), kb: dict | None = None) -> dict | None:
@@ -741,12 +838,23 @@ def new_record(query: str, cat: C.Catalog, *, actor: str, now: datetime, nodes=(
     words, ask = with_groups(terms(query, cat), ask_words(query, cat), gs)
     if not words:
         return None
-    qt = S.qtype(query)  # job id includes the question type: "still valid?" and "how to" in the same second must not collide
-    return {"job": f"{key_of((ask or words) + (['?method'] if qt == 'method' else []))}-{int(now.timestamp())}",
+    qt = S.qtype(query)                 # job id includes the question type: "still valid?" and "how to" in the same second ⛔ must not collide
+    from . import owncard as OC
+    intent = OC.INTENT if OC.asks(query) or (kb or {}).get("intent") == OC.INTENT else ""   # asking about an opened card's spend task
+    tag = (['?method'] if qt == 'method' else []) + ([f"?{intent}"] if intent else [])
+    return {"job": f"{key_of((ask or words) + tag)}-{int(now.timestamp())}",
             "status": "running", "query": cut(query),
             "terms": words, "ask": ask or words, "web": web_with_groups(web_query(query, cat), gs),
             "merchants": merchants(words, cat), "groups": gs, "actor": actor,
-            "started_at": now.isoformat(), "push": "", "nodes": list(nodes), "qtype": S.qtype(query), "kb": kb}
+            "started_at": now.isoformat(), "push": "", "nodes": list(nodes), "qtype": S.qtype(query), "intent": intent,
+            "card": card_key(query, cat, gs), "kb": kb}
+
+
+def card_key(query: str, cat: C.Catalog, gs: list[dict] | None = None) -> str:
+    """Asking a card's sign-up bonus (own opened card / question with sign-up bonus words) -> card-name key (first spelling of the card concept groups, sorted and joined); not / unrecognized card -> ""."""
+    from . import owncard as OC
+    gs = groups(query, cat) if gs is None else gs
+    return OC.key(query, cat, gs) if OC.card_question(query, gs) else ""
 
 
 def with_groups(words: list[str], ask: list[str], gs: list[dict]) -> tuple[list[str], list[str]]:
@@ -776,11 +884,15 @@ def web_with_groups(q: str, gs: list[dict]) -> str:
 
 
 def start(query: str, res: dict, *, actor: str, now: datetime, principal: str = "", cat: C.Catalog | None = None,
-          store: Store | None = None, spawn=None) -> dict | None:
-    """KB didn't answer -> start (or recognise an existing) live search. -> the view for res["live"]; not started (not the
-    owner / not a direct-ask entry point / no search words /
-    no way to start jobs on this host) -> None. Failure to start -> {"state": "error"} (the reply says honestly it didn't
-    start, never pretends to be searching)."""
+          store: Store | None = None, spawn=None, reply_to: dict | None = None) -> dict | None:
+    """KB didn't answer -> start (or recognise an existing) live search. -> the view for res["live"]; not started (not the owner / not a direct-ask entry point / no search words /
+    no way to start jobs on this host) -> None. Failure to start -> {"state": "error"} (the reply says honestly it didn't start, never pretends to be searching).
+    reply_to = this turn's source thread (executor ctx.origin): stored in the job record `reply_to`, the result is posted back there;
+    if a job for the same question is still running (not yet pushing) -> switch to this ask's thread (reply where they last asked); absent / malformed = not stored (falls back to DM)."""
+    from .. import replyto as RT
+    origin = RT.clean(reply_to) if reply_to else None
+    to_dm = RT.is_dm(reply_to)          # this message explicitly says "DM me": a still-running job for the same question switches back to DM too
+    ts = RT.when(reply_to)
     spawn = spawn if spawn is not None else default_starter()
     if spawn is None or actor != OWNER or (principal or "").split(":", 1)[0] not in PRINCIPAL_KINDS:
         return None
@@ -796,10 +908,28 @@ def start(query: str, res: dict, *, actor: str, now: datetime, principal: str = 
     st = store or Store()
     with st.lock():
         st.prune(now)
-        state, old = decide(st.all(), rec["ask"], now, method=rec["qtype"] == "method")
+        state, old = decide(st.all(), rec["ask"], now, method=rec["qtype"] == "method", card=rec.get("card") or "")
+        if state == "running" and old is not None and rec.get("intent") and old.get("intent") != rec["intent"]:
+            # a broad search was first started for the same card from a rewrite, then the original asks about the opened card: hand the intent and this KB snapshot
+            # (with "what this ask is") to the still-running job, which re-reads the record before summarizing (services/deals_kb/live.py)
+            old.update(intent=rec["intent"], kb=rec["kb"])
+            st.save(old)
+        if state == "running" and old is not None and old.get("status") == "running" and (origin or to_dm) \
+                and _newer(ts, old.get("reply_ts")):
+            # not pushing yet: the result goes back to the thread of this ask / to DM if they said so (begin_push re-reads the record under lock and gets this one);
+            # only the later-said message wins (⛔ a replayed / delayed old message must not override their later choice)
+            old.pop("reply_to", None)
+            if origin:
+                old["reply_to"] = origin
+            old["reply_ts"] = ts
+            st.save(old)
         if state != "new":
-            return _view(state, old, now)
+            return _view(state, old, now, origin)
         job = rec["job"]
+        if origin:
+            rec["reply_to"] = origin
+        if origin or to_dm:              # a new job started by "DM me" records the time too (⛔ an earlier thread message arriving late must not switch back to the thread)
+            rec["reply_ts"] = ts
         st.save(rec)
         try:
             spawn(job)
@@ -808,3 +938,20 @@ def start(query: str, res: dict, *, actor: str, now: datetime, principal: str = 
             st.save(rec)
             return error_view()
     return _view("started", rec, now)
+
+
+def _newer(ts, old_ts) -> bool:
+    """Was this message said later than the one that set the target (neither has a receive time = can't tell, processing order)."""
+    if ts is None:
+        return old_ts is None
+    return old_ts is None or float(ts) >= float(old_ts)
+
+
+def _same_card(want: str, got: str) -> bool:
+    from . import owncard as OC                         # owncard imports this module (groups), so import late here
+    return OC.same_card(want, got)
+
+
+def _started_active(v: dict, today) -> bool:
+    from . import kb as K, owncard as OC
+    return OC.active(v, K._day(str(today)) if today else None)

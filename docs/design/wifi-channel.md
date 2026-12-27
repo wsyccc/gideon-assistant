@@ -3,13 +3,9 @@
 ## Background
 Clients on the 2.4 GHz SSID were dropping in waves. Root cause: channel 10 near the main router (RT-AX88U) was saturated in bursts (chanim obss 51%/87%, idle 4%) while the nodes saw only 24% at the same moment. Topology: main router 10.0.1.1 (`eth6`) + AiMesh nodes Bedroom 10.0.1.50 and Kids 10.0.1.136 (`wl0`), wired backhaul, all 2.4 GHz clients on the main router. Requirement: no fixed channel — monitor congestion and switch automatically.
 
-## Flow (`services/wifi_channel/watch.py`)
-1. Every 2 minutes (`wifi-channel`, server cron) one ssh per device: `wl -i <if> chanim_stats` + `assoclist` + `nvram get wl0_chanspec`, written to `~/.local/state/gideon/wifi_channel/metrics/<date>.jsonl` (record; logship ships it to the NAS, kept 2 years).
-2. Trigger: in the last `window_min` (10) minutes, **on the current channel**, **since the last switch**, router samples with idle < `idle_min` (30) or obss > `obss_max` (40) number ≥ `min_hits` (3).
-3. Channel choice: `wl scan` + `scanresults`; neighbour APs (excluding `own_ssids`) become load by 20 MHz overlap (spacing d ≤ 4, weight 1 − d/5) × linear RSSI power, plus `history_weight` × the router's mean obss on that channel over 7 days. Only `candidates` (1/6/11); switch only if new load ≤ current × `min_improve_ratio` (0.6) and the absolute gap ≥ `min_improve_abs`.
-4. Rate limit: ≥ `min_gap_h` (6h) between switches, ≤ `daily_max` (2) per day.
-5. Switch (only if `auto_switch=true`): persist `pending` → router `nvram set wl0_chanspec=<ch>; nvram commit; service restart_wireless` → wait `settle_s`, read back channel + client count on all three (up to 3 reads, **never rewrite**) → `executor_push` (notify.owner_push). Readback mismatch = alert, no retry. With `auto_switch=false`: only push "suggest switching to X" (same rate limit).
-6. `--dry-run`: sample once, print scores and whether it would switch; no persistence, no write, no push.
+## Flow
+Every 2 minutes read chanim from the three devices and persist → congestion in the window ≥ min_hits → scan 3 times, check scan completeness → score by median → rate limit → suggest / switch + read back + push.
+Nodes, criteria, thresholds and the flow diagram (LangGraph `WifiFlow`): see `wifi-channel-flow.md`.
 
 ## Deployment prerequisite (owner action)
 `~/services/wifi-channel/ssh.json`: `{"argv": ["ssh","-F","/dev/null","-n","-T","-o","BatchMode=yes",…,"-i","<key>"]}` (host, `user@ip` and command are appended by the code). The existing audit key `router-conntrack-key` is a forced command `read-conntrack` and **cannot read chanim or write nvram**, so a dedicated key is needed (authorized on all three; router side restricted to wl/nvram reads + nvram write on the main router). Not configured → script rc=2, flagged by service-health.
@@ -30,8 +26,8 @@ The dedicated key goes through `/jffs/gideon/wifi-gate.sh` (authorized_keys forc
 - Counting HA "unavailable" waves (optional).
 - chanim column meanings: knowledge card `knowledge/gideon-hosts/rt-ax88u-chanim-and-sh-pitfall.md`.
 
-## Off-the-shelf options considered
-The router's built-in auto channel (RT-AX88U `wl0_chanspec=0` picked the intermittently saturated channel 10 and ignores burst history); Merlin community channel-scan scripts (scattered maintenance, mixed licences, custom code on the router = larger attack surface); LibreNMS/Zabbix-style monitoring (monitors only, no switching; a whole system for one metric is too heavy). Decision: build it — only the router's own `wl`/`nvram` commands, code on server, nothing custom installed on the router. Built-in auto channel remains the fallback (set back to 0 manually if needed).
+## Off-the-shelf evaluation
+The router's built-in auto channel (RT-AX88U `wl0_chanspec=0` picked the intermittently saturated channel 10 and ignores burst history); Merlin community channel-scan scripts (scattered maintenance, mixed licences, custom code on the router = larger attack surface); LibreNMS/Zabbix-style monitoring (monitors only, no switching; a whole system for one metric is too heavy). Conclusion: build it — only the router's own `wl`/`nvram` commands, code on server, nothing custom installed on the router. Built-in auto channel remains the fallback (set back to 0 manually if needed).
 
 ## Source of truth and periodic review
 Source of truth = the router's `wl chanim_stats` / `scanresults` / `nvram get wl0_chanspec` (read live on every sample); the metrics jsonl is history. Thresholds live in `config.json`; review the congestion share and switch count monthly and tune thresholds if needed.

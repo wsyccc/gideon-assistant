@@ -2,9 +2,12 @@
 #
 # Each [[contact]] = one counterpart who reschedules with us (a teacher / an organisation).
 #   emails          Gmail: read every thread with these addresses (sent + received, All Mail)
-#   klasso_names    Klasso: a sender display name containing any of these = this teacher (omit = not recognised in Klasso)
+#   klasso_ids      Klasso: person id (authorId) of this teacher's account; the counterpart is recognised only by it (bl-162d66c1), omit = not recognised in Klasso
+#   klasso_names    Klasso display names; only for a log hint "looks like this teacher but id not registered", ⛔ never identifies anyone
 #   keywords        title keywords of this contact's events in the family calendar (cancel / reschedule only searches
 #                   these events; empty = create only, never modify)
+#   names           this contact's names (events made elsewhere often read "Mia 补课(Jamie 老师)"): a newly agreed lesson is first matched against an
+#                   existing same-day event whose title / notes contain keywords / names / new_title, to see if it is that one moved (bl-3082efb7, replace.py)
 #   new_title       calendar title for a newly agreed (make-up) lesson (family-facing, Chinese by design)
 #   duration_min    duration when the new lesson has no stated end time
 #   location        location of the new lesson (empty = reuse the location of events with the same keyword)
@@ -21,9 +24,8 @@ window_days = 400         # only modify events within N days from today
 # Senders are identified by person id only (Klasso authorId): self_ids = ids of our own accounts (register both Alex
 # and Sam); self_names only flags "looks like us but id not registered" (marked uncertain). Never identify ourselves by
 # name: after a rename our own proposals would be treated as the other side's announcement.
-# Counterpart = id not in self_ids and display name matches a [[contact]]'s klasso_names; unregistered teachers are uncertain too.
-# With no self_ids registered, everyone in Klasso is "uncertain": ask, never write. Fill in after the log reports
-# "looks like us but person id ... not registered".
+# Counterpart = id in some [[contact]]'s klasso_ids; matching neither (incl. an account renamed to pose as a teacher) is uncertain: ask, never write.
+# Fill in after the log reports "looks like us / the teacher but person id ... not registered".
 self_names = ["Alex", "Sam"]
 self_ids = []
 notify = "school"
@@ -34,6 +36,7 @@ key = "piano-jamie"
 label = "钢琴 Jamie"
 emails = ["teacher.jamie@example.org"]
 keywords = ["钢琴", "piano"]
+names = ["Jamie"]
 new_title = "钢琴补课"
 duration_min = 30
 location = ""

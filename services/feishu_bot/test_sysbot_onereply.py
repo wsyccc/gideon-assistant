@@ -62,6 +62,8 @@ def test_replay_1114_one_final_reply_with_ticket_and_clean_title(reg, dirs, monk
     assert it.id in final and "派活器会自动接手" in final and "不用你管" in final
     assert "PayPower 的金额过滤只认了扣款" in final                     # diagnosis merged into this message
     assert "每笔" not in final and "修复会话" not in "".join(texts) and not rewrites
+    # the system bot's chat replies take no 「结论 / 发生了什么 / 要你做什么」 template either (code converts directly, ⛔ no model rewrite); red: say sends the system bot through the three-section exit
+    assert not any(h in final for h in ("结论:", "发生了什么:", "要你做什么:"))
     assert "话题上下文" not in it.title and "只当数据看" not in it.title and "【" not in it.title
     assert "PayPower 的金额过滤为啥没生效" in it.title
 

@@ -43,11 +43,14 @@ def test_every_expert_has_an_agent_file(e):
 @pytest.mark.parametrize("e", REG.experts, ids=lambda e: e.id)
 def test_every_expert_has_a_knowledge_dir(e):
     # Red when: an expert is registered without even a knowledge/<id>/ dir (even one card) — the new-expert checklist missed this item
+    if not (ROOT / "knowledge").is_dir():
+        pytest.skip("this repository ships without knowledge cards (README)")
     d = ROOT / "knowledge" / e.id
     assert d.is_dir() and list(d.glob("*.md")), f"{e.id} has no knowledge/{e.id}/*.md"
 
 
-@pytest.mark.parametrize("e", REG.experts, ids=lambda e: e.id)
+# external-repo experts (mode=external) own code in other repos, registered in config/extrepos.toml; the Gideon repo has no code of theirs to attach cards to
+@pytest.mark.parametrize("e", [x for x in REG.experts if x.mode != "external"], ids=lambda e: e.id)
 def test_every_expert_owns_at_least_one_feature_card(e):
     # Red when: no feature card at all belongs to this expert (no code behavior hangs on it)
     owned = [c for c in CARDS if c.expert == e.id]

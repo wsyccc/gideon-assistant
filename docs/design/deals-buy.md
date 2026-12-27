@@ -21,7 +21,8 @@ Read-only: never place orders, activate offers or buy gift cards on the owner's 
    unrestricted (stated); never guess country / spec. The exit gate's `params_for` gets the full canonical query (`buy.canonical`).
 3. **Start the background job** (`buy.start`): only for questions the owner asks directly (as for live search). Same item +
    country + spec delivered within 6 hours -> return the previous conclusion; "re-check" forces a new run; already running ->
-   say so. Reuses live search's `live.Store` / `claim` / `begin_push` (records under `deals/buy/`, must push within 15 minutes).
+   say so. Reuses live search's `live.Store` / `claim` / `begin_push` (records under `deals/buy/`, must push within 30 minutes of claiming; pushed but not recorded
+   -> answers "unconfirmed" for 60 minutes from the claim, ⛔ no restart).
 4. **Gather** (`services/deals_kb/buy.py gather`; one failing source is just recorded as not checked): deals KB (product
    node + shopping + domestic sign-up bonuses), method KB (gift cards / MS), portal comparison (each candidate merchant),
    merchant prices (Best Buy Canada JSON API), deals mailbox (stored mail), forum tags, stored group posts, chat groups / RFD
@@ -63,8 +64,9 @@ Read-only: never place orders, activate offers or buy gift cards on the owner's 
 
 ## Agent fallback
 
-- The model only judges which tactics stack: local Qwen first (local when possible), escalating to Codex -> Claude on failed
-  checks / unavailability; all failing -> downgraded DM: code builds a baseline path from the material (lowest list price +
+- The model only judges which tactics stack: local Qwen first (local when possible), escalating to Codex -> agy -> Claude on failed
+  checks / unavailability (each tier leaves at most `MODEL_LATER_S` for each of the next two; with 4 tiers before month end
+  the last is only a backup); all failing -> downgraded DM: code builds a baseline path from the material (lowest list price +
   highest portal) and states that no stacking plan was produced; never invent tactics.
 
 ## Change / failure handling

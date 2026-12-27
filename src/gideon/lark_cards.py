@@ -321,6 +321,32 @@ def _dispatch_summary(title: str, body: str, service: str) -> dict | None:
     return card(short, head, els + _footer(service), subtitle=sub)
 
 
+DISPATCH_SHOWN = ("卡在", "已自动试过", "为什么停止自愈", "要你做")
+
+
+def _dispatch_rest(body: str) -> tuple[list[str], list[str]]:
+    """Lines of a dispatch body not laid out as fields → (other body lines, evidence lines). Lines after "证据:" (unlabelled or with other labels) count as evidence
+    until a laid-out field appears again; "· " continuations under laid-out fields are already in the field."""
+    extra, ev, sect = [], [], ""
+    for ln in body.split("\n"):
+        t = ln.strip()
+        if not t:
+            continue
+        m = None if (_BULLET.match(ln) or t.startswith("http")) else _KV.match(ln)
+        if t.startswith("证据"):
+            sect = "ev"               # "证据:" / "证据文件:" / "证据见下" all count (judged by prefix, as before)
+        elif m:
+            k = m.group(1)
+            sect = "shown" if k in DISPATCH_SHOWN else ("ev" if sect == "ev" else "other")
+        elif (not _BULLET.match(ln) and sect != "ev") or not sect:
+            sect = "other"            # unlabelled lines (including "· " lines at the start under no label)
+        if sect == "ev":
+            ev.append(t)
+        elif sect == "other":
+            extra.append(t)
+    return extra, ev
+
+
 def dispatch_card(title: str, body: str, *, service="", evidence="", images=()) -> dict:
     """Dispatch notification: bl-xxxxxxxx in the title is the item id, the quoted part is the human title, the rest is tagged by result."""
     if not re.match(r"^bl-[0-9a-f]{8}", title) and (sm := _dispatch_summary(title, body, service)):
@@ -332,13 +358,18 @@ def dispatch_card(title: str, body: str, *, service="", evidence="", images=()) 
     item, human, tail = (m.group(1), m.group(2), m.group(3)) if m else ("", title, "")
     label, color = _result_tag(tail + " " + title + " " + body.split("\n", 1)[0])
     els = [md(" ".join(x for x in (tag(label, color), tag(item, "grey") if item else "", tail) if x))]
-    for k in ("卡在", "已自动试过", "为什么停止自愈", "要你做"):
+    for k in DISPATCH_SHOWN:
         if kv.get(k):
             els.append(md(f"**{k}** {kv[k]}"))
     lines = [ln for ln in body.split("\n") if ln.strip() and not ln.strip().startswith("证据")]
     if not any(kv.get(k) for k in ("卡在", "要你做")):
         els.append(md("\n".join(lines) or " "))
-    ev = evidence or "\n".join(x.strip() for x in body.split("\n") if x.strip().startswith("证据"))
+        ev = evidence or "\n".join(x.strip() for x in body.split("\n") if x.strip().startswith("证据"))
+    else:                     # only those fields were laid out: ⛔ do not drop the other body / evidence continuation lines
+        extra, ev_rows = _dispatch_rest(body)
+        if extra:
+            els.append(md("\n".join(extra)))
+        ev = evidence or "\n".join(ev_rows)
     els += _evidence(ev)
     els += _footer(service)
     return card(f"{item} {human}".strip() if item else title, color if label != "通知" else "blue", els, subtitle="Gideon 派活")
@@ -380,6 +411,12 @@ def notice_card(title: str, body: str, *, service="", evidence="", images=()) ->
         els = ([md("\n".join(p["lines"]))] if p["lines"] else []) + els + leftover(kv, used)
         return card(title, "orange" if need else "blue", els + _images(images) + _evidence(evidence) + _footer(service))
     return card(title, "blue", [md(body or " ")] + _images(images) + _evidence(evidence) + _footer(service))
+
+
+def verbatim_card(title: str, body: str, *, service="", evidence="", images=(), template: str = "blue") -> dict:
+    """Relay for shared components (`notifycat.Category.verbatim`): the body goes as is into one markdown block — command blocks / lists / links
+    unchanged, ⛔ no "label: content" reflow, bullets or folding (a how-to must be readable at a glance and commands copyable)."""
+    return card(title, template, [md(body or " ")] + _images(images) + _evidence(evidence) + _footer(service))
 
 
 LAYOUT = {

@@ -64,7 +64,7 @@ def test_redaction_strips_all_pii_and_secrets_and_locks_permissions(mb_on):
     disk_text = mb_on.read_text(encoding="utf-8")
     forbidden = (
         "Alex", "Sam Lee", "Mia", "1234 Oak Street", "V0X 1A1", "Unit 502", "幸福路88号",
-        "604", "555-1234", "138 1234 5678", "alex@example.com", "teacher@school.ca",
+        "604-", "(604)", "555-1234", "138 1234 5678", "alex@example.com", "teacher@school.ca",
         "mybank88", "4532-1234-5678-9012", "claude_all", "codex_a",
         "SuperSecret#99", "tok_live_9876543210", "SECRETTOKENVALUE9999",
         "ghp_1234567890abcdef", "ou_0123456789abcdef",
@@ -292,16 +292,19 @@ def test_signal_2_pushback_and_signal_4_draft_edit_in_feishu_bot(mb_on, tmp_path
             sent.append(text)
             return {"message_id": f"om_r{len(sent)}"}
 
-        def list_messages(self, key):
+        def thread_messages(self, tid, limit=40):
             return [
-                {"message_id": "om_u1", "from_bot": False, "text": "帮我查周日滑冰课"},
-                {"message_id": "om_b1", "from_bot": True, "text": "周日有滑冰课"},
+                {"id": "om_u1", "from_bot": False, "text": "帮我查周日滑冰课"},
+                {"id": "om_b1", "from_bot": True, "text": "周日有滑冰课"},
             ]
+
+        def get_message(self, mid):
+            return self.thread_messages("")[0]
 
     fs = _FakeFS()
     alex_oid = next(p.id for p in reg.principals if p.kind == "feishu" and p.actor == "alex")
     # 1) Feishu quick flag (zero LLM calls)
-    ev_flag = {"message_id": "om_f1", "root_id": "om_u1", "parent_id": "om_b1", "chat_type": "p2p",
+    ev_flag = {"message_id": "om_f1", "root_id": "om_u1", "thread_id": "omt_1", "parent_id": "om_b1", "chat_type": "p2p",
                "chat_id": "oc_1", "msg_type": "text", "sender": alex_oid, "text": "标错 周日其实没课"}
     tag = B.handle_event(ev_flag, fs=fs, reg=reg, executor=ex, state=st,
                          llm_factory=lambda: (_ for _ in ()).throw(AssertionError("must not call a model")))
@@ -351,7 +354,7 @@ def test_weekly_blind_audit_caps_effort_at_high_and_dedups(mb_on):
         seen_tasks.append((task, chain))
         return next(verdicts)
 
-    rep = MB.run_blind_audit(count=12, days=7, path=mb_on, run_agent_fn=fake_run, now=t0)
+    rep = MB.run_blind_audit(count=12, days=7, path=mb_on, run_agent_fn=fake_run, now=t0, ner=lambda t: [])
     assert rep["candidates"] == 3 and rep["audited"] == 2 and rep["flagged"] == 1 and rep["ok"] == 1 and rep["failed"] == 1
     assert rep["effort"] == MT.CLOUD_EFFORT_CEILING == "high"
     for task, chain in seen_tasks:

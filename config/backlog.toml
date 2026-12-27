@@ -11,8 +11,15 @@ user = "gideon_admin"        # read/write account. Switch to gideon_rw once it e
 admin_user = "gideon_admin"  # used by migrate (schema owner, not a superuser)
 timeout_sec = 20
 
+# LangGraph checkpoints (docs/design/graph-checkpoint.md): own schema in the same DB (created by migration 0032, renaming needs a new one);
+# only hosts whose [transport] is local: connect directly (psycopg + local ~/.pgpass); graph prune deletes done threads after keep_done_days
+[graph]
+schema = "gideon_graph"
+keep_done_days = 14
+
 # How each host connects: local:<psql path> = direct; ssh:<alias> = run psql on that host (its ~/.pgpass, SQL via stdin)
 [transport]
 server = "local:/usr/bin/psql"
 rusty = "local:/opt/homebrew/bin/psql"
+friday = "local:/opt/homebrew/opt/libpq/bin/psql"     # dispatch host; brew libpq is keg-only and not on PATH
 mac = "ssh:server-remote"

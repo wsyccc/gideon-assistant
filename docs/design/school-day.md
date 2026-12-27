@@ -38,6 +38,10 @@ written by Gideon are untouched.
 - Error before the first block is written = failed; after one block = unknown (never rerun the same request_id; the next
   run re-reads and reconciles).
 
+## Per-block end date / pause
+
+`until` / `pause` on a block (config) + the runtime write capability `calendar.school_day_pause` (override file + immediate reconcile; ⛔ a manual delete gets recreated): see **`school-day-pause.md`**. Attached activities: `school-follow.md`.
+
 ## Automatic maintenance and notification (`services/school_watch/watch.py::school_days`)
 After Family Days are written, school-calendar-watch (server, daily 07:15):
 1. Dry-runs a plan (new request_id each time, no write; with `observe`, see `school-day-coverage.md`). `changes` = a

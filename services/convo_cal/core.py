@@ -332,14 +332,13 @@ def plan(it: dict, contact: dict, events: list[dict], applied: dict) -> dict:
         cands = [e for e in events if owns(e, kws) and not str(e.get("uid", "")).startswith(SCHOOLDAY_PREFIX)
                  and any(d == it["date"] and (not it["orig_start"] or hm == it["orig_start"]) for d, hm in _ev_day_hm(e))]
         if not cands:                                           # events must cover the whole editable window (the original may have been moved far; watch reads wide)
-            return {"op": "already" if it["kind"] == "cancel" else "ask",
+            return {"op": "already" if it["kind"] == "cancel" else "ask", "missing": True,   # the watch layer re-checks
                     "reason": f"家庭日历 {_fmt(it['date'])} 没有{title}的安排" + ("(可能已经取消过)" if it["kind"] == "cancel" else ",没自动改")}
-        if it["kind"] == "move" and it["new_start"]:            # an event already at the new time (moved by hand / earlier) = done, however many there are
-            nd0 = it["new_date"] or it["date"]
+        if it["kind"] == "move" and it["new_start"]:           # shortcut only when all candidates are already at the new time (moved by hand, duplicates);
+            nd0 = it["new_date"] or it["date"]                 # another candidate that day not at the new time = unknown which to change, keep going and ask
             at = datetime.combine(nd0, time.fromisoformat(it["new_start"]), tzinfo=TZ)
-            hit = next((e for e in cands if _local(e.get("start", "")) == at), None)
-            if hit is not None:
-                return {"op": "already", "reason": f"「{hit['summary']}」已经是 {_fmt(nd0, it['new_start'])}"}
+            if all(_local(e.get("start", "")) == at for e in cands):
+                return {"op": "already", "reason": f"「{cands[0]['summary']}」已经是 {_fmt(nd0, it['new_start'])}"}
         if len({(e["uid"], e.get("recurrence_id") or e["start"]) for e in cands}) > 1:
             return {"op": "ask", "reason": f"{_fmt(it['date'])} 有不止一个{title}的安排,不知道改哪个"}
         e = cands[0]
@@ -408,14 +407,6 @@ def plan(it: dict, contact: dict, events: list[dict], applied: dict) -> dict:
 # ---------------------------------------------------------------- notification
 
 def render(label: str, done: list[str], asks: list[str], pending: list[str], source: str) -> tuple[str, str]:
-    """Conclusion first: what changed -> what needs a look -> what is still pending (not in the calendar)."""
-    title = f"{label}:日程有变" + ("(已改家庭日历)" if done else "(需要你看一下)")
-    parts = []
-    if done:
-        parts.append("已改:\n" + "\n".join(f"- {x}" for x in done))
-    if asks:
-        parts.append("拿不准,没写日历,请看一下:\n" + "\n".join(f"- {x}" for x in asks))
-    if pending:
-        parts.append("还在等对方确认(没进日历):\n" + "\n".join(f"- {x}" for x in pending))
-    parts.append(f"依据:{source}")
-    return title, "\n\n".join(parts)
+    """Conclusion first: what changed -> what needs a look -> what is still pending (not in the calendar). The source of truth is the entry graph; this only forwards."""
+    from gideon.msgentry.flow import convo_render
+    return convo_render(label, done, asks, pending, source)

@@ -9,4 +9,4 @@ tests = ["tests/test_runtime.py"]
 +++
 - ⛔ Never falls back to python3 on PATH; unresolvable or wrong version exits 3 with a fix.
 - bootstrap installs the git hooks (without them pre-push is dead). pyenv too old to know a new version: knowledge card pyenv-definitions-outdated.
-- `gideon-venv` decides whether dependencies are complete by the content hash of requirements-dev/runtime (stored in `.venv/.deps-hash`); check verifies required packages such as `model_accounts`; ensure doesn't rebuild when the version is right, only reinstalls.
+- `gideon-venv` decides whether dependencies are complete by the content hash of requirements-dev/runtime (stored in `.venv/.deps-hash`); check verifies required packages such as pytest / psutil / local_llm (`model_accounts` is no longer a dependency: Gideon uses the pool only over MCP); ensure doesn't rebuild when the version is right, only reinstalls.

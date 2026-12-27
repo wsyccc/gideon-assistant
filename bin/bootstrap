@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 # Run once per new clone / new machine: write this host's identity, install git hooks (without them pre-push is dead), create .venv and local dirs.
 #   bin/bootstrap --host <mac|rusty|server|friday>
+#   bin/bootstrap --standalone      # just try it / your own single machine: only .venv
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOST=""
 [ "${1:-}" = "--host" ] && HOST="${2:-}"
+if [ "${1:-}" = "--standalone" ]; then    # one machine that is not in config/machines.toml: no identity, no git hooks (docs/dev/quickstart.md)
+  mkdir -p "$HOME/.config/gideon"; chmod 700 "$HOME/.config/gideon"
+  "$ROOT/bin/gideon-venv" ensure
+  echo "ok. Next: bin/gideon demo"
+  exit 0
+fi
 mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/gideon" "$HOME/.config/gideon"
 chmod 700 "$HOME/.config/gideon"
 if [ -n "$HOST" ]; then

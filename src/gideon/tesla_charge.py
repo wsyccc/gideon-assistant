@@ -11,6 +11,8 @@ session in the ChargePoint account) get no unplug nudges. Design doc: `docs/desi
   Disconnected **or** the charge port closes (observed: the port closes first).
 - ChargePoint is read-only (`gideon.chargepoint`, never start / stop); unreadable -> fall back to the fixed 3-hour rule
   (warn / overdue) and say so.
+- Unplugged and quickly re-plugged (telemetry reports every 5 min, so no Disconnected may show up): the ChargePoint session id changed / the car's
+  session energy counter reset -> split into two parts (`apply_splits` / `cp_replug`; the old one gets its summary, the new one is timed afresh); ⛔ never split on Stopped -> Charging alone.
 - What was sent is persisted to `~/.local/state/gideon/tesla-charge/state.json` (keyed by plug-in time); record
   `sending` before pushing. The push
   request_id is derived from plug-in time + message kind, with executor idempotency as backstop: each message is sent
@@ -48,7 +50,7 @@ POWER = "sensor.tesla_charging_power"
 LIMIT = "sensor.tesla_charge_limit"
 TTF = "sensor.tesla_time_to_full_charge"        # hours; only trustworthy when power > 0 (reports 0 when not charging)
 PACK = "sensor.tesla_full_pack_energy"          # kWh
-ENERGY = "sensor.tesla_charge_session_energy"   # kWh added this session (AC)
+ENERGY = "sensor.tesla_charge_session_energy"   # kWh added this session (AC; the car's ACChargingEnergyIn, starts from 0 on each new charge)
 HOME = "binary_sensor.tesla_located_at_home"
 
 #: charging_state values that mean "plugged in" (Tesla ChargeState enum); Disconnected = unplugged; unknown / unavailable are not signals.
@@ -59,6 +61,8 @@ MAX_SEND_ATTEMPTS = 3          # push failed (before side effect): retry up to 3
 HA_FAIL_EXIT_AFTER = 5         # exit non-zero only after this many consecutive HA read failures (for service-health); ignore blips
 KEEP_DAYS = 2
 HELD_MAX = timedelta(minutes=10)   # a plugged-in state arriving up to this long before port-on still counts (telemetry interval 5 min x 2)
+ENERGY_RESET_DROP = 0.1        # kWh: the session energy counter dropping this much below the previous reading = reset = the car started a new charge
+WOBBLE_WATCH = timedelta(minutes=15)   # after entering Stopped / resuming, re-read ChargePoint every tick for this long to catch "unplugged and quickly re-plugged"
 
 
 @dataclass(frozen=True)
@@ -106,7 +110,8 @@ def _ts(s: str) -> datetime:
 
 def find_session(history: dict[str, list[dict]], window_start: datetime) -> dict | None:
     """The current plugged-in session (see `scan`); None when unplugged."""
-    return scan(history, window_start)["current"]
+    cur = scan(history, window_start)["current"]
+    return {"start": cur["start"], "clamped": cur["clamped"]} if cur else None
 
 
 def scan(history: dict[str, list[dict]], window_start: datetime) -> dict:
@@ -125,18 +130,39 @@ def scan(history: dict[str, list[dict]], window_start: datetime) -> dict:
     events = [(_ts(r["at"]), 0, "cs", r.get("state")) for r in history.get(CHARGING_STATE, []) if r.get("at")]
     # Port changes at the same timestamp sort first: plug-in only counts once the port is open; port-close ends first
     events += [(_ts(r["at"]), -1, "port", r.get("state")) for r in history.get(PORT_OPEN, []) if r.get("at")]
+    events += [(_ts(r["at"]), 1, "en", r.get("state")) for r in history.get(ENERGY, []) if r.get("at")]
     events.sort(key=lambda e: (e[0], e[1]))
     session: dict | None = None
     port_off = False
     held: datetime | None = None    # plugged-in state that arrived while the port was closed (telemetry is async)
     cs_now: str | None = None       # latest meaningful charging_state (unknown / unavailable don't overwrite)
+    cs_at: datetime | None = None   # its time
     ended: list[dict] = []
+
+    def opened(start: datetime, **kw) -> dict:
+        return {"start": start, "clamped": start <= window_start, "resets": [], "wobble": None, "en_last": None, **kw}
+
+    def closed(sess: dict, end: datetime) -> dict:
+        return {"start": sess["start"], "end": end, "clamped": sess["clamped"], "resets": sess["resets"]}
+
     for at, _, src, st in events:
+        if src == "en":
+            # session energy counter (the car's ACChargingEnergyIn): only grows within a session; a drop = the car started a new charge.
+            # only looked at while plugged in; ignored within HELD_MAX of the session start / last reset (a new session's first reading may still be the old value)
+            v = _num(st)
+            if v is None or session is None:
+                continue
+            last = session["en_last"]
+            base = session["resets"][-1]["at"] if session["resets"] else session["start"]
+            if last is not None and v < last[1] - ENERGY_RESET_DROP and at - base > HELD_MAX:
+                session["resets"].append({"at": at.replace(microsecond=0), "prev": last[0]})
+            session["en_last"] = (at, v)
+            continue
         if src == "port":
             if st == "off":
                 port_off = True
                 if session:
-                    ended.append({"start": session["start"], "end": at, "clamped": session["clamped"]})
+                    ended.append(closed(session, at))
                 session = None
                 held = None
             elif st == "on":
@@ -145,25 +171,109 @@ def scan(history: dict[str, list[dict]], window_start: datetime) -> dict:
                     # Port opened while charging_state is already plugged-in (may never change again in history): infer plug-in.
                     # Trust the earlier state's timestamp only if it is close to port-open (<= HELD_MAX); else count from port-open
                     start = held if held is not None and at - held <= HELD_MAX else at
-                    session = {"start": start, "clamped": start <= window_start, "port_on": at}
+                    session = opened(start, port_on=at)
                 held = None
             continue
+        prev_cs = cs_now
         if st in PLUGGED or st == UNPLUGGED:
-            cs_now = st
+            cs_now, cs_at = st, at
         if st == UNPLUGGED:
             if session and session.get("port_on") and not port_off and at - session["port_on"] <= HELD_MAX:
                 continue   # Disconnected right after an inferred session while the port is open: likely a late event from the previous unplug
             if session:
-                ended.append({"start": session["start"], "end": at, "clamped": session["clamped"]})
+                ended.append(closed(session, at))
             session = None
             held = None
         elif st in PLUGGED and session is None:
             if port_off:
                 held = held or at
             else:
-                session = {"start": at, "clamped": at <= window_start}
-    cur = {"start": session["start"], "clamped": session["clamped"]} if session else None
-    return {"current": cur, "ended": ended, "cs": cs_now}
+                session = opened(at)
+        elif st in PLUGGED and (st == "Stopped") != (prev_cs == "Stopped"):
+            # entering Stopped / resuming from Stopped: maybe just a pause, maybe unplugged (or unplugged and quickly re-plugged) with telemetry not yet reporting Disconnected
+            session["wobble"] = at
+    cur = None
+    if session:
+        cur = {"start": session["start"], "clamped": session["clamped"], "resets": session["resets"],
+               "wobble": session["wobble"]}
+    return {"current": cur, "ended": ended, "cs": cs_now, "cs_at": cs_at}
+
+
+def _key(t: datetime) -> str:
+    return t.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def apply_splits(sc: dict, st: dict) -> None:
+    """Split "one plug-in that actually changed sessions": telemetry reports about every 5 min, so a quick re-plug shows no Disconnected in between.
+    Split point = the new session's start, recorded in `st["splits"]` (ISO times, not keyed by the original plug-in time: it moves as the 6-hour window slides).
+    Sources: the car's session energy counter reset (`scan` resets), the ChargePoint session id changed (`_tick` via `add_split`); once recorded they never change,
+    a newly found point within ≤ HELD_MAX of a recorded one is the same. ⛔ Never split on Stopped → Charging alone.
+    Result: a split point inside a plug-in (ended / current) cuts it into parts; `sc["current"]["start"]` becomes the last part's start (`is_split`),
+    earlier parts go into `sc["ended"]` (ended by a split: `split=True`; the last part ended by a real unplug: False).
+    A split point after an ended session and ≤ HELD_MAX from the current one's HA start (ChargePoint noticed first, HA reported the re-plug later) → the current one takes that point as its start,
+    no separate part. A new part does not carry over the pre-split charging_state (that belongs to the old part)."""
+    known = sorted(_ts(x) for x in st.get("splits", []))
+    cur = sc["current"]
+    for sess in sc["ended"] + ([cur] if cur else []):
+        for r in sess.get("resets", []):
+            if all(abs((r["at"] - k).total_seconds()) > HELD_MAX.total_seconds() for k in known):
+                known = sorted(known + [r["at"]])
+    st["splits"] = [_key(k) for k in known]
+
+    def inside(e: dict, k: datetime) -> bool:
+        # a split point in the last HELD_MAX of an unplugged session = that unplug's late HA record (ChargePoint saw the new session first, HA logged port off later): do not split inside it
+        return e["start"] < k < e["end"] - HELD_MAX
+
+    out: list[dict] = []
+    for e in sc["ended"]:
+        pts = [e["start"]] + [k for k in known if inside(e, k)] + [e["end"]]
+        for i, (a, b) in enumerate(zip(pts, pts[1:])):
+            out.append({"start": a, "end": b, "clamped": e["clamped"] if i == 0 else False, "split": i < len(pts) - 2})
+    if cur:
+        start = cur["start"]
+        orphan = [k for k in known if start - HELD_MAX <= k < start and not any(inside(e, k) for e in sc["ended"])]
+        snapped = bool(orphan)
+        if snapped:
+            start = max(orphan)
+        pts = [start] + [k for k in known if k > start]
+        for a, b in zip(pts, pts[1:]):
+            out.append({"start": a, "end": b, "clamped": cur["clamped"] if a == cur["start"] else False, "split": True})
+        if snapped or len(pts) > 1:
+            cur["start"], cur["clamped"], cur["is_split"] = pts[-1], False, True
+            if sc.get("cs_at") is not None and sc["cs_at"] < cur["start"]:
+                sc["cs"] = None
+            if cur.get("wobble") is not None and cur["wobble"] < cur["start"]:
+                cur["wobble"] = None
+    sc["ended"] = out
+
+
+def add_split(st: dict, at: datetime) -> bool:
+    """ChargePoint session id changed: record a split point (the new session's start); same time already recorded → False."""
+    at = at.replace(microsecond=0)
+    known = [_ts(x) for x in st.get("splits", [])]
+    if at in known:
+        return False
+    st["splits"] = [_key(k) for k in sorted(known + [at])]
+    return True
+
+
+def act_start(act: dict, details: dict) -> datetime | None:
+    """Start of ChargePoint's active session: the start from `user_status`, else the session detail's start_time (ms)."""
+    start = act.get("start")
+    if not start and (details.get(act["session_id"]) or {}).get("start_time"):
+        return datetime.fromtimestamp(details[act["session_id"]]["start_time"] / 1000, timezone.utc)
+    return _ts(start) if start else None
+
+
+def cp_replug(rec: dict, act: dict | None, details: dict, session: dict) -> datetime | None:
+    """ChargePoint's active session id ≠ the id recorded for this part, and it started after this plug-in → the new session's start; otherwise None."""
+    old = rec.get("cp") or {}
+    if rec.get("mode") != "cp" or not act or not old.get("session_id") or str(act.get("session_id")) == str(old["session_id"]):
+        return None
+    t = act_start(act, details)
+    if t is None:
+        return None
+    return t if t > session["start"] and (not old.get("start") or t > _ts(old["start"])) else None
 
 
 def due(session: dict | None, now: datetime, cfg: Cfg, sent: dict) -> str | None:
@@ -291,6 +401,10 @@ SAY_NOTE = {"offline": "Echo 不在线,没播。", "failed": "Echo 播报失败,
 def say_text(kind: str, rec: dict, now: datetime) -> str:
     """Short English sentence for Echo (Alexa does not speak Mandarin; English announcements verified audible).
     ChargePoint's free part is parking (park_rate is an hourly idle fee); never say "free charging"."""
+    if kind == "warn":      # fixed 3-hour rule (ChargePoint pricing incomplete / unreadable): nearly 3 hours
+        return "Your car has been charging at the charger for almost 3 hours. Please unplug."
+    if kind == "overdue":
+        return "The 3 hour limit at the charger has been reached. Please unplug."
     if kind == "unplug":
         left = max(math.ceil((_free_end(rec) - now).total_seconds() / 60), 1)
         return f"Your car's free parking time at the charger ends in {left} minutes. Please unplug."
@@ -339,6 +453,21 @@ def _say(say: Callable[[str, str], str], st: dict, spath: Path, rec: dict, key: 
     return status
 
 
+def _fixed_remind(say, push, st: dict, spath: Path, rec: dict, key: str, session: dict, now: datetime,
+                  cfg: Cfg, cur, log) -> None:
+    """Unplug reminders of the fixed 3-hour rule (warn 2h50m / overdue 3h): push + English announcement on Echo at the same time.
+    The announcement follows the unplug convention: each kind is tried once (persist sending first; request_id = plug-in time + kind),
+    Echo offline / failed → the push says it was not announced; reads the persisted result, so an earlier tick that announced without pushing is noted too."""
+    kind = due(session, now, cfg, rec)
+    if not kind:
+        return
+    if say and cfg.echo_enabled and kind not in (rec.get("say") or {}):
+        _say(say, st, spath, rec, key, kind, None, say_text(kind, rec, now), now, log)
+    said = ((rec.get("say") or {}).get(kind) or {}).get("status")
+    t, b = message(kind, session["start"], now, {e: cur.get(e) for e in (BATTERY, POWER)}, cfg)
+    _send(push, st, spath, rec, key, kind, t, b + SAY_NOTE.get(said or "", ""), now, log)
+
+
 class _Cur:
     """Current values read on demand this tick (each entity at most once; unreadable = missing, still send with one line fewer)."""
 
@@ -359,6 +488,13 @@ class _Cur:
 
     def all(self) -> dict[str, dict]:
         return {k: v for k, v in self.d.items() if v}
+
+
+class _NoCur:
+    """For the summary of a part split off earlier: current battery / session energy belong to the new part, do not use them as this part's end values."""
+
+    def num(self, eid: str) -> float | None:
+        return None
 
 
 def _hm(t: datetime) -> str:
@@ -570,9 +706,11 @@ def _tick(ha_call: Callable[[dict], dict], push: Callable[..., str], now: dateti
     sessions: dict = st.setdefault("sessions", {})
     for k in [k for k in sessions if now - _ts(k) > timedelta(days=KEEP_DAYS)]:
         del sessions[k]
+    if st.get("splits"):
+        st["splits"] = [k for k in st["splits"] if now - _ts(k) <= timedelta(days=KEEP_DAYS)]
     window_start = now - timedelta(hours=cfg.lookback_hours)
     try:
-        hist = ha_call({"op": "history", "entity_ids": [CHARGING_STATE, PORT_OPEN],
+        hist = ha_call({"op": "history", "entity_ids": [CHARGING_STATE, PORT_OPEN, ENERGY],
                         "start": window_start.isoformat(timespec="seconds"),
                         "end": now.isoformat(timespec="seconds")})["history"]
         missing = [e for e in (CHARGING_STATE, PORT_OPEN) if not hist.get(e)]
@@ -585,18 +723,20 @@ def _tick(ha_call: Callable[[dict], dict], push: Callable[..., str], now: dateti
         return 1 if st["ha_fail"] >= HA_FAIL_EXIT_AFTER else 0
     st["ha_fail"] = 0
     sc = scan(hist, window_start)
+    apply_splits(sc, st)     # quick re-plug (no Disconnected in between): counter reset / recorded split points → split into two parts
     session = sc["current"]
     cur = _Cur(ha_call, log)
     if cp is None:
-        return _legacy(session, sessions, st, spath, cur, push, now, cfg, log)
+        return _legacy(session, sessions, st, spath, cur, push, now, cfg, log, say)
 
-    key = session["start"].astimezone(timezone.utc).isoformat(timespec="seconds") if session else None
+    key = _key(session["start"]) if session else None
     rec = sessions.setdefault(key, {}) if session else None
     mins = (now - session["start"]).total_seconds() / 60 if session else 0.0
-    # Sessions that were unplugged, got a plug-in push, and still lack a summary
-    pend = []
-    for e in sc["ended"]:
-        k = e["start"].astimezone(timezone.utc).isoformat(timespec="seconds")
+    # Unplugged sessions (including parts split off) that got a plug-in push and still lack a summary
+    pend: list = []
+
+    def add_pend(e: dict) -> None:
+        k = _key(e["start"])
         r = sessions.get(k)
         if r and (r.get("plug") or {}).get("status") and _sendable(r, "summary") and not r.get("summary_skip"):
             if (now - e["end"]).total_seconds() / 60 > cfg.summary_max_min:
@@ -604,12 +744,17 @@ def _tick(ha_call: Callable[[dict], dict], push: Callable[..., str], now: dateti
             else:
                 pend.append((k, r, e))
 
+    for e in sc["ended"]:
+        add_pend(e)
+
     # ---- Read ChargePoint (read-only; only as often as needed) ----
     cpst = st.setdefault("cp", {})
     last = _ts(cpst["last_call"]) if cpst.get("last_call") else None
     since = (now - last).total_seconds() / 60 if last else 1e9
     live = session is not None and not session["clamped"]
     urgent = live and (rec.get("mode") in (None, "fallback") or (rec.get("mode") == "other" and mins < 30))
+    # just stopped / resumed: maybe unplugged (and quickly re-plugged) with Disconnected missed by telemetry; re-read ChargePoint to see whether the session id changed
+    urgent = urgent or bool(live and session.get("wobble") and now - session["wobble"] <= WOBBLE_WATCH)
     # A cpover repeat slot is due this tick -> re-read ChargePoint first; if the session finished between polls, don't announce (don't judge from a cp_poll_min-old cache)
     # If the re-read fails, announce from cache: the source of truth for stopping is HA's plug state (read live every tick); when ChargePoint is unreadable, an extra announcement beats silently paying idle fees
     fe0 = _free_end(rec) if live and rec.get("mode") == "cp" else None
@@ -632,12 +777,35 @@ def _tick(ha_call: Callable[[dict], dict], push: Callable[..., str], now: dateti
                 t, b = auth_msg(snap["kind"])
                 _send(push, st, spath, cpst, now.strftime("%Y-%m-%dT%H"), "notice", t, b, now, log)
 
+    # ---- ChargePoint session id changed = unplugged and re-plugged into a new session: settle the old part as unplugged, time the new one afresh ----
+    if live and snap and snap["ok"]:
+        new_at = cp_replug(rec, snap["active"], snap["details"], session)
+        if new_at and add_split(st, new_at):
+            old = {"start": session["start"], "end": new_at.replace(microsecond=0), "clamped": session["clamped"], "split": True}
+            log(f"ChargePoint session id {rec['cp']['session_id']} → {snap['active']['session_id']}: splitting {_key(session['start'])}, "
+                f"new session {_key(new_at)} timed afresh")
+            session = sc["current"] = {**session, "start": new_at.replace(microsecond=0), "clamped": False, "wobble": None,
+                                       "is_split": True}
+            sc["ended"].append(old)
+            add_pend(old)
+            if sc.get("cs_at") is not None and sc["cs_at"] < session["start"]:
+                sc["cs"] = None   # the pre-split charging_state belongs to the old part (e.g. Complete), do not read it as the new part being "full"
+            key = _key(session["start"])
+            rec = sessions.setdefault(key, {})
+            mins = (now - session["start"]).total_seconds() / 60
+
     # ---- Current plugged-in session ----
     if live:
         mode0 = rec.get("mode")
         act = snap["active"] if snap and snap["ok"] else None
-        if act and act.get("start") and _ts(act["start"]) < session["start"] - timedelta(minutes=60):
-            log(f"ChargePoint session {act['session_id']} started over 1 hour before plug-in, ignoring")
+        # a newly split part: do not take a session ChargePoint still reports from before the split (id bound to an earlier part / started over 10 min before this one),
+        # wait for the new session id, or the new part binds the old session and the real new id later looks like the same one
+        lo = HELD_MAX if session.get("is_split") else timedelta(minutes=60)
+        used = {str(((sessions.get(_key(e["start"])) or {}).get("cp") or {}).get("session_id")) for e in sc["ended"] if e.get("split")}
+        a0 = act_start(act, snap["details"]) if act else None
+        if act and ((a0 is not None and a0 < session["start"] - lo)
+                    or (session.get("is_split") and str(act["session_id"]) in used)):
+            log(f"ChargePoint session {act['session_id']} started before this plug-in ({'newly split part' if session.get('is_split') else 'over 1 hour'}) or belongs to the previous part, ignoring")
             act = None
         if act and mode0 != "cp":
             c = {"session_id": act["session_id"], "device_id": act.get("device_id"), "start": act.get("start")}
@@ -693,10 +861,7 @@ def _tick(ha_call: Callable[[dict], dict], push: Callable[..., str], now: dateti
                     t, b = unplug_msg("cpover", rec, now, cur, cfg)
                     _send(push, st, spath, rec, key, "cpover", t, b + SAY_NOTE.get(said or "", ""), now, log)
         elif mode == "fallback" or (mode == "cp" and not _price(rec).get("ok")):
-            kind = due(session, now, cfg, rec)
-            if kind:
-                t, b = message(kind, session["start"], now, {e: cur.get(e) for e in (BATTERY, POWER)}, cfg)
-                _send(push, st, spath, rec, key, kind, t, b, now, log)
+            _fixed_remind(say, push, st, spath, rec, key, session, now, cfg, cur, log)
         if (mode and sc["cs"] == "Complete" and _sendable(rec, "full") and (rec.get("plug") or {}).get("status")
                 and not (fe and now >= fe - timedelta(minutes=cfg.unplug_lead_min))):
             t, b = full_msg(rec, now, cur, cfg)
@@ -719,28 +884,26 @@ def _tick(ha_call: Callable[[dict], dict], push: Callable[..., str], now: dateti
             if not done and not waited:
                 continue
             final = done
-        t, b = summary_msg(r, e["end"], e["start"], cur, final)
+        t, b = summary_msg(r, e["end"], e["start"], _NoCur() if e.get("split") else cur, final)
         _send(push, st, spath, r, k, "summary", t, b, now, log)
     _save(spath, st)
     return 0
 
 
-def _legacy(session, sessions, st, spath, cur: _Cur, push, now, cfg: Cfg, log) -> int:
+def _legacy(session, sessions, st, spath, cur: _Cur, push, now, cfg: Cfg, log, say=None) -> int:
     """cp_enabled = 0: pure fixed 3-hour behaviour (2h50m warn / 3h overdue)."""
     if not session:
         _save(spath, st)
         log("not plugged in")
         return 0
-    key = session["start"].astimezone(timezone.utc).isoformat(timespec="seconds")
+    key = _key(session["start"])
     rec = sessions.setdefault(key, {})
     mins = (now - session["start"]).total_seconds() / 60
-    kind = due(session, now, cfg, rec)
-    if kind is None:
+    if due(session, now, cfg, rec) is None:
         _save(spath, st)
         log(f"plugged in {key}{' (before window)' if session['clamped'] else ''}, {_dur(mins)} elapsed, nothing to send this tick")
         return 0
-    title, body = message(kind, session["start"], now, {e: cur.get(e) for e in (BATTERY, POWER)}, cfg)
-    _send(push, st, spath, rec, key, kind, title, body, now, log)
+    _fixed_remind(say, push, st, spath, rec, key, session, now, cfg, cur, log)
     return 0
 
 

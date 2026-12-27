@@ -20,9 +20,9 @@ new files not covered by any card would still take effect, and adding an overlap
   hook entry points `bin/gideon-dev` / `bin/gideon-python`, the feature-card gate's `budget.toml` / `uncovered.txt` / `rule-fixtures-missing.txt`,
   hard-gate card files `docs/features/<GATE_CARDS>.md`), and `GATE_BASENAMES` at any depth (`conftest.py`, and `pytest.toml` / `.pytest.toml` /
   `pytest.ini` / `.pytest.ini` recognized by pytest 9).
-- (2) Reading cards (`devmode.card_gate`): paths and tests owned by `GATE_CARDS` (every card in the AGENTS.md hard-gate table + expert-dev /
-  gate-hardening / headless-gate / expert-gate / dev-review / dev-cli / codex-dev), except under config/ (shared registries are judged separately).
-  A new card in the hard-gate table without updating `GATE_CARDS` -> `test_gate_cards_cover_agents_md_hard_gate_table` is red.
+- (2) Reading cards (`devmode.card_gate`): paths and tests owned by `GATE_CARDS` (the card of every gate in the gate registry `config/gates.toml` + expert-dev /
+  gate-hardening / headless-gate / expert-gate / dev-review / dev-cli / codex-dev / gate-registry), except under config/ (shared registries are judged separately).
+  A new card in the registry without updating `GATE_CARDS` -> `test_gate_cards_cover_agents_md_hard_gate_table` is red.
 - Unreadable cards (bad format / wrong field types / referenced files missing, any exception) or missing hard-gate cards (deleted / renamed,
   `missing_gate_cards`; landcheck checks the start version too): (1) still blocks, `docs/` passes, everything else is blocked (`CARDS_BROKEN`).
 - Unrecognized identity: dispatch marked a code-writing session (`GIDEON_DEV_SESSION` = this session id) but the registry can't tell who it is

@@ -39,10 +39,12 @@ Design decision: Gideon owns scanning and upgrades; dev-harness only changes its
 ## Stage 5: dev-harness handoff (`swscan_handoff.py`)
 - After each fleet run: report `status=fixed` upgrades (merged by host+env+package+version pair; any critical/high -> `--security`) via `upgrade-handoff notify … --source gideon`, plus global / brew auto-upgrades; then one `heartbeat` (`--sweep-id swscan-<UTC date>`, `--machines` = ok hosts, `--upgraded N`).
 - Exit codes: 0 done; 1 keep in `pending` and resend next run (idempotent); 2 bad arguments, recorded in `invalid`; 4 / 255 / 127 entry point broken, keep pending and push one alert per batch. Timeout = not done.
-- Uninstalls are not reported (no "after" version). Never import dev-harness code; only the CLI at `[handoff] bin`.
+- Only upgrades are reported (uninstalls have no "after" version). Never import dev-harness code; only the CLI (`[handoff] bin` in `swscan.toml`); state in `swscan/handoff.json`.
 
 ## Later stages
 Stage 6 global software: `swscan-global.md`; stage 7 remote inventory: `swscan-remote.md`; stage 8 autopull / brew: `swscan-brew.md`.
+Stage 9 (apt first waits one auto-update round; alerts written per machine): last section of `swscan-remote.md`.
+Stage 10 (wrap-up after dev-harness went dormant): `swscan-dormant.md`.
 
 ## Build vs reuse
 Candidates (Apache-2.0): pip-audit (PyPI only), osv-scanner (a Go binary to maintain on every host), Dependabot (GitHub repos only). Security: only package names + versions go to api.osv.dev; dist-info is read, never executed. Conclusion: a thin in-house layer over the public OSV API (no key), because we need multi-environment discovery + ownership + static advisories + visible source failures.

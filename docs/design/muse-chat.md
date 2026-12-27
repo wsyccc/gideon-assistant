@@ -24,7 +24,7 @@ decided only by the owner; Muse's connector permission is never set to "always a
    -> clear, failed (not sent).
 5. **Send**: tap `hatch-send-button`. Any surprise after this is unknown, never resent. Within 15 seconds read back "input cleared AND (more same-text
    bubbles than before OR generation started)"; unreadable -> unknown. Once read, archive the gideon row.
-6. **Wait for the reply** (<= 180 s, dump every 3 s): "Allow / Deny…" appears (tappable or with a tappable parent) -> `approval`, never tapped;
+6. **Wait for the reply** (<= 180 s, dump every 3 s): "Allow / Deny…" appears (recognition: `muse-approve.md`) -> `approval`, never tapped;
    the caller taps via `muse.approve` after verification; not generating, last message from Muse, two identical paragraph reads -> `done`; deadline -> `timeout` (archive what was read and return to the caller; no DM to the owner).
    Our message pushed off screen by a long reply -> hide keyboard, scroll up (max 10 screens), stitch by overlap; can't reach the start -> `truncated`.
    Each dump first runs `rm -f … &&` then `uiautomator dump`; no "dumped to" / not `<hierarchy` -> unreadable (never `Adb.dump_ui`:
@@ -34,7 +34,7 @@ decided only by the owner; Muse's connector permission is never set to "always a
    only Asleep / Dozing count as off); still failing -> `screen_off=false` and the owner is told (the card says what to do).
    Scroll "bottom" = message text and coordinates unchanged.
 
-Sending photos (`album` / `photos`): see `muse-photo.md`.
+Sending photos (`album` / `photos`, including the attachment recheck before send): see `muse-photo.md`.
 
 ## UI reading (from uiautomator on the real device)
 
@@ -79,8 +79,8 @@ off-topic answers, tool requests, incomplete replies are all archived as-is and 
 
 After idle publishing tells Muse to publish, Muse first shows an approval and returns the link only once approved. Next round Gideon uses `peek(sent, ctx)`
 to look: wake -> open the chat (no typing, never tap any button) -> `_collect` scrolls to our message and stitches down -> screen off. Our message not found
--> `found=False`, empty `reply` (never take other Muse paragraphs on screen as the reply — an old listing's link would be taken as this one's); still generating -> `streaming`.
+-> `found=False`, empty `reply` (never take other Muse paragraphs on screen as the reply); still generating -> `streaming`.
 The "reply" counts only Muse paragraphs after our message and before the next user message;
 stitching stops once the next user message appears (a same-text next message is identified by position + paragraphs; undecidable -> truncated, never stitched; ours off screen with nothing to compare on either side also records a gap; criterion `scrolled_down`).
-Waiting for approval with our message off screen -> empty `reply` (an approval sheet covering the chat counts too).
+A Meta AI approval sheet on the first chat screen -> `approval` directly, ⛔ no scrolling (`muse-approve.md`).
 Phone gates as for sending (check-in / lock -> `PhoneBusy`, see idle-publish.md). Archive: `archive_peek`.

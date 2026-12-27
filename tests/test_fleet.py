@@ -23,8 +23,9 @@ FULL_STDOUT = (
     "CLAUDE=/home/alex/.local/bin/claude\n"
     "CODEX=/home/alex/.local/bin/codex\n"
     "CODEX_HOOKS=trusted\n"
+    "CODEX_SESSION_HOOKS=trusted\n"
     "VENV_RC=0\n"
-    "VENV_MSG=venv 就绪:/home/alex/Personal/Gideon/.venv(Python 3.15.0)\n"
+    "VENV_MSG=venv ready: /home/alex/Personal/Gideon/.venv (Python 3.15.0)\n"
     "INITDB=/home/alex/.local/opt/postgresql@16/bin\n"
 )
 
@@ -57,8 +58,8 @@ def test_build_script_uses_given_repo_rel():
 def test_parse_fields_normal_output():
     caps = FL.parse_fields(FULL_STDOUT)
     assert caps == {"python": "Python 3.12.3", "psql": True, "adb": False, "claude": True, "codex": True,
-                    "venv_ok": True, "venv_detail": "venv 就绪:/home/alex/Personal/Gideon/.venv(Python 3.15.0)",
-                    "initdb": True, "codex_hooks": "trusted"}
+                    "venv_ok": True, "venv_detail": "venv ready: /home/alex/Personal/Gideon/.venv (Python 3.15.0)",
+                    "initdb": True, "codex_hooks": "trusted", "codex_session_hooks": "trusted"}
 
 
 def test_parse_fields_codex_hooks_untrusted():
@@ -71,6 +72,36 @@ def test_parse_fields_codex_hooks_untrusted():
         "capabilities": caps, "error": ""}}}
     out = FL.render(snap)
     assert "codex_hooks=untrusted" in out and "does not trust this repo's hooks" in out
+
+
+def test_codex_session_hooks_probed_and_flagged():
+    # Red if: fleet doesn't probe hook trust in the dispatch session dir (trust in default ~/.codex doesn't cover the session's own CODEX_HOME) /
+    #         render stays silent when the read-back isn't trusted / the probe script skips `codex-hooks oneline --session` / a missing line still counts as fully probed
+    assert "codex-hooks oneline --session" in FL.build_script()
+    text = FULL_STDOUT.replace("CODEX_SESSION_HOOKS=trusted", "CODEX_SESSION_HOOKS=mixed:untrusted=4")
+    caps = FL.parse_fields(text)
+    assert caps is not None and caps["codex_session_hooks"] == "mixed:untrusted=4"
+    snap = {"schema": FL.SCHEMA_VERSION, "machines": {"friday": {
+        "last_probe_attempt": "t", "last_probe_ok": True, "last_seen": "t", "probed_from": "friday",
+        "capabilities": caps, "error": ""}}}
+    out = FL.render(snap)
+    assert "codex_session_hooks=mixed:untrusted=4" in out and "dispatch won't start codex" in out
+    assert "dispatch won't start codex" not in FL.render({**snap, "machines": {"friday": {
+        **snap["machines"]["friday"], "capabilities": FL.parse_fields(FULL_STDOUT)}}})
+    assert FL.parse_fields(FULL_STDOUT.replace("CODEX_SESSION_HOOKS=trusted\n", "")) is None
+
+
+def test_old_snapshot_entry_upgraded_not_dropped(tmp_path):
+    # Red if: after a schema bump, old records of unreachable machines (mac, no ssh) are dropped as bad shape, taking the other capabilities with them
+    old = {k: v for k, v in FL.parse_fields(FULL_STDOUT).items() if k != "codex_session_hooks"}
+    entry = {"last_probe_attempt": "t", "last_probe_ok": True, "last_seen": "t", "probed_from": "mac",
+             "capabilities": old, "error": ""}
+    FL.save_snapshot(tmp_path, {"schema": 2, "machines": {"mac": entry}})
+    got = FL.load_snapshot(tmp_path)["machines"]["mac"]["capabilities"]
+    assert got == {**old, "codex_session_hooks": ""}
+    broken = {k: v for k, v in old.items() if k != "psql"}
+    FL.save_snapshot(tmp_path, {"schema": 2, "machines": {"mac": {**entry, "capabilities": broken}}})
+    assert FL.load_snapshot(tmp_path)["machines"] == {}                  # more than the new keys missing → still treated as bad
 
 
 def test_parse_fields_codex_not_installed_leaves_hooks_empty():
@@ -138,9 +169,9 @@ def test_build_script_reports_no_initdb_when_incomplete(tmp_path, monkeypatch):
 
 def test_parse_fields_venv_not_ready():
     text = FULL_STDOUT.replace("VENV_RC=0", "VENV_RC=3").replace(
-        "VENV_MSG=venv 就绪:/home/alex/Personal/Gideon/.venv(Python 3.15.0)", "VENV_MSG=venv:Python 无,要求 3.15.0")
+        "VENV_MSG=venv ready: /home/alex/Personal/Gideon/.venv (Python 3.15.0)", "VENV_MSG=venv: Python none, requires 3.15.0")
     caps = FL.parse_fields(text)
-    assert caps["venv_ok"] is False and "要求" in caps["venv_detail"]
+    assert caps["venv_ok"] is False and "requires" in caps["venv_detail"]
 
 
 def test_parse_fields_missing_required_line_returns_none():

@@ -24,7 +24,7 @@ FLOW = {
     "revising": {"drafted", "researched", "withdrawn"},
     "approved": {"reviewing", "listed", "revising", "withdrawn"},
     # Publishing (idle/publish.py): reviewing = push photos / Muse review / wait for owner decision on edits; publishing = Muse told to publish,
-    # waiting for the link read-back. Sub-steps in draft.publish.stage; -> listed can also come from the owner tapping a button after publishing manually.
+    # waiting for the link read-back. Sub-steps in draft.publish.stage; -> listed can also come from the owner tapping a button after checking an unknown outcome.
     "reviewing": {"reviewing", "publishing", "listed", "revising", "chatting", "withdrawn"},
     "publishing": {"publishing", "listed", "withdrawn"},
     "listed": {"listed", "sold", "withdrawn"},

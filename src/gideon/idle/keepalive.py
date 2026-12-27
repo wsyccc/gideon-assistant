@@ -21,7 +21,9 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from ..connectors.museapprove import price_of
 from ..dev.backlogdb import lit
+from . import keepalive_assistant as A
 from . import buyers as B
 from . import publish as P
 from .draft import card, md
@@ -45,7 +47,9 @@ MAX_ITEMS = 8                         # max items per question (MAX_LEN 1500 cha
 KIND = "keepalive_price"
 HOME_TZ = B.HOME_TZ
 STATES = ("ACTIVE", "SOLD", "EXPIRED", "REMOVED", "UNKNOWN")
-KEYS = ("REF", "STATUS", "EXPIRES", "PRICE", "RENEW", "CANNOT")
+ASSISTANT_WAIT = timedelta(hours=24)  # how long after registering a platform question without a new status before asking the owner
+ASSISTANT_TRIES = 3                   # max attempts to answer a platform question when the executor explicitly failed
+KEYS = ("REF", "STATUS", "EXPIRES", "PRICE", "RENEW", "ASSISTANT", "CANNOT")
 _KEY = re.compile(r"(?<![A-Za-z_])\**(" + "|".join(KEYS) + r")\**\s*:\s*\**", re.I)
 _DATE_FMTS = ("%Y-%m-%d", "%Y/%m/%d", "%b %d, %Y", "%B %d, %Y", "%b %d %Y", "%B %d %Y")
 
@@ -64,16 +68,18 @@ def _in_hours(now: datetime) -> bool:
 
 # ---------------- pure functions: prompts and parsing ----------------
 
-def status_prompt(items: list[dict]) -> str:
+def status_prompt(items: list[dict], tag: str = "") -> str:
     """Read-only status check. Never write "don't call any tools": Muse needs tools to read Your listings, and with that phrasing it replied "no tools, can't check"."""
     rows = "; ".join(f'REF {it["id"]} "{B._title(it)[:80]}"' for it in items[:MAX_ITEMS])
     return B.app_safe(
-        "Hi Muse, this is Gideon with a read-only check for Alex: use only your read-only Marketplace access to look; "
-        "do not change, renew or relist anything, do not message buyers and do not call ask_owner or record_sale for "
-        f"this. Look at these Facebook Marketplace listings of Alex in Your listings: {rows}. Reply with one block per listing, blocks separated by a line ---, each block exactly "
-        "these lines: REF: the ref above. STATUS: ACTIVE, SOLD, EXPIRED, REMOVED or UNKNOWN. EXPIRES: the date the "
-        "listing expires or needs renewing as YYYY-MM-DD, or UNKNOWN. PRICE: the price now shown, number only. RENEW: "
-        "YES if Marketplace offers Renew for it right now, otherwise NO.")
+        "Hi Muse, this is Gideon with a read-only check for Alex: use only read-only Marketplace access; "
+        "do not change, renew or relist anything, do not message buyers, do not call ask_owner or record_sale. "
+        f"Check these listings in Your listings and Messenger: {rows}. One block per listing, separated by a line ---, exactly "
+        "these lines: REF: the ref above. STATUS: ACTIVE, SOLD, EXPIRED, REMOVED or UNKNOWN. EXPIRES: the expiry or "
+        "renew-by date as YYYY-MM-DD, or UNKNOWN. PRICE: price shown, number only. RENEW: "
+        "YES if Marketplace offers Renew now, otherwise NO. ASSISTANT: PENDING if Facebook's Marketplace Assistant bot "
+        "in Messenger still awaits an answer about it, else NONE."
+        + (f" Check {tag}." if tag else ""))       # unique per message: peek matches on the original text, ⛔ never take an old reply to an identical query as this one
 
 
 def renew_prompt(it: dict) -> str:
@@ -127,8 +133,12 @@ def parse_status(reply: str, refs: list[str]) -> tuple[dict, bool]:
             bad = True
             continue
         exp = parse_date(b.get("EXPIRES", ""))
-        out[ref] = {"state": st, "expires": exp.isoformat() if exp else None, "price": P.price_of(b.get("PRICE")),
+        out[ref] = {"state": st, "expires": exp.isoformat() if exp else None,
+                    "price": price_of(b.get("PRICE", "").rstrip(" .!")),   # a price only if the whole cell is one: "unreadable, was 15" ⛔ is not the current price
                     "renew": {"YES": True, "NO": False}.get(b.get("RENEW", "").upper().strip(" .,!"))}
+        asst = b.get("ASSISTANT", "").upper().strip(" .,!")
+        if asst in ("PENDING", "NONE") and not b.get("CANNOT"):      # CANNOT in the same block = not verified, not recorded; only the whole cell being this word counts ("NONE, could not verify" = not stated); not asked / old replies lack the cell = not recorded
+            out[ref]["assistant"] = asst
     return out, bool(out) and not bad and set(out) == set(refs)
 
 
@@ -157,15 +167,8 @@ def renewed(rn: dict, s: dict) -> bool:
 
 
 def current_price(it: dict) -> float | None:
-    """Current price: latest status check reading (follows external price changes) > read-back-verified price change > listing read-back > final draft > draft."""
-    d = it.get("draft") or {}
-    ka = d.get("keepalive") or {}
-    pub = d.get("publish") or {}
-    for v in ((ka.get("status") or {}).get("price"), ka.get("price_cad"), (pub.get("listing") or {}).get("price_cad"),
-              (pub.get("final") or {}).get("price_cad"), d.get("price_cad")):
-        if isinstance(v, (int, float)) and v > 0:
-            return float(v)
-    return None
+    """Current price: same as buyers.listed_price (the confirmation card's "list price" uses it too, so price-drop and confirmation cards share one original price)."""
+    return B.listed_price(it)
 
 
 def _round_down(v: float) -> int:
@@ -260,78 +263,61 @@ def _state_path() -> Path:
 
 def _verifying(it: dict) -> bool:
     ka = _ka(it)
-    return (ka.get("renew") or {}).get("state") == "claimed" or (ka.get("suggest") or {}).get("state") == "approved"
+    return ((ka.get("renew") or {}).get("state") == "claimed" or (ka.get("suggest") or {}).get("state") == "approved"
+            or ((ka.get("assistant") or {}).get("pending") or {}).get("state") == "claimed")
 
 
 def need_check(it: dict, now: datetime) -> bool:
-    s = _ka(it).get("status") or {}
+    ka = _ka(it)
+    s = ka.get("status") or {}
     if not s.get("at"):
         return True
+    if ka.get("check_now") and _iso(s.get("asked") or s["at"]) <= _iso(ka["check_now"]):
+        return True                   # check triggered by a platform reminder: wants a new reading asked after registration
     return now - _iso(s["at"]) >= (VERIFY_GAP if _verifying(it) else CHECK_GAP)
 
 
 def _check(store: Store, listed: list[dict], st: dict, deps) -> str:
-    now = deps.now()
-    pend = st.get("pending")
-    if pend:
-        if now - _iso(pend["at"]) > STATUS_WAIT:
-            st.pop("pending", None)
-            return "status_gave_up"
-        try:
-            got = deps.peek(pend["sent"], f"{pend['rid']}-pk{int(pend.get('polls', 0))}")
-        except Exception as e:          # phone not driven (check-in window / held): look again next round
-            return f"status_peek_skip:{type(e).__name__}"
-        pend["polls"] = int(pend.get("polls", 0)) + 1
-        if got.get("found") and got.get("status") == "done" and not got.get("truncated"):
-            st.pop("pending", None)
-            return _on_status(store, str(got.get("reply", "")), pend["rid"], pend["refs"], deps, asked=pend["at"])
-        if got.get("status") == "approval" and not pend.get("told"):
-            return "status_" + _status_allow(deps, pend)
-        return "status_waiting"
-    if not _in_hours(now):
-        return "quiet_hours"
-    if st.get("retry_at") and now < _iso(st["retry_at"]):
-        return "retry_later"
-    if st.get("last_try") and now - _iso(st["last_try"]) < VERIFY_GAP:
-        return "not_due"
-    todo = sorted((it for it in listed if need_check(it, now)), key=lambda it: (_ka(it).get("status") or {}).get("at") or "")
-    if not todo:
-        return "not_due"
-    items = todo[:MAX_ITEMS]
-    text = status_prompt(items)
-    refs = [it["id"] for it in items]
-    rid = f"idle-ka-{now.strftime('%Y%m%d%H%M')}"
-    status, res, msg = deps.chat(text, rid)
-    if status == "failed":              # not sent: retry after FAIL_GAP (rid per minute, new id)
-        st["retry_at"] = (now + FAIL_GAP).isoformat()
-        return f"status_failed:{msg[:60]}"
-    st["last_try"] = now.isoformat()
-    st.pop("retry_at", None)
-    rs = str(res.get("reply_status", ""))
-    if status == "succeeded" and rs == "done" and not res.get("truncated"):
-        return _on_status(store, str(res.get("reply", "")), rid, refs, deps, asked=now.isoformat())
-    # Incomplete / awaiting approval / unknown: a read-only question; look back over the next rounds (never resend the same message)
-    st["pending"] = {"sent": text, "rid": rid, "at": now.isoformat(), "polls": 0, "refs": refs}
-    if rs == "approval":
-        return f"status_pending:{status}/{rs}/" + _status_allow(deps, st["pending"])
-    return f"status_pending:{status}/{rs}"
+    """One round of read-only status checking: look back at the last message, or ask a batch when due. Order and branches are graph `idle-keepalive-check` (keepaliveflow)."""
+    from . import keepaliveflow as KF
+    return KF.check(store, listed, st, deps)
 
 
 def auto_allow(deps, expect: dict, rid: str) -> tuple[str, str]:
     """Tap Muse's approval sheet after verification via muse.approve -> (allow / deny / skip / none / failed / unknown, reason).
-    No deps.approve -> skip. deps.approve raising = unknown whether it tapped -> unknown (callers must not re-tap)."""
-    fn = getattr(deps, "approve", None)
-    if fn is None:
-        return "skip", "这台机器没接自动点审批"
-    try:
-        status, res, msg = fn(expect, rid)
-    except Exception as e:
-        return "unknown", f"{type(e).__name__}: {e}"[:200]
-    if status in P.NOT_RUN:
+    No deps.approve -> skip. deps.approve raising = unknown whether it tapped -> unknown (callers must not re-tap). Uses the shared subgraph approvalflow."""
+    from . import approvalflow as AF
+    return AF.run(_AutoSheet(deps, expect, rid))
+
+
+class _AutoSheet:
+    """Sheet for status-check / renewal approvals: the caller records "about to tap" first (renewal renew.state=sent / status check approves+1); returns (verdict, reason)."""
+
+    def __init__(self, deps, expect: dict, rid: str):
+        self.deps, self.expect, self.rid = deps, expect, rid
+
+    def guard(self) -> tuple[str, str] | None:
+        return ("skip", "这台机器没接自动点审批") if getattr(self.deps, "approve", None) is None else None
+
+    def claim(self) -> tuple[dict, str]:
+        return self.expect, self.rid
+
+    def click(self, expect: dict, rid: str):
+        try:
+            return self.deps.approve(expect, rid)
+        except Exception as e:
+            return "raised", {}, f"{type(e).__name__}: {e}"
+
+    def not_run(self, status: str, msg: str) -> tuple[str, str]:
         return "failed", f"{status}:{str(msg)[:200]}"
-    if status != "succeeded":
-        return "unknown", f"点了审批单但没读回结果({status})"
-    return str(res.get("decision") or "skip"), "；".join(str(r) for r in res.get("reasons") or [])[:300]
+
+    def unknown(self, status: str, msg: str) -> tuple[str, str]:
+        return "unknown", str(msg)[:200] if status == "raised" else f"点了审批单但没读回结果({status})"
+
+    def allow(self, res: dict) -> tuple[str, str]:
+        return str(res.get("decision") or "skip"), "；".join(str(r) for r in res.get("reasons") or [])[:300]
+
+    vanished = deny = skip = allow      # only reports the verdict here; the caller decides what to do
 
 
 def _status_allow(deps, pend: dict) -> str:
@@ -380,7 +366,7 @@ def _on_status(store: Store, reply: str, rid: str, refs: list[str], deps, asked:
                                                                  "Gideon 问 Muse 这条广告的到期时间,没认出它的回答(⛔ 不猜,"
                                                                  "这轮不续期)。**Muse 原话**:\n" + (reply[:1200] or "(空)"))))
                 continue
-            out.append(f"{ref}={_apply_status(store, it, {**s, 'at': now.isoformat(), 'rid': rid, 'asked': asked or now.isoformat()})}")
+            out.append(f"{ref}={_apply_status(store, it, {**s, 'exact_price': True, 'at': now.isoformat(), 'rid': rid, 'asked': asked or now.isoformat()})}")
         except Conflict:
             out.append(f"{ref}=conflict")
     return "status:" + ",".join(out) + ("" if ok else "/partial")
@@ -391,6 +377,8 @@ def _apply_status(store: Store, it: dict, s: dict) -> str:
     prev = _ka(it).get("status") or {}
     ka = {**_ka(it), "status": s}
     ka.setdefault("since", s["at"])
+    if ka.get("check_now") and _iso(s.get("asked") or s["at"]) > _iso(ka["check_now"]):
+        ka.pop("check_now")               # the check triggered by a platform reminder got its reading (only for a message asked after registration; a late peek of an old reply doesn't count)
     if not _noexp(s):                     # the continuous streak broke (expiry / Renew read / RENEW unstated / not live): the 14 days restart next time
         ka.pop("noexp_from", None)
     elif not ka.get("noexp_from"):        # streak start; if the last stored reading before the upgrade was the same, count from it
@@ -416,6 +404,8 @@ def _apply_status(store: Store, it: dict, s: dict) -> str:
                 f"{s.get('expires') or '读不到'}(续期前 {rn.get('old_expires') or '未知'})。请到 Your listings 看一眼,需要就点 "
                 "Renew。⛔ Gideon 不会再自动续这一期。")))
             tags.append("renew_unverified")
+    ka, tag = _assistant_readback(ka, s)
+    tags += tag
     sg = dict(ka.get("suggest") or {})
     if sg.get("state") == "approved":     # price-change read-back: the read current price = the price the owner approved; an unreadable price also times out with a reminder
         if s.get("price") is not None and round(float(s["price"]), 2) == round(float(sg["to"]), 2):
@@ -424,7 +414,7 @@ def _apply_status(store: Store, it: dict, s: dict) -> str:
         elif _iso(s["at"]) - _iso(sg["relay_done_at"]) > VERIFY_MAX:
             ka["suggest"] = {**sg, "state": "unverified"}
             notes.append((f"idle-ka:{it['id']}:pricefail:{sg.get('ask')}", _info_card(
-                it, "⚠️ 改价没读回", "red", f"你同意降到 C${_money(sg['to'])},Muse 回了 OK,但 {VERIFY_MAX.days} 天内读到的现价是 "
+                it, "⚠️ 改价没读回", "red", f"你同意降到 C${_money(sg['to'])},已转告 Muse,但 {VERIFY_MAX.days} 天内读到的现价是 "
                 f"{'C$' + _money(s['price']) if s.get('price') is not None else '读不到'}。请到 Your listings 看一下价。")))
             tags.append("price_unverified")
     if s["state"] in ("SOLD", "REMOVED") and ka.get("gone_told") != s["state"]:
@@ -469,110 +459,93 @@ def noexp_since(it: dict, ka: dict) -> datetime | None:
     Continuous streak: reading an expiry / Renew / unstated RENEW / not live in between breaks it and restarts next time."""
     pub = (it.get("draft") or {}).get("publish") or {}
     rn = ka.get("renew") or {}
-    ts = [pub.get("sent_at"), ka.get("since"), ka.get("noexp_from"), rn.get("at"), rn.get("verified_at")]
+    ts = [pub.get("sent_at"), ka.get("since"), ka.get("noexp_from"), rn.get("at"), rn.get("verified_at"),
+          (ka.get("assistant") or {}).get("verified_at")]      # answered the platform's "still selling" and read back = the platform renewed one period
     got = [_iso(t) for t in ts if t]
     return max(got) if got else None
+
+
+# ---------------- owner repriced on the platform: the record follows ----------------
+
+def _price_step(store: Store, it: dict, deps) -> str:
+    """The price read by the status check differs from the record (the owner changed it on Marketplace) -> the record follows the platform (owner-confirmed rule); ⛔ no question.
+    Only live readings not older than the last price record count; below the floor, record it and tell the owner once (the floor appears only on cards to the owner)."""
+    ka = _ka(it)
+    s = ka.get("status") or {}
+    d = it.get("draft") or {}
+    price, old = s.get("price"), d.get("price_cad")
+    # exact_price: a price stored by the old reading (digits pulled from a wordy field) is never written to the record; wait for the next reading
+    if s.get("state") != "ACTIVE" or not price or price <= 0 or not s.get("at") or not s.get("exact_price"):
+        return ""
+    if ka.get("price_at") and _iso(s["at"]) < _iso(ka["price_at"]):
+        return ""
+    if isinstance(old, (int, float)) and round(float(old), 2) == round(float(price), 2):
+        return ""
+    new = int(price) if float(price).is_integer() else round(float(price), 2)
+    ka = {**ka, "price_cad": new, "price_at": s["at"], "price_sync": {"from": old, "to": new, "at": s["at"]}}
+    floor = B.floor_of(it)
+    notes = []
+    if floor is not None and new < floor:
+        notes.append((f"idle-ka:{it['id']}:price-floor:{_money(new)}", _info_card(
+            it, "平台现价低于你设的底价", "orange",
+            f"Marketplace 上现价是 C${_money(new)},低于底价 C${_money(floor)}〔仅你可见〕。Gideon 已按平台现价记下;"
+            "不是你改的话请到 Your listings 改回来。")))
+    _save(store, {**it, "draft": {**d, "price_cad": new}}, ka, *notes)
+    return f"price_synced:{_money(old) if isinstance(old, (int, float)) else '无'}->{_money(new)}"
+
+
+# ---------------- platform "Have you sold this item?": answered from the record ----------------
+
+def _assistant_readback(ka: dict, s: dict) -> tuple[dict, list[str]]:
+    """The status question asked after answering (claimed): done only if live and the platform question is no longer pending (ASSISTANT: NONE); ⛔ Muse merely saying it answered is not trusted."""
+    a = dict(ka.get("assistant") or {})
+    p = dict(a.get("pending") or {})
+    if p.get("state") != "claimed" or not p.get("sent_at"):
+        return ka, []
+    if _iso(s.get("asked") or s["at"]) > _iso(p["sent_at"]) and s.get("state") == "ACTIVE" and s.get("assistant") == "NONE":
+        a["pending"] = {**p, "state": "done", "verified_at": s["at"]}
+        a["verified_at"] = s["at"]
+        return {**ka, "assistant": a}, ["assistant_verified"]
+    return ka, []
+
+
+def _asst_title(it: dict) -> str:
+    return B._title(it)
+
+
+def _assistant_owner(store: Store, it: dict, ka: dict, p: dict, why: str) -> str:
+    """Record unclear (live in the DB but Muse reads it isn't / no new status for too long): ⛔ no automatic answer, send an info card for the owner to decide."""
+    a = {**(ka.get("assistant") or {}), "pending": {**p, "state": "owner", "reason": why}}
+    _save(store, it, {**ka, "assistant": a}, (f"idle-ka:{it['id']}:asst-owner:{p.get('sig')}", _info_card(
+        it, "平台问广告卖了没,记录对不上", "orange",
+        f"Facebook 的 Marketplace Assistant 问「{p.get('said', '')[:120]}」。{why}\nGideon 没替你答。已经卖了:等 Muse 的 record_sale "
+        "确认单(或告诉 gideon 记成交);还在卖:在 Messenger 里选「没卖」。")))
+    return "assistant_owner"
+
+
+def _assistant_fail(store: Store, it: dict, ka: dict, p: dict, why: str, state: str = "failed") -> str:
+    a = {**(ka.get("assistant") or {}), "pending": {**p, "state": state, "reason": why}}
+    _save(store, it, {**ka, "assistant": a}, (f"idle-ka:{it['id']}:asst-{state}:{p.get('sig')}", _info_card(
+        it, "⚠️ 平台提问没答成" if state == "failed" else "⚠️ 平台提问结果不明", "red",
+        f"Facebook 的 Marketplace Assistant 问「{p.get('said', '')[:120]}」,Gideon 叫 Muse 回「还没卖」:{why}\n请在 Messenger 的这条"
+        "对话里自己选「没卖」。⛔ Gideon 不会重发。")))
+    return "assistant_" + state
+
+
+def _assistant_step(store: Store, it: dict, deps) -> str:
+    """A registered platform question (state=todo): wait for a status read after registration -> if live, reply "not sold yet" via Muse (**persist sent before asking**, a new
+    request_id only on failed, unknown is never resent); after replying it is claimed, done only when a separate question reads ASSISTANT: NONE; live in the DB but Muse reads otherwise /
+    no new status -> ask the owner. "Sold" items are not in listed, the buyer stage doesn't read them, so the platform question never arrives here. Graph `idle-keepalive-assistant`."""
+    from . import keepaliveflow as KF
+    return KF.assistant(store, it, deps)
 
 
 # ---------------- renewal (write: persist first, then ask Muse) ----------------
 
 def _renew_step(store: Store, it: dict, deps) -> str:
-    now = deps.now()
-    ka = _ka(it)
-    s = ka.get("status") or {}
-    rn = dict(ka.get("renew") or {})
-    st = rn.get("state")
-    if st == "sent":                      # last round asked Muse without recording a result: never resend
-        return _renew_unknown(store, it, ka, rn, "叫 Muse 续期之后没记下结果(进程中断)")
-    if st == "claimed" and _in_hours(now):
-        return _renew_late_approval(store, it, ka, rn, s, deps)
-    if st == "claimed" or not s.get("at") or now - _iso(s["at"]) > CHECK_GAP or not _in_hours(now):
-        return ""                         # awaiting read-back / status too old (wait for the next check) / no waking the phone at night
-    if not renew_due(s, now.astimezone(HOME_TZ).date()):
-        if st == "todo":                  # not sent last time and no longer needs renewal (sold / removed / expiry farther away): cancel, never ask again
-            _save(store, it, {**ka, "renew": {**rn, "state": "cancelled", "reason": f"最新状态 {s.get('state')} 不用续期"}})
-            return "renew_cancelled"
-        return ""
-    if st != "todo":
-        per = s.get("expires") or "noexp"
-        same = rn.get("for") == per and per != "noexp"      # unreadable expiry has no "period" to compare; only the cooldown applies
-        old = rn.get("for") or "noexp"
-        stale = "noexp" in (per, old) or per <= old    # no expiry later than that period read = no proof of a new period (if that period was unreadable, nothing read proves anything)
-        if st in ("failed", "unknown", "done", "cancelled") and not rn.get("released_at") and (
-                same or now - _iso(rn["at"]) < RENEW_COOLDOWN or (_ambiguous(rn) and stale)):
-            return ""                     # this period was already renewed / failed / unknown: never ask again (failed / unknown already told the owner);
-                                          # unknown / read-back timeout aren't released by the cooldown either; needs a new expiry or owner release
-        rn = {"state": "todo", "tries": 0, "for": per, "old_expires": s.get("expires"), "round": _round_no(rn) + 1}
-    elif (s.get("expires") or "noexp") != rn.get("for"):  # expiry changed on retry: period / read-back baseline follow this send's state
-        rn = {**rn, "for": s.get("expires") or "noexp"}
-    tries = int(rn.get("tries", 0))
-    # round = this item's renewal round (incremented each time, not by clock): renewing the same period again after cooldown / owner release needs a new request_id
-    # (otherwise the executor replays the old receipt without sending); old records without round have no -r segment in rid, so no collision
-    rid = f"idle-renew-{it['id']}-{rn['for']}" + (f"-r{rn['round']}" if rn.get("round") else "") + f"-{tries}"
-    # The read-back baseline follows the state **at this send** (on retry the state may have changed: first triggered by Renew but unsent, Renew gone on retry)
-    rn = {**rn, "state": "sent", "rid": rid, "at": now.isoformat(), "old_expires": s.get("expires"),
-          "renew_seen": s.get("renew") is True}
-    it = _save(store, it, {**ka, "renew": rn})          # persist state=sent first, then ask Muse
-    ka = _ka(it)
-    status, res, msg = deps.chat(renew_prompt(it), rid)
-    if status == "failed":                # executor explicitly didn't send: retry with a new request_id
-        tries += 1
-        if tries < RENEW_TRIES:
-            _save(store, it, {**ka, "renew": {**rn, "state": "todo", "tries": tries, "last_error": msg[:200]}})
-            return "renew_retry"
-        rn = {**rn, "state": "failed", "tries": tries, "reason": f"连续 {tries} 次没发出去:{msg[:120]}"}
-        _save(store, it, {**ka, "renew": rn}, _renew_fail_notice(it, rn))
-        return "renew_failed"
-    if status != "succeeded":
-        return _renew_unknown(store, it, ka, rn, f"叫 Muse 续期的消息结果不明({status}:{msg[:80]})")
-    reply, rs = str(res.get("reply", "")), str(res.get("reply_status", ""))
-    why = P.said_cannot(reply) if rs == "done" else ""
-    if why:
-        rn = {**rn, "state": "failed", "reply": reply[:600], "reason": f"Muse 说续不了:{why[:200]}"}
-        _save(store, it, {**ka, "renew": rn}, _renew_fail_notice(it, rn))
-        return "renew_cannot"
-    # Muse saying it renewed (or awaiting approval / incomplete) only counts as claimed: done only when a separate question reads the new expiry (_apply_status)
-    claimed = parse_date(P.fields(reply).get("EXPIRES", "")) if rs == "done" else None
-    rn = {**rn, "state": "claimed", "reply": reply[:600], "reply_status": rs,
-          "claimed_expires": claimed.isoformat() if claimed else None}
-    notes = []
-    if rs == "approval":                  # Muse awaits approval: verify the renewal sheet (title / current price) and tap it ourselves
-        d, why = auto_allow(deps, renew_expect(it, s), f"{rid}-ap")
-        rn["approve"] = {"decision": d, "reason": why}
-        if d == "deny":                   # sheet mismatched and deny was tapped: not renewed; red card asks the owner to look
-            rn = {**rn, "state": "failed", "reason": f"Muse 的续期审批单对不上,Gideon 点了拒绝:{why}"}
-            _save(store, it, {**ka, "renew": rn}, _renew_fail_notice(it, rn))
-            return "renew_denied"
-        if d not in ("allow", "none"):     # none = no sheet on screen any more (a later status check reads back the expiry)
-            notes.append((f"idle-ka:{it['id']}:renewallow:{rid}", _info_card(
-                it, "Muse 续期的审批要你看一眼", "blue", f"Muse 要续期这条广告,在 MI 6 的 Meta AI App 里等批准,Gideon 这次没替你点:"
-                f"{why or d}\n请在手机上核对是续期这一条再点允许。批了之后 Gideon 会再查一次到期时间核对。")))
-    _save(store, it, {**ka, "renew": rn}, *notes)
-    return "renew_claimed"
-
-
-def _renew_late_approval(store: Store, it: dict, ka: dict, rn: dict, s: dict, deps) -> str:
-    """The renewal message didn't finish that round (streaming / timeout / unmatched): the approval sheet may appear later. Within STATUS_WAIT, each round
-    looks via muse.approve (it reads the screen itself; no sheet = none), at most STATUS_APPROVE_MAX times; tapped / denied / can't tap handled as in the same round."""
-    tries = int(rn.get("late_tries", 0))
-    if (rn.get("reply_status") not in ("streaming", "timeout", "unmatched") or rn.get("approve")
-            or tries >= STATUS_APPROVE_MAX or deps.now() - _iso(rn["at"]) > STATUS_WAIT):
-        return ""
-    d, why = auto_allow(deps, renew_expect(it, s), f"{rn['rid']}-apl{tries}")
-    rn = {**rn, "late_tries": tries + 1}
-    if d == "none":                       # not shown yet (or already tapped away): look again next round
-        _save(store, it, {**ka, "renew": rn})
-        return "renew_late_none"
-    rn["approve"] = {"decision": d, "reason": why, "late": True}
-    if d == "deny":
-        rn = {**rn, "state": "failed", "reason": f"Muse 的续期审批单对不上,Gideon 点了拒绝:{why}"}
-        _save(store, it, {**ka, "renew": rn}, _renew_fail_notice(it, rn))
-        return "renew_denied"
-    notes = [] if d == "allow" else [(f"idle-ka:{it['id']}:renewallow:{rn['rid']}", _info_card(
-        it, "Muse 续期的审批要你看一眼", "blue", f"Muse 要续期这条广告,在 MI 6 的 Meta AI App 里等批准,Gideon 这次没替你点:"
-        f"{why or d}\n请在手机上核对是续期这一条再点允许。批了之后 Gideon 会再查一次到期时间核对。"))]
-    _save(store, it, {**ka, "renew": rn}, *notes)
-    return f"renew_late_{d}"
+    """One item's renewal step (including the late approval sheet of the renewal message). Order and branches are graph `idle-keepalive-renew` (keepaliveflow)."""
+    from . import keepaliveflow as KF
+    return KF.renew(store, it, deps)
 
 
 def renew_expect(it: dict, s: dict) -> dict:
@@ -606,9 +579,17 @@ def _timeouts(store: Store, it: dict, deps) -> str:
     if sg.get("state") == "approved" and now - _iso(sg["relay_done_at"]) > VERIFY_MAX:
         ka["suggest"] = {**sg, "state": "unverified"}
         notes.append((f"idle-ka:{it['id']}:pricefail:{sg.get('ask')}", _info_card(
-            it, "⚠️ 改价没读回", "red", f"你同意降到 C${_money(sg['to'])},Muse 回了 OK,但 {VERIFY_MAX.days} 天内都没读到现价。"
+            it, "⚠️ 改价没读回", "red", f"你同意降到 C${_money(sg['to'])},已转告 Muse,但 {VERIFY_MAX.days} 天内都没读到现价。"
             "请到 Your listings 看一下价。")))
         tags.append("price_timeout")
+    ap = dict((ka.get("assistant") or {}).get("pending") or {})
+    if ap.get("state") == "claimed" and ap.get("sent_at") and now - _iso(ap["sent_at"]) > VERIFY_MAX:
+        ka["assistant"] = {**ka["assistant"], "pending": {**ap, "state": "failed", "unverified": True,
+                                                          "reason": "回答后一直没读到平台那条不再待答"}}
+        notes.append((f"idle-ka:{it['id']}:asst-unverified:{ap.get('sig')}", _info_card(
+            it, "⚠️ 平台提问没读回", "red", f"Gideon 叫 Muse 回了 Marketplace Assistant「还没卖」,但 {VERIFY_MAX.days} 天内都没读到那条"
+            "已答复(Muse 没回 / 回得认不出)。请到 Messenger 的这条对话看一眼,没答就选「没卖」。⛔ Gideon 不会再自动答。")))
+        tags.append("assistant_timeout")
     if not notes:
         return ""
     _save(store, it, ka, *notes)
@@ -674,7 +655,7 @@ def last_activity(store: Store, it: dict) -> datetime | None:
 
 
 def _sync_suggest(store: Store, it: dict, now: datetime) -> dict:
-    """Sync the suggestion request's outcome back to the item: owner declines -> declined; approves and Muse replies OK -> approved (await price read-back); relay failed -> relay_*."""
+    """Sync the suggestion request's outcome back to the item: owner declines -> declined; approves and relay succeeded (Muse replies OK / verified approval sheet tapped allow / sheet left to the owner) -> approved (await price read-back); relay failed -> relay_*."""
     ka = _ka(it)
     sg = dict(ka.get("suggest") or {})
     if sg.get("state") != "asked":
@@ -685,7 +666,9 @@ def _sync_suggest(store: Store, it: dict, now: datetime) -> dict:
         return it
     if a["status"] == "declined":
         return _save(store, it, {**ka, "suggest": {**sg, "state": "declined", "decided_at": now.isoformat()}})
-    if rs == "done":
+    # owner = Muse's repricing approval sheet is left to the owner to tap on the phone; an unknown approval result (tapped allow, no read-back / crash while approving) was most likely tapped: all wait for a status check
+    # to read the current price (red card after VERIFY_MAX), ⛔ never treat it as a failed relay and suggest a new price drop
+    if rs in ("done", "owner") or (rs == "unknown" and ((a.get("relay") or {}).get("approve") or {}).get("calls")):
         return _save(store, it, {**ka, "suggest": {**sg, "state": "approved", "relay_done_at": now.isoformat()}})
     if rs in ("refused", "failed", "unknown"):          # buyers already sent a red card asking the owner to tell Muse directly
         return _save(store, it, {**ka, "suggest": {**sg, "state": "relay_" + rs}})
@@ -693,50 +676,9 @@ def _sync_suggest(store: Store, it: dict, now: datetime) -> dict:
 
 
 def _stale_step(store: Store, it: dict, deps, market) -> str:
-    now = deps.now()
-    ka = _ka(it)
-    if (ka.get("suggest") or {}).get("state") in ("asked", "approved") or not _in_hours(now):
-        return ""
-    s = ka.get("status") or {}
-    if s.get("state") != "ACTIVE" or now - _iso(s["at"]) > 2 * CHECK_GAP:
-        return ""                         # latest status isn't live / status too old (status checks keep failing): no suggestion
-    last = last_activity(store, it)
-    if last is None or now - last < timedelta(days=STALE_DAYS):
-        return ""
-    cur = current_price(it)
-    if cur is None:
-        return ""
-    days = (now - last).days
-    try:
-        mk = {**market(it), "fresh": True}
-    except Exception as e:                # re-research failed: keep the pre-listing research and say so on the card
-        r = it.get("research") or {}
-        mk = {"suggestion": r.get("suggestion") or {}, "comps": r.get("comps") or [], "at": r.get("at", ""),
-              "fresh": False, "error": f"{type(e).__name__}: {e}"[:120]}
-    mk = {k: mk.get(k) for k in ("suggestion", "at", "fresh", "error")} | {"comps": (mk.get("comps") or [])[:5]}
-    to = suggest_price(cur, B.floor_of(it), mk.get("suggestion"))
-    if to is None:                        # already at the floor: tell the owner once, look again after STALE_DAYS
-        _save(store, it, {**ka, "suggest": {"state": "at_floor", "at": now.isoformat(), "from": cur, "market": mk}},
-              (f"idle-ka:{it['id']}:floor:{now.date().isoformat()}", _info_card(
-                  it, "长期没人问,已到底价", "orange",
-                  f"已经 {days} 天没人问;现价 C${_money(cur)} 已到底价〔仅你可见〕,Gideon 不再建议降价。\n" + _market_lines(mk)
-                  + "\n要撤下或换个说法告诉 gideon。")))
-        return "at_floor"
-    # A request was created last time but not recorded on the item (crash / Conflict): claim the request still awaiting the owner; never create a second one
-    known = set(ka.get("asks") or [])
-    old = [x for x in B.Asks.of(store).list(f"t.item_id = {lit(it['id'])} AND t.kind = {lit(KIND)} AND t.status IN "
-                                            "('pending', 'approved')") if x["id"] not in known]   # includes orphan requests already approved
-    if old:
-        a = old[-1]
-        to = float(a["amount_cad"])
-    else:
-        a, _new = B.ask(store, it, kind=KIND, amount=to, summary=(
-            f"Gideon suggests lowering the listing price from {_money(cur)} to {to} CAD (no buyer messages for {days} days, "
-            f"{now.date().isoformat()})"))   # dated: request keys are content-based, so a new suggestion with the same numbers must not collide with an old declined one
-    sg = {"state": "asked", "ask": a["id"], "at": now.isoformat(), "from": cur, "to": to, "days": days, "market": mk}
-    it = _save(store, it, {**ka, "suggest": sg, "asks": [*known, a["id"]][-20:]})
-    _send_suggest(store, it, deps)
-    return f"suggest:{_money(cur)}->{_money(to)}"
+    """Long without messages -> price-drop suggestion with market price (confirmation request + card; changed only if the owner taps). Graph `idle-keepalive-stale` (keepaliveflow)."""
+    from . import keepaliveflow as KF
+    return KF.stale(store, it, deps, market)
 
 
 def _send_suggest(store: Store, it: dict, deps) -> str:
@@ -769,37 +711,7 @@ def load_state(path: Path | None = None) -> dict:
 
 def tick(store: Store, deps, *, market=None, state_path: Path | None = None) -> dict:
     """Each round (idle-run, after the buyer stage, under the same lock): resend cards -> status checks (when due; renewal / repricing read-back) -> renewal -> price-drop suggestions -> send cards.
-    A failing step / item doesn't block others; the reason is printed. market(it) -> {suggestion, comps, at} (real device = research.refresh_market; None = no suggestions)."""
-    out: dict = {}
-    if not store.list("listed"):
-        return out
-    st = load_state(state_path)
-
-    def each(name, fn):
-        for it in store.list("listed"):
-            try:
-                r = fn(it)
-            except Conflict:
-                r = "conflict"
-            except Exception as e:  # UnknownWrite lands here too: read the DB first, never rerun
-                r = f"error:{type(e).__name__}"
-                print(f"⛔ keepalive {name} {it['id']} failed: {type(e).__name__}: {e}")
-            if r:
-                out[f"{name}:{it['id']}"] = r
-
-    each("cards", lambda it: _flush(store, it, deps))
-    try:
-        out["status"] = _check(store, store.list("listed"), st, deps)
-    except Exception as e:
-        out["status"] = f"error:{type(e).__name__}"
-        print(f"⛔ keepalive status check failed: {type(e).__name__}: {e}")
-    finally:
-        B.save_state(st, state_path or _state_path())
-    each("sync", lambda it: _sync_suggest(store, it, deps.now()) and "")
-    each("suggest_card", lambda it: _send_suggest(store, it, deps))
-    each("timeout", lambda it: _timeouts(store, it, deps))
-    each("renew", lambda it: _renew_step(store, it, deps))
-    if market is not None:
-        each("stale", lambda it: _stale_step(store, it, deps, market))
-    each("cards", lambda it: _flush(store, it, deps))
-    return out
+    A failing step / item doesn't block others; the reason is printed. market(it) -> {suggestion, comps, at} (real device = research.refresh_market; None = no suggestions).
+    Graph `idle-keepalive` (keepaliveflow; doc docs/design/idle-keepalive-graph.md)."""
+    from . import keepaliveflow as KF
+    return KF.tick(store, deps, market=market, state_path=state_path)

@@ -1,11 +1,12 @@
 +++
 id = "safety.agent-via-runner"
-title = "All LLM / agent use goes through the runner: Qwen -> Codex -> Claude"
+title = "All LLM / agent use goes through the runner; accounts belong to the pool"
 trigger = "global"
 enforcement = "machine"
-enforced_by = ["src/gideon/agents/runner.py", "tests/test_agent_gate.py"]
-summary = "Model or agent use only via gideon.agents.runner.run_agent (or bin/gideon agent run), which owns order, account rotation and auth; ⛔ never start claude / codex at a call site."
+enforced_by = ["src/gideon/agents/runner.py", "tests/test_agent_gate.py", "tests/test_pool_boundary.py"]
+summary = "Models only via runner.run_agent; vendor and order are Gideon config, accounts belong to the pool; ⛔ never start claude / codex at a call site, rotate accounts or record cooldowns."
 +++
-- Order in `runner.CHAIN`: Qwen (skipped if absent) -> Codex (Synology access_token only, ⛔ no refresh tokens) -> `claude -p` (rotates on rate limits). Exceptions need owner sign-off in `chain_exceptions.toml`.
-- Gideon's own account layer: ⛔ no `codex_auto` / `account-failover` / dev-harness `~/.<account>/`; credentials only via `gideon.agents.creds`.
-- Tasks declare `expect` (json keys or `marker`); invalid output drops a tier; read-only by default; `ok = False` needs a caller fallback, ⛔ never swallowed (`docs/design/agents.md`).
+- Vendor / model / order belong to Gideon, only in the runner and config: Qwen → Codex → agy → Claude (`runner.CHAIN`), review chain `engine_prefs.toml [dev_review]`; exceptions need Alex's sign-off, registered as cloud_first (`chain_exceptions.toml`).
+- Accounts belong to the pool: picking, rate-limit cooldown, quota and credential delivery are its job; Gideon only asks `poolclient` for an account and reports the outcome. ⛔ No local cooldown / rotation / rate-limit word lists, no reading account credential files, no `codex_auto` / `account-failover`, no reading dev-harness `~/.<account>/`, no separate account for a feature.
+- Tasks declare `expect` (`expect=json` with required keys, or `marker`); invalid output drops a tier; read-only by default.
+- All tiers failing = `ok = False`: the caller needs a fallback, ⛔ never swallowed. Exceptions go into ALLOW in `tests/test_agent_gate.py`.

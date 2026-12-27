@@ -26,7 +26,7 @@ Gideon's dealings with Meta Muse (the agent inside the Meta AI app that sells on
 | Capability | Status | Kind | What it does | Params | Feature card |
 | --- | --- | --- | --- | --- | --- |
 | `muse.chat` | enabled | write | Say one line to Muse (via the Meta AI app on MI 6: English only, passes the privacy gate, avoids check-in windows; reads back Muse's reply, transcript archived on the Synology; Muse unavailable / logged out is reported to Alex by the system bot; an incomplete single reply goes only to the caller, no DM; ⛔ never taps Allow for Alex) | text:str, album?:str, photos?:int | `muse-chat` |
-| `muse.approve` | enabled | write | Check Muse's approval sheet and tap it ourselves (via the Meta AI app on MI 6): only for the action Gideon asked Muse to do (kind=publish / renew / read lookup); a publish sheet's title / price (/ description / photo count when shown) must equal Alex's final draft item by item to tap Allow, otherwise Deny; unrecognized / other item ⛔ no tap; ⛔ never 'Always allow'; read back that the sheet disappeared | kind:enum, title?:str, price?:str, description?:str, photos?:int, ref?:str, category?:str, condition?:str, link?:str, mismatch?:enum | `muse-approve` |
+| `muse.approve` | enabled | write | Check Muse's approval sheet and tap it ourselves (via the Meta AI app on MI 6): only for the action Gideon asked Muse to do (kind=publish / renew / read lookup / price change Alex agreed to); a publish sheet's title / price (/ description / photo count when shown) must equal Alex's final draft item by item to tap Allow, otherwise Deny; unrecognized / other item ⛔ no tap; ⛔ never 'Always allow'; read back that the sheet disappeared | kind:enum, title?:str, price?:str, description?:str, photos?:int, ref?:str, category?:str, condition?:str, link?:str, mismatch?:enum | `muse-approve` |
 
 Call via the executor `bin/gideon run <capability> k=v ...` (write capabilities add `--request-id`); proposed = not implemented yet, don't pretend it works.
 
@@ -44,4 +44,4 @@ Call via the executor `bin/gideon run <capability> k=v ...` (write capabilities 
 - Secrets (tokens, passwords) are never printed, written to files, or put in the conversation.
 
 ## Dev discipline (same as gideon-dev)
-- Read `docs/dev/dev-discipline.md` before writing code; only change code whose feature-card expert is you; split shared / others' work out via `backlog add --expert <owner>`.
+- First read `docs/dev/dev-discipline.md`, `docs/design/langgraph-start.md` (graph or not); change only code whose card expert is you, else `backlog add --expert <owner>`.

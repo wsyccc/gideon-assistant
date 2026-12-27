@@ -1,0 +1,100 @@
+# Inbox secretary · source registry (bl-619e6951; doc: docs/design/inbox.md, plugin index docs/design/inbox-sources/INDEX.md).
+# Single source of truth: a new source = one plugin (src/gideon/inbox/sources/<plugin>.py + docs/design/inbox-sources/<plugin>.md) + one
+# [[source]] here, ⛔ no core changes. Validation: src/gideon/inbox/core.py::validate (bin/gideon-dev inbox check; tests/test_inbox.py locks the real config).
+#
+# Each [[source]]:
+#   id            source id (the table's source column, don't change once set: dedupe key = source + ext_id)
+#   plugin        plugin module name (src/gideon/inbox/sources/<plugin>.py)
+#   fetch         poll (pulled by the inbox-sync timer) / push (a service pushes via gideon.inbox.feed); must be in the plugin's MODES
+#   access        read (read-only) / reply (can reply, via the registered capability in reply_via; that capability still owns confirmation / read-back, the unified table itself ⛔ never sends)
+#   reply_via     reply channel = capability id (must be empty when access = read; must be in the plugin's REPLY_VIA)
+#   account_kind  account kind (kind of [[account]] in config/actors.toml)
+#   account       account id — the owner is determined by the actors.toml account registry (⛔ not by signature / display name); unregistered fails validation
+#   scrub         redaction rules (RULES in src/gideon/inbox/scrub.py; secrets mandatory)
+#   runs_on       which machine pulls it (id in config/machines.toml)
+#   retain_days   retention: older rows get archived_at (not deleted)
+#   enabled       false = registered but not pulled
+#   [source.opts] the plugin's own parameters (see each plugin's md)
+
+[store]
+retain_days = 400          # used when a source sets no retain_days
+max_body = 20000           # max characters of body (redacted copy) stored
+
+[[source]]
+id = "gmail-alex"
+plugin = "gmail"
+title = "Gmail alex (received + sent, All Mail)"
+fetch = "poll"
+access = "reply"
+reply_via = "gmail.send_reply"
+account_kind = "email"
+account = "alex@example.com"
+scrub = ["secrets", "cards"]
+runs_on = "server"
+enabled = true
+[source.opts]
+box = "[Gmail]/All Mail"
+backfill_days = 30         # how many days back to backfill on first run / UIDVALIDITY change
+max_per_run = 150          # max mails read per round (one round trip per body)
+
+[[source]]
+id = "hotmail-alt"
+plugin = "hotmail"
+title = "Hotmail alt (reuses the mail saved for deals; still Alex's whatever name signs)"
+fetch = "poll"
+access = "read"
+reply_via = ""
+account_kind = "email"
+account = "alex.alt@example.com"
+scrub = ["secrets", "cards"]
+runs_on = "server"
+enabled = true
+[source.opts]
+store = "deals/hotmail-alt.mails.json"   # under the state directory; written by deals-watch (services/deals_watch/hotmail.py)
+
+[[source]]
+id = "elsa-chat"
+plugin = "lark_chat"
+title = "Elsa DM / group threads (Feishu)"
+fetch = "poll"
+access = "read"
+reply_via = ""
+account_kind = "lark_bot"
+account = "elsa"
+scrub = ["secrets", "cards"]
+runs_on = "server"
+enabled = true
+[source.opts]
+bot = "elsa"
+batch = 500
+
+[[source]]
+id = "system-chat"
+plugin = "lark_chat"
+title = "System bot conversations (Feishu)"
+fetch = "poll"
+access = "read"
+reply_via = ""
+account_kind = "lark_bot"
+account = "system"
+scrub = ["secrets", "cards"]
+runs_on = "server"
+enabled = true
+[source.opts]
+bot = "system"
+batch = 500
+
+[[source]]
+id = "klasso"
+plugin = "klasso"
+title = "Klasso teacher conversations"
+fetch = "poll"
+access = "reply"
+reply_via = "school.klasso_reply"
+account_kind = "klasso"
+account = "friday-ego"
+scrub = ["secrets", "cards"]
+runs_on = "server"
+enabled = true
+[source.opts]
+spool = "convo_cal/klasso"   # under the state directory; klasso-watch delivers whole conversations each round (services/convo_cal/watch.py::spool_klasso)

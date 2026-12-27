@@ -35,14 +35,15 @@ def cache_path() -> Path:
     return Path(base) / "embeddings.json"
 
 
-def http_embedder(cfg: "llm.LLMConfig | None" = None, model: str = "") -> Embedder:
+def http_embedder(cfg: "llm.LLMConfig | None" = None, model: str = "", timeout: float = 0) -> Embedder:
+    """timeout > 0 = max wait per network operation (for call sites where someone is waiting); default max(configured, 30)."""
     def run(texts: list[str]) -> list[list[float]]:
         try:
             c = cfg or llm.LLMConfig.load()
             key = c.api_key()
             u = urllib.parse.urlsplit(c.base_url + "/embeddings")
             cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-            conn = cls(u.hostname, u.port, timeout=max(c.timeout_sec, 30))
+            conn = cls(u.hostname, u.port, timeout=timeout or max(c.timeout_sec, 30))
             headers = {"Content-Type": "application/json"}
             if key:
                 headers["Authorization"] = "Bearer " + key

@@ -1,7 +1,7 @@
 +++
 id = "muse-popup"
 title = "Self-healing when a popup blocks the Muse chat page"
-summary = "After muse.chat launches Meta AI, if a feature-intro / onboarding popup blocks the chat page: code taps \"later\"-type buttons -> otherwise Qwen -> Codex -> agy -> Claude tier by tier pick a code-filtered safe button, healed only when the chat page reads back; on total failure the owner is notified with the title verbatim + screenshot."
+summary = "After muse.chat launches Meta AI, if a feature-intro / onboarding popup blocks the chat page: code taps \"later\"-type buttons -> otherwise the active_ladder tiers (claude before agy inside the window, restored after the engine_prefs.toml window) pick a safe button, healed only when the chat page reads back; on total failure Alex is notified with the title verbatim + screenshot."
 expert = "gideon-muse"
 paths = ["src/gideon/connectors/musepopup.py"]
 design = ["docs/design/muse-popup.md"]

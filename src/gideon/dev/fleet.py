@@ -36,13 +36,18 @@ from typing import Callable
 from .. import config as C
 from ..hostid import host_id
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SNAPSHOT_REL = "docs/generated/fleet-capabilities.json"
 #: Uniform Gideon dev clone path on every machine (relative to $HOME; docs/dev/placement.md: "each machine's clone lives at ~/Personal/Gideon").
 DEV_REPO_REL = "Personal/Gideon"
 #: codex_hooks (schema 2): probed only when codex is installed (not installed = ""); the output of `codexhooks.status_line`
 #: (trusted / untrusted / modified / mixed:… / error:… / none); criteria in `docs/features/codex-hook-trust.md`.
-CAP_KEYS = ("python", "psql", "adb", "claude", "codex", "venv_ok", "venv_detail", "initdb", "codex_hooks")
+#: codex_session_hooks (schema 3): state read back after trusting a dispatch session dir (its own CODEX_HOME) the way dispatch does
+#: (`codex-hooks oneline --session`): trusted / mixed:… / missing:… / error:… / empty (no codex or old code).
+CAP_KEYS = ("python", "psql", "adb", "claude", "codex", "venv_ok", "venv_detail", "initdb", "codex_hooks",
+            "codex_session_hooks")
+#: old snapshots lack these keys → fill empty (= not yet probed under new code), ⛔ drop the record as broken (mac is unreachable; dropped = gone)
+ADDED_KEYS = ("codex_session_hooks",)
 SSH_TIMEOUT = 10
 
 Run = Callable[..., subprocess.CompletedProcess]
@@ -71,6 +76,12 @@ else
   CH=""
 fi
 echo "CODEX_HOOKS=$CH"
+if command -v codex >/dev/null 2>&1; then
+  CS="$("$HOME/{repo_rel}/bin/gideon-dev" codex-hooks oneline --session 2>/dev/null | head -1)"
+else
+  CS=""
+fi
+echo "CODEX_SESSION_HOOKS=$CS"
 V="$HOME/{repo_rel}/bin/gideon-venv"
 if [ -x "$V" ]; then FULL="$("$V" check 2>&1)"; RC=$?; else FULL="missing $V"; RC=127; fi
 echo "VENV_RC=$RC"
@@ -83,7 +94,8 @@ echo "INITDB=$INITDB"
 """.strip()
 
 _FIELD_RE = re.compile(r"^([A-Z_]+)=(.*)$")
-_REQUIRED_FIELDS = ("PY", "PSQL", "ADB", "CLAUDE", "CODEX", "CODEX_HOOKS", "VENV_RC", "VENV_MSG", "INITDB")
+_REQUIRED_FIELDS = ("PY", "PSQL", "ADB", "CLAUDE", "CODEX", "CODEX_HOOKS", "CODEX_SESSION_HOOKS", "VENV_RC", "VENV_MSG",
+                    "INITDB")
 
 
 @dataclass(frozen=True)
@@ -110,7 +122,8 @@ def parse_fields(stdout: str) -> dict | None:
     return {"python": got["PY"] or None, "psql": bool(got["PSQL"]), "adb": bool(got["ADB"]),
             "claude": bool(got["CLAUDE"]), "codex": bool(got["CODEX"]),
             "venv_ok": got["VENV_RC"] == "0", "venv_detail": got["VENV_MSG"],
-            "initdb": bool(got["INITDB"]), "codex_hooks": got["CODEX_HOOKS"]}
+            "initdb": bool(got["INITDB"]), "codex_hooks": got["CODEX_HOOKS"],
+            "codex_session_hooks": got["CODEX_SESSION_HOOKS"]}
 
 
 def probe_target(run: Run, *, alias: str | None, repo_rel: str = DEV_REPO_REL,
@@ -120,7 +133,9 @@ def probe_target(run: Run, *, alias: str | None, repo_rel: str = DEV_REPO_REL,
     argv = (["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout}", alias, script]
             if alias else ["bash", "-c", script])
     try:
-        cp = run(argv, capture_output=True, text=True, timeout=timeout + 15)
+        # + 105: the script runs codex-hooks twice — default home, one query ≤ 20+5s; session dir asks the hash and reads back, each maybe retried once = up to 4 × (10+5)s
+        # (a query timeout still waits 5s on terminate); plus the ssh handshake and the rest
+        cp = run(argv, capture_output=True, text=True, timeout=timeout + 105)
     except subprocess.TimeoutExpired:
         return ProbeOutcome(ok=False, error="timeout")
     except OSError as e:
@@ -150,6 +165,14 @@ def _entry_well_formed(e) -> bool:
         return False
     caps = e.get("capabilities")
     return caps is None or (isinstance(caps, dict) and set(caps) == set(CAP_KEYS))
+
+
+def _upgrade(e):
+    """Old-schema records lacking only `ADDED_KEYS` → fill empty (not probed under new code); other gaps returned as is for `_entry_well_formed` to reject."""
+    caps = e.get("capabilities") if isinstance(e, dict) else None
+    if isinstance(caps, dict) and set(CAP_KEYS) - set(caps) <= set(ADDED_KEYS):
+        return {**e, "capabilities": {**{k: "" for k in ADDED_KEYS}, **caps}}
+    return e
 
 
 def _merge_entry(prev: dict, outcome: ProbeOutcome, *, probed_from: str, now: float | None) -> dict:
@@ -185,7 +208,7 @@ def load_snapshot(root: Path) -> dict:
         return {"schema": SCHEMA_VERSION, "machines": {}}
     # A single machine record is malformed (not the whole JSON, just this entry): drop it as never probed; ⛔ don't pass a malformed
     # dict along — probe_fleet's `dict(prev)` and render()'s field access assume well-formed entries.
-    clean = {mid: e for mid, e in data["machines"].items() if _entry_well_formed(e)}
+    clean = {mid: e for mid, e in ((m, _upgrade(x)) for m, x in data["machines"].items()) if _entry_well_formed(e)}
     return {**data, "machines": clean}
 
 
@@ -234,10 +257,15 @@ def render(snapshot: dict) -> str:
         # Empty value has two causes: codex not installed, or installed but that machine's bin/gideon-dev lacks the codex-hooks subcommand (old code;
         # it appears after a pull and re-probe) — when codex=True, don't claim "not installed".
         hooks_shown = hooks or ("(codex-hooks unjudgeable, re-probe pending)" if caps["codex"] else "(codex not installed)")
+        sess = caps.get("codex_session_hooks") or ""
+        sess_shown = sess or ("(re-probe pending)" if caps["codex"] else "(codex not installed)")
+        sess_warn = (f"  ⚠ Codex hooks in the dispatch session dir don't read back as trusted (codex_session_hooks={sess}): dispatch won't start codex,"
+                     " see docs/design/codex-hook-trust-mechanism.md, dispatch sessions section" if sess not in ("", "trusted") else "")
         lines.append(f"- {mid}: probed at {e.get('last_seen')} (from {e.get('probed_from')}) "
                      f"python={caps['python']} venv_ok={caps['venv_ok']}({caps['venv_detail']}) "
                      f"psql={caps['psql']} adb={caps['adb']} claude={caps['claude']} codex={caps['codex']} "
-                     f"initdb={caps['initdb']} codex_hooks={hooks_shown}{stale}{hooks_warn}")
+                     f"initdb={caps['initdb']} codex_hooks={hooks_shown} codex_session_hooks={sess_shown}"
+                     f"{stale}{hooks_warn}{sess_warn}")
     return "\n".join(lines)
 
 

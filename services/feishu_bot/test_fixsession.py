@@ -107,14 +107,14 @@ def test_parse_rejects_unverified_fixed_and_bad_state():
 
 
 def test_fix_runs_claude_first_with_full_tools_and_none_when_all_fail():
-    # chain isn't claude→codex / tool tier isn't device / failure doesn't return None → red
+    # chain isn't claude→agy→codex (agy → codex once Claude stops) / tool tier isn't device / failure doesn't return None → red
     seen = {}
 
     def run(task, chain):
         seen.update(chain=chain, tools=task.tools, name=task.name)
         return SimpleNamespace(ok=True, data={"status": "fixed", "conclusion": "好", "evidence": "e"})
     fx = FX.fix("ctx", "thread", "修", run=run)
-    assert seen == {"chain": ("claude", "codex"), "tools": "device", "name": "fix-session"} and fx.status == "fixed"
+    assert seen == {"chain": ("claude", "agy", "codex"), "tools": "device", "name": "fix-session"} and fx.status == "fixed"
     assert FX.fix("c", "t", "修", run=lambda t, chain: SimpleNamespace(ok=False, data=None)) is None
 
 

@@ -5,14 +5,17 @@ Feature card docs/features/mycity.md, design doc docs/design/mycity.md.
 - Auth reuses the deals Hotmail OAuth (`services/deals_watch/hotmail.py`: refresh token in the server secret store `deals-hotmail.refresh`);
   a new refresh token returned by Microsoft on access-token exchange is never written back here (rotation belongs to deals-watch; the old one stays valid).
 - Read: read-only SELECT (EXAMINE) of Inbox and the \\Junk folder, UID SEARCH for senders containing city.example -> headers only (BODY.PEEK) per email;
-  sender domain city.example, subject looks like an OTP, server INTERNALDATE not earlier than the password submission -> read the body (BODY.PEEK, not marked read) for the code.
+  sender domain city.example, subject looks like an OTP, the receiving server's authentication result is dkim=pass header.d=city.example, server
+  INTERNALDATE not earlier than the password submission, and the email was not already in the mailbox before it -> read the body (BODY.PEEK, not marked read).
 - Write (owner requirement: delete OTP emails once used): `Mailbox.trash(ref)` is the only write, and only for the UID used this time:
   read-write SELECT of that folder -> UIDVALIDITY unchanged -> re-read this UID's headers and check "@city.example + OTP subject + Message-ID" ->
-  `UID MOVE` to the folder flagged \\Trash -> reopen read-only and confirm the UID is gone from the source folder. Never STORE / EXPUNGE / COPY / touch other UIDs.
+  `UID MOVE` to the folder flagged \\Trash -> reopen read-only (UIDVALIDITY still unchanged) and confirm the UID is gone from the source folder.
+  Never STORE / EXPUNGE / COPY / touch other UIDs.
 - OTP / access token never go into logs, state or exception text; state only records the first 16 hex chars of the used email's Message-ID sha256.
 """
 from __future__ import annotations
 
+import email
 import hashlib
 import imaplib
 import re
@@ -21,6 +24,7 @@ import time
 import tomllib
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email import policy
 from email.utils import parseaddr
 from pathlib import Path
 
@@ -42,13 +46,16 @@ WAIT_S = 240           # max seconds to wait for the OTP email after submitting 
 POLL_S = 8
 BODY_MAX = 400_000
 HDRS = "(FROM SUBJECT MESSAGE-ID)"
+SCAN_HDRS = "(FROM SUBJECT MESSAGE-ID AUTHENTICATION-RESULTS)"
+LOOKBACK_S = 2 * 3600  # how far back to record OTP emails already in the mailbox before submitting (older ones fail the receive-time check anyway)
 INTERNAL_RE = re.compile(rb'INTERNALDATE "([^"]{10,40})"')
 SAFE_BOX = re.compile(r"[A-Za-z0-9_./&+-]{1,100}")
 
 
 class OtpError(Exception):
     """kind: secret / auth / client / login / http / format (as hotmail.MailError) / none (no OTP email within the wait) /
-    unreadable (received but no unique code found in the body) / config (mailbox not found in the registry)."""
+    unsigned (only OTP emails that failed sender authentication) / unreadable (received but no unique code found in the body) /
+    config (mailbox not found in the registry)."""
 
     def __init__(self, msg: str, kind: str):
         super().__init__(msg)
@@ -81,6 +88,23 @@ def from_examplecity(addr: str) -> bool:
 
 def is_otp(addr: str, subject: str) -> bool:
     return from_examplecity(addr) and bool(SUBJECT_RE.search(str(subject or "")))
+
+
+def signed(raw: bytes) -> bool:
+    """Is the receiving server's authentication result a DKIM pass for city.example? Only the topmost Authentication-Results counts (the receiving
+    server prepends it; forged headers inside the email come after). Outlook writes `dkim=pass (signature was verified) header.d=city.example;`."""
+    try:
+        got = email.message_from_bytes(raw or b"", policy=policy.compat32).get_all("Authentication-Results") or []
+        top = " ".join(str(got[0]).split()).lower() if got else ""
+    except Exception:                                    # broken headers = not authenticated
+        return False
+    for clause in top.split(";"):
+        words = clause.split()
+        if words and words[0] == "dkim=pass":
+            dom = next((w[len("header.d="):] for w in words if w.startswith("header.d=")), "")
+            if dom == SENDER_DOMAIN or dom.endswith("." + SENDER_DOMAIN):
+                return True
+    return False
 
 
 _NEAR = re.compile(r"(?:code|passcode|password|otp|pin|验证码)[^0-9A-Za-z]{0,3}(?:\w+[^0-9A-Za-z]{1,3}){0,4}?(\d{4,8})(?!\d)", re.I)
@@ -145,6 +169,9 @@ class Mailbox:
 
     def __init__(self, conn):
         self._c = conn
+        self.unsigned = 0                                # OTP envelopes skipped by the last scan for failing sender authentication
+        self.blind: set[str] = set()                     # folders whose old mail could not be seen before submitting: take no code from them this time
+        self.junk = ""                                   # junk folder name found while recording old mail: scan the same one later (never re-detect)
 
     # ---------------- read-only
 
@@ -183,11 +210,30 @@ class Mailbox:
                          for d in data if isinstance(d, (tuple, bytes)))
         return meta, items[0][1] or b""
 
-    def scan(self, since: float, used=(), boxes=None) -> list[Ref]:
-        """City of Example City OTP emails in Inbox + \\Junk received after since - SKEW_S (newest first); used = Message-ID shas already used."""
+    def existing(self, now: float) -> list[str]:
+        """OTP emails already in the mailbox (bookkeeping keys): recorded **before** submitting the password and excluded while waiting, so the previous
+        login's code is never submitted as this one's when the new code is late (only one submission). Unauthenticated ones are recorded too."""
+        self.blind = set()
+        try:
+            junk = self.junk = self.special("\\Junk", "Junk")
+            keys = [used_key(r) for r in self.scan(now - LOOKBACK_S, boxes=("INBOX",), trusted_only=False)]
+            try:
+                keys += [used_key(r) for r in self.scan(now - LOOKBACK_S, boxes=(junk,), trusted_only=False)]
+            except OtpError:                             # old mail cannot be recorded: new and old codes there are indistinguishable, skip it this time
+                self.blind.add(junk)
+            return keys
+        except (imaplib.IMAP4.error, OSError) as e:      # never include the exception text
+            raise OtpError(f"Hotmail read error: {type(e).__name__}", "http") from None
+
+    def scan(self, since: float, used=(), boxes=None, *, trusted_only: bool = True) -> list[Ref]:
+        """City of Example City OTP emails in Inbox + \\Junk received after since - SKEW_S (newest first); used = Message-ID shas already used.
+        trusted_only: skip emails failing sender authentication (`signed`), only counting them in self.unsigned."""
         out: list[Ref] = []
         used = set(used)
-        for i, box in enumerate(boxes or ("INBOX", self.special("\\Junk", "Junk"))):
+        self.unsigned = 0
+        for i, box in enumerate(boxes or ("INBOX", self.junk or self.special("\\Junk", "Junk"))):
+            if boxes is None and box in self.blind:
+                continue
             try:
                 v = self._examine(box)
                 typ, data = self._c.uid("SEARCH", None, "SINCE", _since_day(since), "FROM", SENDER_DOMAIN)
@@ -199,7 +245,7 @@ class Mailbox:
                 continue
             uids = sorted({int(x) for x in ((data or [b""])[0] or b"").split() if x.isdigit()}, reverse=True)[:20]
             for uid in uids:
-                got = self._fetch(uid, f"(INTERNALDATE BODY.PEEK[HEADER.FIELDS {HDRS}])")
+                got = self._fetch(uid, f"(INTERNALDATE BODY.PEEK[HEADER.FIELDS {SCAN_HDRS}])")
                 if got is None:
                     continue
                 h, at = H.headers(got[1]), _when(got[0])
@@ -208,6 +254,9 @@ class Mailbox:
                     continue
                 ref = Ref(box, v, uid, mid, str(subj)[:120], at)
                 if used_key(ref) in used:
+                    continue
+                if trusted_only and not signed(got[1]):
+                    self.unsigned += 1
                     continue
                 out.append(ref)
         return sorted(out, key=lambda r: -r.at)
@@ -252,7 +301,8 @@ class Mailbox:
         if typ != "OK":
             return "refused: server rejected MOVE"
         try:
-            self._examine(ref.box)
+            if self._examine(ref.box) != ref.uidvalidity:    # folder rebuilt after reopening: not finding the UID does not mean it moved
+                return "unknown: folder UIDVALIDITY changed on read-back"
             typ, data = self._c.uid("SEARCH", None, "UID", str(int(ref.uid)))
         except Exception as e:                           # read-back error = unknown
             return f"unknown: read-back error ({type(e).__name__})"
@@ -324,5 +374,7 @@ def wait_code(box: Mailbox, since: float, *, used=(), clock=time.time, sleep=tim
                 return code, ref
             raise OtpError(f"OTP email ({ref.box} UID {ref.uid}) body has no unique code", "unreadable")
         if clock() >= deadline:
+            if box.unsigned:
+                raise OtpError(f"received {box.unsigned} OTP emails, but none passed DKIM authentication for city.example; not used", "unsigned")
             raise OtpError(f"no City of Example City OTP email {int(wait_s)} s after submitting the password", "none")
         sleep(poll_s)

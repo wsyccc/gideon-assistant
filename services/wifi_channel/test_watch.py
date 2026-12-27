@@ -33,6 +33,10 @@ SSID: "far"
 Mode: Managed	RSSI: -80 dBm	SNR: 0 dB	noise: -90 dBm	Channel: 1
 BSSID: 11:22:33:44:55:88	Capability: ESS
 '''
+# The scan completeness gate requires neighbor APs >= scan_min_aps (normally 13-14); the fake router adds 3 distant weak APs
+# (ch1 -95 dBm, < 1 effect on scoring), so the existing cases keep their verdicts
+PAD = "".join(f'SSID: "pad{i}"\nMode: Managed\tRSSI: -95 dBm\tSNR: 0 dB\tnoise: -90 dBm\tChannel: 1\n'
+              f"BSSID: 11:22:33:44:56:0{i}\tCapability: ESS\n" for i in range(3))
 
 
 def host_out(ch_hex="0x1006", obss=51, idle=4, spec="6"):
@@ -42,8 +46,14 @@ def host_out(ch_hex="0x1006", obss=51, idle=4, spec="6"):
 
 def test_parse_chanim_by_header_takes_first_row():
     # parsing by column position or taking the last row (ch1 idle80) -> red
+    # every chanim column is stored by header name (tx/inbss/nocat/nopkt/badplcp/knoise); drop any one -> red
     r = W.parse_chanim(CHANIM)
-    assert r == {"channel": 6, "obss": 51, "glitch": 310, "idle": 4}
+    assert r == {"channel": 6, "tx": 4, "inbss": 2, "obss": 51, "nocat": 1, "nopkt": 3, "glitch": 310, "badplcp": 2,
+                 "knoise": -90, "idle": 4}
+    # firmware lacks a column -> that column is None, no positional misalignment
+    short = "chanspec obss idle\n0x1001 7 80\n"
+    assert W.parse_chanim(short) == {"channel": 1, "obss": 7, "idle": 80, **{c: None for c in
+                                     ("tx", "inbss", "nocat", "nopkt", "glitch", "badplcp", "knoise")}}
 
 
 def test_parse_assoc_and_scan_and_chanspec():
@@ -107,7 +117,7 @@ class FakeRouter:
         self.cmds.append(f"{ip} {cmd}")
         assert not W.re.search(r"(?<![/\w])sh\s", cmd)
         if "scanresults" in cmd:
-            return 0, SCAN
+            return 0, SCAN + PAD
         if "chanim_stats" in cmd:
             ch = self.ch if (self.follow or ip == "10.0.1.1") else 6
             return 0, host_out(hex(0x1000 + ch), self.obss, self.idle, str(ch))

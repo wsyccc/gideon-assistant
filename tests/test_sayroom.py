@@ -106,8 +106,9 @@ def test_say_room_plays_and_reads_back(monkeypatch):
     ctx = _ctx({"states": _states(mia_room_human_motion="on"), "say": ok}, seen)
     r = sayroom.say_room({"text": "吃饭了"}, ctx)
     assert r["ok"] and r["played"] == ["media_player.mia"]
-    # Fails if: text skips the gentle template / no [voice] sent (would fall back to plain microsoft_say)
-    assert seen[-1] == {"entities": ["media_player.mia"], "message": "吃饭了哦", "voice": sayroom.voice_params(CFG)}
+    # Fails if: text skips the gentle template / no [voice] sent (would fall back to plain tts.speak)
+    assert seen[-1] == {"entities": ["media_player.mia"], "message": "吃饭了哦", "voice": sayroom.voice_params(CFG),
+                        "local": CFG["local"]}
     assert r["spoken"] == "吃饭了哦"
     assert sayroom.verify_say({}, r, ctx)[0] is True
 
@@ -185,12 +186,138 @@ def test_node_say_one_readback():
         calls.append((path, data))
         if data is not None:
             return []
+        if path == "/states/tts.microsoft_text_to_speech":
+            return {"state": "2026-12-11T22:39:27+00:00", "attributes": {}}
         st, cid = next(seq)
         return {"state": st, "attributes": {"media_content_id": cid}}
     t = [0.0]
     out = n.say_one("media_player.x", "hi", req=req, sleep=lambda s: None, clock=lambda: (t.__setitem__(0, t[0] + 1) or t[0]))
+    # Red if: the fallback does not check the TTS entity before reading the speaker baseline, does not call /services/tts/speak, writes entity_id/media_player_entity_id wrong, or polls the wrong entity on read-back
     assert out["played"] and out["call"] == "ok" and out["states"][-1] == "playing"
-    assert calls[1] == ("/services/tts/microsoft_say", {"entity_id": "media_player.x", "message": "hi"})
+    assert calls[0] == ("/states/tts.microsoft_text_to_speech", None)
+    assert calls[1] == ("/states/media_player.x", None)
+    assert calls[2] == ("/services/tts/speak", {
+        "entity_id": "tts.microsoft_text_to_speech",
+        "media_player_entity_id": "media_player.x",
+        "message": "hi",
+    })
+    assert all(c == ("/states/media_player.x", None) for c in calls[3:])
+
+
+def test_node_say_one_rejects_missing_or_unavailable_tts_entity_and_guards_already_playing():
+    # Red if: tts.speak is still POSTed and reported successful when the TTS entity is disabled / renamed (404) or unavailable;
+    # or this announcement is judged successful when the speaker was already playing and media_content_id did not change
+    n = _node()
+    posted = []
+
+    def missing_tts(path, data=None, timeout=30):
+        if data is not None:
+            posted.append(path)
+            return []
+        if path == "/states/tts.microsoft_text_to_speech":
+            raise urllib.error.HTTPError("u", 404, "not found", {}, None)
+        return {"state": "playing", "attributes": {"media_content_id": "old://track"}}
+    out = n.say_one("media_player.x", "hi", req=missing_tts, sleep=lambda s: None)
+    assert out["call"] == "rejected" and not out["played"] and "404" in out["error"] and posted == []
+
+    def unavail_tts(path, data=None, timeout=30):
+        if data is not None:
+            posted.append(path)
+            return []
+        if path == "/states/tts.microsoft_text_to_speech":
+            return {"state": "unavailable", "attributes": {}}
+        return {"state": "idle", "attributes": {}}
+    out = n.say_one("media_player.x", "hi", req=unavail_tts, sleep=lambda s: None)
+    assert out["call"] == "rejected" and not out["played"] and "unavailable" in out["error"] and posted == []
+
+    # before the first announcement the TTS entity state is unknown: let it through normally
+    t = [0.0]
+
+    def already_playing_unchanged(path, data=None, timeout=30):
+        if data is not None:
+            return []
+        if path == "/states/tts.microsoft_text_to_speech":
+            return {"state": "unknown", "attributes": {}}
+        return {"state": "playing", "attributes": {"media_content_id": "old://track"}}
+    out = n.say_one("media_player.x", "hi", req=already_playing_unchanged, sleep=lambda s: None,
+                    clock=lambda: (t.__setitem__(0, t[0] + 5) or t[0]))
+    assert out["call"] == "ok" and out["played"] is False
+
+    # already playing, but the content id changes to the new TTS audio -> only then played
+    t = [0.0]
+    seq = iter([("playing", "old://track"), ("playing", "tts_proxy/new.mp3")])
+
+    def already_playing_changed(path, data=None, timeout=30):
+        if data is not None:
+            return []
+        if path == "/states/tts.microsoft_text_to_speech":
+            return {"state": "unknown", "attributes": {}}
+        st, cid = next(seq)
+        return {"state": st, "attributes": {"media_content_id": cid}}
+    out = n.say_one("media_player.x", "hi", req=already_playing_changed, sleep=lambda s: None,
+                    clock=lambda: (t.__setitem__(0, t[0] + 1) or t[0]))
+    assert out["call"] == "ok" and out["played"] is True
+
+    # already playing, polling first sees idle or buffering and then playing again (same cached cid) -> also played
+    for mid in ("idle", "buffering"):
+        t = [0.0]
+        seq = iter([("playing", "tts_proxy/cached.mp3"), (mid, "tts_proxy/cached.mp3"), ("playing", "tts_proxy/cached.mp3")])
+        out = n.say_one("media_player.x", "hi", req=already_playing_changed, sleep=lambda s: None,
+                        clock=lambda: (t.__setitem__(0, t[0] + 1) or t[0]))
+        assert out["call"] == "ok" and out["played"] is True and out["states"] == [mid, "playing"], mid
+
+    # already playing, briefly drops (unavailable / unknown) and resumes the same track (cid unchanged) -> ⛔ not success
+    for drop_st in ("unavailable", "unknown"):
+        t = [0.0]
+        seq = iter([("playing", "old://track"), (drop_st, None), ("playing", "old://track")])
+        out = n.say_one("media_player.x", "hi", req=already_playing_changed, sleep=lambda s: None,
+                        clock=lambda: (t.__setitem__(0, t[0] + 5) or t[0]))
+        assert out["call"] == "ok" and out["played"] is False, drop_st
+
+    # baseline before playing times out or is unavailable/unknown, then the old playing state shows -> ⛔ not judged success; Azure only counts with this url
+    for bad_before in ("unavailable", "unknown", "timeout"):
+        t = [0.0]
+        n_snap = [0]
+
+        def bad_base(path, data=None, timeout=30):
+            if data is not None:
+                return []
+            if path == "/states/tts.microsoft_text_to_speech":
+                return {"state": "unknown", "attributes": {}}
+            n_snap[0] += 1
+            if n_snap[0] == 1:
+                if bad_before == "timeout":
+                    raise TimeoutError()
+                return {"state": bad_before, "attributes": {}}
+            return {"state": "playing", "attributes": {"media_content_id": "old://track"}}
+        out = n.say_one("media_player.x", "hi", req=bad_base, sleep=lambda s: None,
+                        clock=lambda: (t.__setitem__(0, t[0] + 5) or t[0]))
+        assert out["call"] == "ok" and out["played"] is False, bad_before
+
+    url = "http://h/local/gideon_tts/s_ok.mp3"
+    n_snap = [0]
+
+    def timeout_before_azure_match(path, data=None, timeout=30):
+        if data is not None:
+            return []
+        n_snap[0] += 1
+        if n_snap[0] == 1:
+            raise TimeoutError()
+        return {"state": "playing", "attributes": {"media_content_id": url}}
+    assert n.say_one("media_player.x", "hi", req=timeout_before_azure_match, sleep=lambda s: None, url=url)["played"] is True
+
+    # precheck and baseline reads are very short (<=5s) so the slow fallback stays within the outer 120s
+    timeouts = []
+
+    def check_timeouts(path, data=None, timeout=30):
+        timeouts.append((path, timeout))
+        if data is not None:
+            return []
+        if path == "/states/tts.microsoft_text_to_speech":
+            return {"state": "unknown", "attributes": {}}
+        return {"state": "idle" if len(timeouts) <= 2 else "playing", "attributes": {}}
+    out = n.say_one("media_player.x", "hi", req=check_timeouts, sleep=lambda s: None)
+    assert out["played"] and timeouts[0] == ("/states/tts.microsoft_text_to_speech", 5) and timeouts[1] == ("/states/media_player.x", 5)
 
 
 def test_node_say_one_failures():
@@ -344,7 +471,7 @@ def test_make_audio_random_name_delayed_delete_and_prune(tmp_path):
 
 def test_make_audio_partial_write_removed_and_prune_tolerates_races(tmp_path, monkeypatch):
     # Fails if: a partial write (disk full) leaves a file in the public dir; prune crashes on a just-deleted file
-    # (wrongly falling back to microsoft_say)
+    # (wrongly falling back to tts.speak)
     n = _node()
     import builtins
     import os
@@ -389,8 +516,8 @@ def test_make_audio_partial_write_removed_and_prune_tolerates_races(tmp_path, mo
     assert n.prune(str(d), 1, 300) == 0
 
 
-def test_azure_failure_falls_back_to_microsoft_say(monkeypatch):
-    # Fails if: Azure failure means no playback / no fallback note; or Azure succeeds but microsoft_say is still used
+def test_azure_failure_falls_back_to_tts_speak(monkeypatch):
+    # Fails if: Azure failure means no playback / no fallback note / the old tts.microsoft_say is still called / no engine does not default to tts_speak; or Azure succeeds but the fallback is still used
     n = _node()
     import sys
     monkeypatch.setattr(sys, "argv", ["x", base64.b64encode(json.dumps(
@@ -404,28 +531,64 @@ def test_azure_failure_falls_back_to_microsoft_say(monkeypatch):
     def boom(m, v):
         raise n.AzureError("tts HTTP 429")
     out = n.main(make=boom, say=say)
-    assert out["engine"] == "microsoft_say" and out["azure_error"] == "tts HTTP 429" and got == [None]
+    assert out["engine"] == "tts_speak" and out["azure_error"] == "tts HTTP 429" and got == [None]
     out = n.main(make=lambda m, v: (_ for _ in ()).throw(OSError("disk")), say=say)
-    assert out["engine"] == "microsoft_say" and "OSError" in out["azure_error"]
+    assert out["engine"] == "tts_speak" and "OSError" in out["azure_error"]
     out = n.main(make=lambda m, v: ("http://h/local/gideon_tts/s_x.mp3", "/p"), say=say)
     assert out["engine"] == "azure" and got[-1] == "http://h/local/gideon_tts/s_x.mp3"
-    # the connector records the fallback in the receipt
+    # end-to-end fallback: after make fails, the real say_one calls /services/tts/speak (not microsoft_say) and reads the speaker state back
+    calls = []
+    states = iter(["idle", "playing"])
+
+    def req(path, data=None, timeout=30):
+        calls.append((path, data))
+        if data is not None:
+            return []
+        if path == "/states/tts.microsoft_text_to_speech":
+            return {"state": "2026-12-11T22:39:27+00:00", "attributes": {}}
+        return {"state": next(states), "attributes": {}}
+    out = n.main(make=boom, say=lambda e, m, url=None: n.say_one(e, m, req=req, sleep=lambda s: None, url=url))
+    assert out["engine"] == "tts_speak" and out["results"][0]["played"] is True
+    assert calls[2] == ("/services/tts/speak", {
+        "entity_id": "tts.microsoft_text_to_speech",
+        "media_player_entity_id": "media_player.x",
+        "message": "你好",
+    })
+    assert not any("microsoft_say" in p for p, _ in calls)
+    # without voice it goes straight to tts.speak, no azure_error
+    calls.clear()
+    states = iter(["idle", "playing"])
+    monkeypatch.setattr(sys, "argv", ["x", base64.b64encode(json.dumps(
+        {"entities": ["media_player.x"], "message": "纯退路"}).encode()).decode()])
+    out = n.main(make=boom, say=lambda e, m, url=None: n.say_one(e, m, req=req, sleep=lambda s: None, url=url))
+    assert out["engine"] == "tts_speak" and "azure_error" not in out and out["results"][0]["played"] is True
+    assert calls[2] == ("/services/tts/speak", {
+        "entity_id": "tts.microsoft_text_to_speech",
+        "media_player_entity_id": "media_player.x",
+        "message": "纯退路",
+    })
+    # the connector records the fallback in the receipt; a missing engine defaults to tts_speak
     monkeypatch.delenv(DISPATCH_SESSION_ENV, raising=False)
-    fb = {"engine": "microsoft_say", "azure_error": "tts HTTP 429",
+    fb = {"engine": "tts_speak", "azure_error": "tts HTTP 429",
           "results": [{"entity_id": "media_player.mia", "call": "ok", "played": True}]}
     r = sayroom.say_room({"text": "x", "room": "mia"}, _ctx({"say": fb}, []))
-    assert r["ok"] and r["engine"] == "microsoft_say" and "fell back" in r["note"] and "429" in r["note"]
+    assert r["ok"] and r["engine"] == "tts_speak" and "fell back" in r["note"] and "tts.speak" in r["note"] and "429" in r["note"]
+    assert "microsoft_say" not in r["note"]
     assert "fell back" in sayroom.verify_say({}, r, None)[1]["note"]
+    fb_no_eng = {"results": [{"entity_id": "media_player.mia", "call": "ok", "played": True}]}
+    r2 = sayroom.say_room({"text": "x", "room": "mia"}, _ctx({"say": fb_no_eng}, []))
+    assert r2["engine"] == "tts_speak" and "tts.speak" in r2["note"]
 
 
 def test_node_play_media_uses_url_only_from_make():
     # Fails if: the Azure path does not use play_media (music) or uses the wrong URL
     n = _node()
     calls = []
+    states = iter(["idle", "playing"])
 
     def req(path, data=None, timeout=30):
         calls.append((path, data))
-        return [] if data is not None else {"state": "playing", "attributes": {}}
+        return [] if data is not None else {"state": next(states), "attributes": {}}
     out = n.say_one("media_player.x", "hi", req=req, url="http://h/local/gideon_tts/s_a.mp3")
     assert out["played"] and calls[1] == ("/services/media_player/play_media", {
         "entity_id": "media_player.x", "media_content_id": "http://h/local/gideon_tts/s_a.mp3",

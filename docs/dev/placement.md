@@ -7,17 +7,17 @@ There is one codebase (`https://github.com/wsyccc/gideon-assistant`), cloned on 
 1. **Default to server**: always on and lightweight; suits scheduled checks and most read-only / small write operations.
 2. **Rusty only gets what must run there**: it hosts the owner's daily work pods and PR-QA; personal tasks must not compete with it.
 3. **The MacBook is only for development and on-the-go calls**: it stops when the lid closes and must not host anything the house needs running.
-4. **Once Friday is in place**: Qwen, the butler gateway (gideon-api / worker), heavy work; `server` in runs_on may then move to friday.
-5. Code is changed only on the MacBook (later Friday); other clones only `git pull --ff-only` (enforced by `machinegate.py`: writes / commits in the main worktree on non-dev machines are blocked; dispatch's linked worktrees are unaffected; design doc `docs/design/machine-gate.md`).
+4. **Friday**: coding, tests, pre-push, dispatch (`dispatch-friday.md`); **server = gateway** (Feishu / MCP / notifications / small jobs), keeping its development ability so it can switch back.
+5. Code is changed only on MacBook / Friday; other clones only `git pull --ff-only` (enforced by `machinegate.py`: writes / commits in the main worktree on non-dev machines are blocked; dispatch's linked worktrees are unaffected; design doc `docs/design/machine-gate.md`).
 
 ## Current state
 
 | Machine | Runs | Blocked on |
 | --- | --- | --- |
-| server | Resident / scheduled services: network security scan, Wandou / Wukong check-ins (gate + connection monitor), photo backup, Bark push service, HA usage exporter; **all capabilities** | — |
+| server | Resident / scheduled services: network security scan, Wandou / Wukong check-ins (gate + connection monitor), baby health records, Bark push service, HA usage exporter; **all capabilities** | — |
 | MacBook | Dev sessions, relay watchdog, session archiving (launchd); can run every capability (for debugging) | — |
-| Rusty | **No personal services** (check-ins and photo backup moved to server on 2026-10-17; old launchd jobs retired: bootout, plists moved to `~/.local/state/launchd-retired/`); only work pods and PR-QA | — |
-| Friday | Not arrived | On arrival: install pyenv + 3.15, bootstrap, SSH keys to each machine |
+| Rusty | **No personal services** (check-ins and health records moved to server on 2026-10-17; old launchd jobs retired: bootout, plists moved to `~/.local/state/launchd-retired/`); work pods and PR-QA; keeps only session archiving, code sync and log shipping (the `-rusty` variants of `sessions-sync` / `repo-autosync` / `logship`) | Check-in project sessions exist only on that machine |
+| Friday | Dev + dispatch host (launchd); Qwen; dev-harness (leave alone) | — |
 
 SSH from server to each machine: nas ✅, rusty ✅, Ubuntu4 ✅, HA ✅ (authorized with `~/.ssh/id_ed25519_gideon`; HA's key lives in the Advanced SSH add-on config, see knowledge card `gideon-ha/ssh-addon-authorized-keys`).
 
@@ -29,13 +29,11 @@ machines with `ssh` aliases) and writes the in-repo snapshot `docs/generated/fle
 only prints. The mac has no fixed address, so probes from server/rusty can't reach it; it fills in after one run on the mac
 itself (merged per machine, not overwritten). Details, fields and drift tests: `docs/design/fleet.md`.
 
-**PG runtime on server** (`initdb`): server has no root or docker, yet the backlog DB tests need a real PG; a relocatable
-user-space PG is built from source into `~/.local/opt/postgresql@16`. How and why: knowledge card
-`knowledge/gideon-dev/pg-dev-clone-must-run-not-skip.md` -- reinstall after rebuilding the machine, or `pre-push` goes red.
+**PG runtime on server**: no root, so a user-space PG is built from source into `~/.local/opt/postgresql@16` (reinstall after rebuilding the machine / changing disks, or pre-push goes red); how: knowledge card `knowledge/gideon-dev/pg-dev-clone-must-run-not-skip.md`.
 
 ## Runtime machines follow main automatically
 
-The clones on server and Rusty follow main and deploy every 5 minutes via `repo-autosync-*` (`src/gideon/dev/autosync.py`, logic borrowed from the MacBook's git-autoreset). The pre-push full test suite is the only gate before production: pushing to main means live within 5 minutes.
+The clones on server / friday / Rusty follow main and deploy on a schedule via `repo-autosync-*` (`src/gideon/dev/autosync.py`, logic borrowed from the MacBook's git-autoreset). The pre-push full test suite is the only gate before production: pushing to main means live within 5 minutes.
 
 Pulling new commits only replaces files; **resident processes** such as pm2 services and the dispatch queue don't re-read
 disk by themselves (once the server dispatch queue ran stale code for hours until manually drained). After autosync pulls,
@@ -50,7 +48,11 @@ Every crontab line, user launchd job, pm2 process and systemd user service on ev
 
 ## Time since last success (`bin/gideon-dev health check`)
 
-Each service in services.toml declares `success` (criterion) and `max_silence`; cron / launchd commands are followed by an automatic `health stamp`, and each runtime machine's `service-health-<machine>` alerts once via Bark when overdue. Design doc `docs/design/service-health.md`.
+Each service in services.toml declares `success` (criterion) and `max_silence`; after each cron / launchd run an automatic `health stamp` follows, and each runtime machine's `service-health-<machine>` alerts once via Bark when overdue. Design doc `docs/design/service-health.md`.
+
+## Staggering
+
+⛔ No hand-written cron minutes, no shell syntax in command, follows only with hour fields (minute *); deploy staggers by id hash (computed over all cron jobs registered on the host, replay with `deploy stagger`), see `docs/design/cron-stagger.md`.
 
 ## Coming back after reboot (`deploy.boot_status`)
 

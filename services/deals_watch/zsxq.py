@@ -501,12 +501,12 @@ def day(ts: float | None, tz) -> str:
 
 
 def steps(secret: str) -> str:
-    """Token replacement steps (go in the "details" line: it contains commands and the cookie name, which the three main
-    lines must not). The temp file uses mktemp (0600, unpredictable name) and is deleted after use."""
-    return ("细节:① 电脑浏览器打开 wx.zsxq.com,用微信扫码登录 ② 按 F12 → 应用(Application)→ Cookie → wx.zsxq.com,"
-            f"复制名为 `{COOKIE}` 的值 ③ 在 server 上运行 `cd ~/Personal/Gideon && f=$(mktemp) && read -rs T && "
-            f"printf '%s' \"$T\" > \"$f\"; unset T; bin/gideon secret put {secret} --from-file \"$f\"; rm -f \"$f\"`"
-            "(运行后粘贴那个值、回车)")
+    """How to renew the login (goes in the "细节" line: it contains ego / the site name, which the three main lines must not). Alex only logs in in friday's ego and tells Elsa /
+    the system bot; the system fetches the credential from ego, stores it and test-reads (`gideon.sitelogin`, capability login.capture); ⛔ no more F12 cookie copying / secret put steps.
+    The secret parameter stays (all callers pass it) but is unused here: the system writes the secret name itself."""
+    del secret
+    return ("细节:去 friday 的 ego 浏览器打开 wx.zsxq.com,用微信扫码登录一下;然后跟我(Elsa 或系统机器人)说一声「知识星球登好了」,"
+            "我自己去 ego 取登录凭证、存好并试读一次,回你到哪天过期,不用你复制任何东西")
 
 
 def dead_msg(name: str, why: str, entry: dict, *, rounds: int, secret: str, tz) -> tuple[str, str]:
@@ -519,7 +519,7 @@ def dead_msg(name: str, why: str, entry: dict, *, rounds: int, secret: str, tz) 
         f"结论:{title}",
         f"发生了什么:连续 {rounds} 次读星球都被拒({why}){used}。星球的登录大约 30 天一换,只能扫码或短信验证码登录,"
         "Gideon 没法自己续",
-        "要你做什么:有空在电脑浏览器重新登录一次星球,把新的登录凭证交给 Gideon(步骤在下面);交了之后 2 小时内自动接上",
+        "要你做什么:有空去 friday 的 ego 浏览器重新登录一次星球,然后跟我说一声(办法在下面);我取好凭证后 2 小时内自动接上",
         steps(secret)])
     return title, body
 
@@ -536,13 +536,13 @@ def member_msg(name: str, why: str, *, rounds: int) -> tuple[str, str]:
 
 def expiring_msg(name: str, left_s: float, entry: dict, *, secret: str, tz) -> tuple[str, str]:
     """Token about to expire (estimated from X-Expire-In) -> one early reminder via Elsa."""
-    days = int(left_s // DAY_S)
-    when = "不到 1 天" if days < 1 else f"{days} 天"
+    # round to the nearest whole day: with remind_days = 2 it fires the round just under 2 days, floor would call 1.99 days "1 天"
+    when = "不到 1 天" if left_s < DAY_S else f"约 {int(left_s / DAY_S + 0.5)} 天"
     title = f"{name} 的登录还有{when}到期({day(entry.get('expire_at'), tz)})"
     body = "\n".join([
         f"结论:{title},到期后新帖就收不到了",
         "发生了什么:星球的登录固定 30 天一换,用着也不会自动延长;只能扫码或短信验证码登录,Gideon 没法自己续",
-        "要你做什么:到期前有空在电脑浏览器重新登录一次星球,把新的登录凭证交给 Gideon(步骤在下面);不换的话真过期时会再提醒你",
+        "要你做什么:到期前有空去 friday 的 ego 浏览器重新登录一次星球,然后跟我说一声(办法在下面);不换的话真过期时会再提醒你",
         steps(secret)])
     return title, body
 

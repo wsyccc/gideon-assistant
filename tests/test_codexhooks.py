@@ -133,3 +133,52 @@ def test_status_line_summarizes_for_fleet_probe():
     assert CH.status_line(empty) == "none"
     failed = CH.QueryResult(ok=False, error="timeout (app-server did not answer hooks/list as expected)")
     assert CH.status_line(failed).startswith("error:")
+
+
+def test_query_passes_env_to_app_server_only_when_given():
+    # Red if (bl-c7b01a02): the dispatch trust query doesn't hand this session's CODEX_HOME to app-server (it asks about the
+    #           default ~/.codex, so "default trusted, session dir untrusted" goes unnoticed) / no env overrides the inherited one
+    seen = []
+
+    def popen(argv, **kw):
+        seen.append(kw)
+        return FakeProc(HOOK_LIST_OK.splitlines(keepends=True))
+    assert CH.query(CWD, popen=popen, env={"CODEX_HOME": "/s/home"}).ok
+    assert CH.query(CWD, popen=popen).ok
+    assert seen[0]["env"] == {"CODEX_HOME": "/s/home"} and "env" not in seen[1]
+
+
+def test_session_status_refuses_untrusted_missing_or_unreadable():
+    # Red if: the pre-start check lets untrusted / unreadable / no hooks / missing PreToolUse start (silently degrading to no gate)
+    mixed = CH.query(CWD, popen=_popen_factory(HOOK_LIST_OK.splitlines(keepends=True)))
+    line, bad = CH.session_status(mixed)
+    assert line == "mixed:untrusted=1" and "preToolUse=untrusted" in bad
+    ok = CH.QueryResult(ok=True, entries=tuple(e.__class__(**{**e.__dict__, "trust_status": "trusted"})
+                                               for e in mixed.entries))
+    assert CH.session_status(ok) == ("trusted", "")
+    only_start = CH.QueryResult(ok=True, entries=tuple(e for e in ok.entries if e.event_name == "sessionStart"))
+    assert CH.session_status(only_start) == ("missing:PreToolUse", "Codex did not load these hooks: PreToolUse")
+    assert "cannot read" in CH.session_status(CH.QueryResult(ok=False, error="timeout"))[1]
+    assert "loaded no hooks" in CH.session_status(CH.QueryResult(ok=True))[1]
+
+
+def test_cli_session_probe_prints_status_and_rc(monkeypatch, capsys):
+    # Red if: `codex-hooks status|oneline --session` isn't wired to probe_trust / status with a problem still rc 0 / oneline
+    #           prints an extra problem line (fleet only reads line 1) / the probe dir is not under the state dir
+    from gideon.dev import cli as DCLI
+    from gideon.dev import codexdev as CXD
+    from gideon.dev import dispatch as DSP
+    seen = []
+
+    def fake(wt, exe, base, query=None, timeout=None):
+        seen.append(base)
+        return result
+    monkeypatch.setattr(CXD, "probe_trust", fake)
+    result = ("mixed:untrusted=4", "Codex hooks not trusted (codex exec skips them silently): stop=untrusted")
+    assert DCLI.main(["codex-hooks", "oneline", "--session"]) == 0
+    assert capsys.readouterr().out == "mixed:untrusted=4\n"
+    assert DCLI.main(["codex-hooks", "status", "--session"]) == 1
+    assert "stop=untrusted" in capsys.readouterr().out
+    result = ("trusted", "")
+    assert DCLI.main(["codex-hooks", "status", "--session"]) == 0
+    assert seen and all(b == DSP.state_dir() / "codex-hook-probe" for b in seen)

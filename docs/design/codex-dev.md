@@ -1,35 +1,31 @@
 # Codex dev sessions (dispatch engine `codex`)
 
-Goal: let Codex develop Gideon too, so work continues when the Claude accounts' weekly quota is nearly used up.
+Goal: let Codex develop Gideon too (e.g. when the Claude accounts' weekly quota is nearly used up and Codex accounts have headroom).
 dispatch / relay can start a dev session with `codex exec`; `coord_gate` recognizes it as a dev session and the gates
 treat it exactly like Claude. The agy engine plugs into the same seam (`devengine.ENGINES` + session objects like
 `Relay.codex`); ⛔ do not build a parallel mechanism.
 
-## Options considered
+## Off-the-shelf evaluation
 
-- Candidates: (1) official `codex exec --json` / `exec resume` (sessions, rollout, hooks); (2) dev-harness's codex_auto
-  (rules forbid depending on it); (3) our own app-server JSON-RPC client. codex is Apache-2.0; tokens only go into a managed
-  auth.json (no refresh token), deleted after the run.
-- Decision: (1) + hooks; account switching / cooldown reuse the runner's NAS source of truth.
+- Candidates: (1) codex's own `codex exec --json` / `exec resume` (sessions, rollout, hooks all official); (2) dev-harness's codex_auto
+  (account-switching scripts; rules forbid depending on it); (3) our own app-server JSON-RPC client. Maintenance: (1) follows codex upgrades; license: codex
+  Apache-2.0, already installed; security: credential = a symlink to the auth.json delivered by the account pool (no refresh token), deleted after the run, no extra egress.
+- Conclusion: build it — codex exec + hooks; account pick / switch / cooldown go through the account pool (`poolcodex.py`, same as runner tier 2); no app-server client of our own.
 
 ## Which engine (`devengine.choose`, the only place this is decided)
 
-- `--engine auto|claude|codex` (CLI; defaults to env `GIDEON_DEV_ENGINE`, then auto; the Python `Dispatcher` defaults to claude).
-- auto: **every** managed Claude account's weekly quota ≥ `SWITCH_PCT` (90) → codex; all Claude accounts cooling down → codex; otherwise claude.
-- Codex not ready (no binary / all accounts cooling) → claude, reason logged; ops tasks are claude-only.
-- Logged as `engine_choice` in `dispatch/events.jsonl` (engine / why / per-account quota); `current.json` / `history.jsonl` carry `engine`;
-  with all Claude accounts cooling, `_preflight` / `tick` stop waiting for Claude.
+- auto follows the time window in `engine_prefs.toml`: inside the window `claude → agy → codex` (ops `claude → agy`), after it automatically back to `agy → codex → claude` (ops `agy → claude`); Claude weekly quota does not enter the decision, a hit quota moves on to the next engine.
+  Details in `agy-dev.md` ("which engine" and "leg switching"). codex readiness is still `codex_ready` (`codex` found, an account not cooling down).
+- Each choice is logged as `engine_choice` in `dispatch/events.jsonl` (engine / why / facts); `current.json` / `history.jsonl` carry `engine`.
 
-## Sources of truth and polling
+## Source of truth and polling
 
-- Claude weekly quota: `~/services/ai_usage/data/claude_usage.json` (`seven_day`, from the ai-usage exporter); read-only.
-- Codex accounts: NAS `dev_harness_secret.codex_auth` (`agents.creds`); cooldowns shared with runner tier 2; tier `codex.dev` in the DB;
-  retired accounts filtered by `_rows` (`agy-leg.md`).
-- Read once per task, no caching; `bin/gideon-dev dispatch status` / session `events.jsonl` show the choice and why.
+- Codex accounts all live in the pool: `materialize` symlinks the pool-delivered `auth.json` into the session CODEX_HOME, `after_run` removes it; cooldown / retirement are decided by the pool; tier `codex.dev` is in the DB.
+- Read once per task, no caching; `bin/gideon-dev dispatch status` / the session dir's `events.jsonl` show the choice and why.
 
 ## Deriving facts that change
 
-- Window reset (`resets_at` passed) / data older than 8 days / no data = assume headroom (prefer not to switch).
+- Window reset (`resets_at` passed) / data older than 8 days / no data for an account = assume headroom (prefer not to switch).
 - Codex unblock time: `resets_at` of the exhausted window in rollout `token_count.rate_limits`; if unreadable, use relay's fallback wait.
 
 ## Launch (`codexdev.CodexSession`)
@@ -37,12 +33,13 @@ treat it exactly like Claude. The agy engine plugs into the same seam (`devengin
 - CODEX_HOME = `<state dir>/dispatch/codex-home/<relay session id>` (0700, stable across resumes so the rollout survives account switches).
   We write `config.toml`: `approval_policy = never`, `sandbox_mode = danger-full-access` (needs git push / NAS DB / ssh),
   `features.hooks = true`, plugins / memory / multi-agent / browser off, `[projects."<worktree>"] trusted` (an untrusted project
-  disables the whole `.codex/` layer, hooks included), shell environment excludes `GIDEON_DEV_CRED`.
-- New sessions prune `codex-home`: only session dirs untouched for 14+ days with no watcher (symlinks / plain files kept); relay lock and
-  dispatch state are rechecked first, deletion goes through an open directory descriptor.
+  disables the whole `.codex/` layer, hooks included), shell environment excludes `GIDEON_DEV_CRED`, `[hooks.state] trusted_hash` for this repo's hooks
+  (take currentHash from `hooks/list`, start only if all read back trusted, else try the next engine; redone every resume round; `codex-hook-trust-mechanism.md`, dispatched sessions section).
+- Preparing a newly dispatched session prunes `codex-home`: only session dirs whose directory and contents are untouched for 14+ days with no watcher (sibling symlinks / plain files kept).
+  Relay lock and dispatch state are rechecked first; contents are deleted through an open directory descriptor.
 - First round: `codex exec -C <worktree> -m <codex.dev> -c model_reasoning_effort=… --dangerously-bypass-approvals-and-sandbox
   --dangerously-bypass-hook-trust --json -` (prompt on stdin); resume: `codex exec resume <thread_id> …` with the same args.
-  The hook-trust bypass is passed only by our own launcher (hook source = this repo's `.codex/hooks.json`): dispatched sessions **always** hit the gates.
+  The hook-trust bypass is passed only by our own launcher (hook source = this repo's `.codex/hooks.json`), a second line besides real trust of the session dir.
 - Accounts: `CodexSessionAuth` writes the chosen account's managed `auth.json` (knowledge card codex-managed-auth-no-refresh) into CODEX_HOME
   before each round and deletes it after; on a rate limit, cool down until the unblock time and switch accounts. The thread id comes from the first
   round's `thread.started`, stored in the session dir's `codex.json`; the relay session id stays our uuid (`relay done --session` / `GIDEON_DISPATCH_SESSION` stay aligned).
@@ -64,7 +61,7 @@ The same user can impersonate it with the token — like running `claude --agent
 - Stop → `hook codex-stop` (`codexgate.stop`): dispatched session has no done / blocked marker and not `stop_hook_active` →
   `{"decision":"block"}` so it keeps working or wraps up (pushed once; codex continues one more round).
 - Rate-limit watch: relay reads `sessions/**/rollout-*-<thread>.jsonl`: last `task_complete` = ENDED; this round's `--json` `turn.failed` / `error`
-  → LIMITED / AUTH (`agents/acctfault.py`) / FATAL / TRANSIENT via the runner vocabulary; else ACTIVE.
+  → LIMITED / AUTH / FATAL / TRANSIENT as judged by the pool (`codex.classify`, unreachable = TRANSIENT); else ACTIVE.
 
 ## Edge cases
 
@@ -73,14 +70,24 @@ The same user can impersonate it with the token — like running `claude --agent
 - Accounts: `pick()` only chooses, nothing on disk; `materialize()` writes auth.json right before launch and it is deleted afterwards; `relay stop` deletes it,
   and before a new codex session `sweep_auth` clears leftovers of sessions whose watcher is gone; a rate limit / auth failure before the first round writes a
   rollout → cool down that account and try the next (only the first time sleeps waiting for an account).
-- Processes: timeout / `relay stop` freezes then kills the process tree (`kill_tree`); the first round also takes `Relay.guard`.
+- Processes: timeout / `relay stop` freezes then kills the process tree (`kill_tree`; daemonized processes cannot be followed); the first round also takes `Relay.guard`.
 - Check the worktree before launch (`worktree_ready`: `.codex/hooks.json` must structurally route apply_patch / Bash to codex-pre and Bash to codex-post,
   and the code must contain devcred.py); otherwise fall back to claude (recorded in why); dev credential cannot be renewed → block.
 - codex-pre: `apply_patch` only takes the patch branch; a patch header inside a Bash body still goes through the shell gate; relative patch paths resolve
   against the session cwd, and `*** Move to:` targets count as write targets. Receipts: concurrent hooks of the same session merge under a lock, keyed by the hash of the compared content.
 
-## Fallback and change risk
+## Agent fallback
 
-- codex fails to start / no rollout → unverified, not handed to relay; all accounts cooling → relay sleeps to the earliest thaw; auth failure → refetch, then cool down and switch.
-- Test samples in `tests/test_codex_dev.py` are from codex 0.172 (verified with an out-of-repo probe: all four hook inputs, env inheritance,
-  Stop block continues one round, `exec resume` on another account keeps the thread). After upgrades rerun the probe; undecidable state = ACTIVE.
+- codex fails to start / no rollout → unverified, not handed to relay (as with Claude); all accounts cooling → relay sleeps to the earliest thaw;
+  auth failure only reports `auth_failed` to the pool (⛔ no local token refetch); if auto cannot pick codex, claude is used.
+
+## What will change / what to do when it breaks
+
+- codex changes `--json` event names / rollout format / hook input: samples in `tests/test_codex_dev.py` follow codex 0.172; after upgrades rerun
+  the out-of-repo probe (see "Verified") and compare; undecidable state = ACTIVE (wait, never resume by mistake). Add new engines in `devengine`.
+
+## Verified
+
+- codex 0.172 out-of-repo probe: inputs of all four hook events, hooks inherit env vars, the shell has `CODEX_THREAD_ID`,
+  Stop block continues one round (second time `stop_hook_active=true`), `exec resume` on another account keeps the thread.
+- `prune_homes` on a real dispatched `codex-home`: nothing removed when nothing is old, the current session's relay lock still held.

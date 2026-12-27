@@ -5,10 +5,11 @@ summary = "One sentence → find which room is occupied → speak it on that roo
 expert = "gideon-ha"
 paths = ["src/gideon/connectors/sayroom.py", "src/gideon/node/ha_say.py", "config/sayroom.toml"]
 design = ["docs/design/say-room.md", "docs/generated/capabilities.md"]
-tests = ["tests/test_sayroom.py"]
+tests = ["tests/test_sayroom.py", "tests/test_sayroom_clone.py"]
 +++
-- Room → occupancy sensor → speaker mapping lives entirely in `config/sayroom.toml`; speaker choice is the pure function `sayroom.plan` (tests lock: unavailable does not count as occupied, a speaker is never named twice, fallback).
-- Voice: configured once under `[voice]`; the node reads the key on HA, calls Azure SSML (express-as affectionate / degree 2 / prosody), writes a randomly named mp3 → play_media, deletes it after a delay and cleans old files. If Azure fails it falls back to `tts.microsoft_say` and the receipt records engine / note. Copy goes through `sayroom.sweeten` (`[tone]`) for a consistent warm tone.
-- Write capability `ha.say_room`: the node script can only POST play_media (its own file) or `tts.microsoft_say`, then polls speaker state as readback (counts as played only if playing / buffering or the media content id changed); HA rejection = failed, timeout = unknown and is never replayed.
+- Cloned voice / replay (graph say-room): `clone_block` is an allow-list, ⛔ never turn it into a deny-list; cloned audio ⛔ never goes into `/config/www`, not fetched by the speaker = not played; replay ⛔ never re-synthesizes or changes voice.
+- Room → sensor → speaker in `config/sayroom.toml`; speaker choice is the pure function `sayroom.plan` (unavailable isn't occupied, no speaker named twice, fallback).
+- Voice: configured once under `[voice]`; the node reads the key on HA, calls Azure SSML, writes a random-named mp3 → play_media, deletes later; failure falls back to `tts.speak`, noted in the receipt. Copy goes through `sayroom.sweeten` for a warm tone.
+- Write capability: the node script only sends play_media (its own file) or `tts.speak`, polls speaker state as readback (criteria in the doc); HA rejection = failed, timeout = unknown, never replayed.
 - Dev sessions default to dry-run; only `real=true` makes sound, at most 2 times per session.
-- Only Google speakers verified on real hardware are used: speakers in `unverified_speakers` (currently the kitchen HomePod, whose playback cannot be read back) are treated by `plan` as absent and fall through to the fallback; if that room is occupied and another room has a speaker, the other speaker and the fallback play together (test `test_unverified_homepod_is_never_named`).
+- `unverified_speakers` (kitchen HomePod) are treated as absent and fall to the fallback (test `test_unverified_homepod_is_never_named`).

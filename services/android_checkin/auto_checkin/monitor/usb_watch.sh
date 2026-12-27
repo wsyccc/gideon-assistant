@@ -16,6 +16,10 @@ source "$DIR/_env.sh"                              # runtime dir, adb, notify en
 LOG="$STATE_DIR/usb_watch.log"
 STATEFILE="$STATE_DIR/usb_watch.state"
 TS="$(date '+%F %T %Z')"
+# The only MI 6 entry (adbdoor): reinstall the door if a platform-tools upgrade overwrote it (no-op on machines that never had it);
+# this script only sends fixed read-only commands and talks to the real adb (so a manual in-session run is not refused and reported as offline)
+"$PY" "$APPDIR/autocheckin/adbdoor.py" ensure "$HOME/opt/platform-tools/adb" >> "$LOG" 2>&1
+if [ -x "$ADB.real" ]; then ADB="$ADB.real"; fi
 now="${USB_WATCH_EPOCH:-$(date +%s)}"      # tests can inject the clock (replaying real logs)
 
 push_send() {   # $1=title $2=body $3=category (config/notify.toml); via the executor notify.owner_push; failures never break the main flow

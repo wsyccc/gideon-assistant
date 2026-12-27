@@ -19,7 +19,7 @@
 - Params: channel = target channel, only 1 / 6 / 11 (required).
   e.g. {"channel":6}; {"channel":11}
 - Returns: channel = target; ssh_rc = router command exit code (restarting wireless drops ssh, rc!=0 doesn't mean it failed); success is judged by readback, e.g. "router ch6 12台 / bedroom ch6 5台 / kids ch6 3台" (台 = clients); succeeded only when all three are on the target channel.
-- Pitfalls: write op, held in Feishu until Alex replies 「做」 (do it); ⛔ don't claim it's changed. Changing channels briefly drops 2.4G clients. Channels outside the candidates fail. Receipt unknown / readback mismatch = outcome unclear: ⛔ don't retry, show Alex the raw readback. Replaying the same request_id returns the original receipt.
+- Pitfalls: write op, held in Feishu until Alex taps the confirmation card; ⛔ don't claim it's changed. Changing channels briefly drops 2.4G clients. Channels outside the candidates fail. Receipt unknown / readback mismatch = outcome unclear: ⛔ don't retry, show Alex the raw readback. Replaying the same request_id returns the original receipt.
 - Related: gideon-hosts/rt-ax88u-chanim-and-sh-pitfall, gideon-hosts/wifi-gate-exact-string-whitelist, gideon-hosts/aimesh-node-health-syslog
 
 ## home.overview
@@ -45,11 +45,11 @@
 ## hosts.pkg_upgrade
 - Summary: Upgrade a package on rusty / server
 - Purpose: When Alex wants software upgraded on a machine, or for upgrade tickets ([upgrade-watch …]), actually run it here first; brew on rusty works over ssh, ⛔ don't assume a GUI terminal is needed; involve Alex only if the result says a human is needed.
-- Asks: 「把 rusty 上的 gh 升一下」「server 的 gh 升到 2.105.0」「ffmpeg 升到 9(跨大版本,我同意)」 (upgrade gh; ffmpeg to 9, major OK)
+- Asks: 「把 rusty 上的 gh 升一下」「server 的 gh 升到 2.105.0」「ffmpeg 升到 9(跨大版本,我同意)」
 - Params: machine = rusty / server (required); package = installed package name (required); target = target version, no-op if already met; allow_major = true only if Alex approved a major-version jump.
   e.g. {"machine":"rusty","package":"gh","target":"2.105.0"}; {"machine":"server","package":"gh"}
 - Returns: action = already (no-op) / upgraded / timeout / update_changed (not upgraded but brew update changed installed packages, listed in changed; unknown goes to a human); before / to / after / rc / log_tail; non-empty needs_human = really needs a person. Receipt verify: installed = version read back, next = next step. failed with a message starting "needs a human" = Alex runs the command in it; other failures = nothing changed (major jump, in use, formula behind target); say so.
-- Pitfalls: write op, held in Feishu until Alex replies 「做」; Alex only; node / pm2 belong to dev-harness, not upgraded here; unknown = ⛔ never rerun (not even with a new request_id), only read back; on server only gh has passwordless apt; other packages = "needs a human" with the command.
+- Pitfalls: write op, held in Feishu until Alex taps the confirmation card; Alex only; node / pm2 are in dev-harness (theirs until it goes dormant), not upgraded here; unknown = ⛔ never rerun (not even with a new request_id), only read back; on server only gh has passwordless apt; other packages = "needs a human" with the command.
 - Related: gideon-hosts/pkg-upgrade-ssh-first
 
 ## mcpgw.kill
@@ -59,5 +59,5 @@
 - Params: if_not_resumed_since = optional click time (ns); skip if someone resumed on the server after it (used by the button / restart catch-up, rarely in chat).
   e.g. {}; {"if_not_resumed_since":1762600000000000000}
 - Returns: killed = kill flag present; http = status code from the local gateway. succeeded only if read-back shows killed=true and http is 403 or connection refused (not running); serving = gateway running.
-- Pitfalls: write op, held in Feishu until Alex replies 「做」; ⛔ there is no "resume" here: reopening is only Alex running bin/gideon-mcp resume on the server; failed with 「已被恢复覆盖」 (overridden by resume) = someone resumed after the click, honoured; if unclear, killing is idempotent: Alex can tap again, or ssh server and run bin/gideon-mcp kill.
+- Pitfalls: write op, held in Feishu until Alex taps the confirmation card; ⛔ there is no "resume" here: reopening is only Alex running bin/gideon-mcp resume on the server; failed with 「已被恢复覆盖」 (overridden by resume) = someone resumed after the click, honoured; if unclear, killing is idempotent: Alex can tap again, or ssh server and run bin/gideon-mcp kill.
 - Related: gideon-hosts/public-mcp-killswitch-probe

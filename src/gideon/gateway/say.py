@@ -6,6 +6,10 @@ we start that expert's session with the same machinery as `bin/gideon-dev ask` (
 answer verbatim. If none can be picked (no candidates, or the model rejects them all) no session is dispatched;
 instead the same unified entry produces a direct reply and suggests opening a backlog item or adding an expert.
 
+The flow is graph `say` (nodes in this file, flowchart in `docs/design/say.md`): identify → search catalog → route →
+clarify candidates / onboard / dispatch expert / fallback model; each terminal node produces a `SayResult`. No checkpointer (one question, one answer;
+replay protection for the onboarding push is in the executor).
+
 Not the same as `gideon ask` (`gateway/agent.py`): that path only invokes `enabled` capabilities (Qwen picks a
 tool, the executor runs it). This path dispatches an *expert session* (which may read docs, inspect connectors and
 give a judgment), aiming for a sensible plain answer even when no ready-made capability exists.
@@ -28,9 +32,10 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, TypedDict
 
 from .. import config as C
+from ..adapters import flowgraph as FG
 from ..agents.runner import AgentResult, AgentTask, run_agent as _run_agent
 from ..core import identity
 from ..core.executor import Executor
@@ -282,87 +287,161 @@ def route(text: str, *, cands: list[tuple[str, list[dict]]], speaker: str, now: 
     return "", ("no_match" if picked == "none" else "invalid_route"), res
 
 
-def say(text: str, *, principal_kind: str, principal_id: str, reg: C.Registry | None = None, db=_DEFAULT_DB,
-        now: datetime | None = None, run_agent: Callable[[AgentTask], AgentResult] = _run_agent,
-        ask_fn: Callable[..., ASK.AskResult] = ASK.ask,
-        live_snapshots_fn: Callable[..., list[tuple[str, dict]]] = live_snapshots,
-        onboard_fn: Callable[..., OB.OnboardOutcome] = onboard_request) -> SayResult:
-    reg = reg or C.registry()
+# ---------------------------------------------------------------- graph `say`
+
+FLOW = "say"
+
+
+@dataclass
+class SayTurn:
+    """State of one sentence flowing through the graph: the first part is the input of `say()`, the rest is filled in by nodes. Live object, never checkpointed."""
+    text: str
+    principal_kind: str
+    principal_id: str
+    reg: C.Registry
+    db: Any
+    now: datetime | None
+    run_agent: Callable[[AgentTask], AgentResult]
+    ask_fn: Callable[..., ASK.AskResult]
+    live_snapshots_fn: Callable[..., list]
+    onboard_fn: Callable[..., OB.OnboardOutcome]
+    speaker: Any = None
+    cands: list = field(default_factory=list)
+    reason: str = ""                  # why no expert was picked (degraded)
+    expert: str = ""
+    route_summary: str = ""
+    hits: list = field(default_factory=list)
+    pool: list = field(default_factory=list)     # candidates not yet onboarded as capabilities (onboard_pool)
+    snaps: list = field(default_factory=list)
+    out: SayResult | None = None
+
+    @property
+    def cand_ids(self) -> tuple[str, ...]:
+        return tuple(e for e, _ in self.cands)
+
+    def result(self, ok: bool, text: str, **kw) -> None:
+        """Outcomes after an expert was picked (all carry expert / candidates / route summary)."""
+        self.out = SayResult(ok, text, expert=self.expert, candidates=self.cand_ids, route_summary=self.route_summary, **kw)
+
+
+class State(TypedDict, total=False):
+    turn: SayTurn
+    verdict: str
+
+
+def identify(state: State) -> dict:
+    turn = state["turn"]
     try:
-        speaker = identity.actor_for_principal(reg, principal_kind, principal_id)
+        turn.speaker = identity.actor_for_principal(turn.reg, turn.principal_kind, turn.principal_id)
     except identity.IdentityError as e:
-        return SayResult(False, f"抱歉,我认不出你的身份({e})。", degraded="identity")
-    now = now or datetime.now(home_tz())
+        turn.out = SayResult(False, f"抱歉,我认不出你的身份({e})。", degraded="identity")
+        return {"verdict": "denied"}
+    turn.now = turn.now or datetime.now(home_tz())
+    return {"verdict": "ok"}
+
+
+def search_catalog(state: State) -> dict:
+    """Search the capability catalog for candidate experts."""
+    turn = state["turn"]
     try:
         # A catalog query error (db unreachable, config/backlog.toml unreadable or malformed, wrong field types,
         # load_db() cannot identify this host) is not "no matching expert"; report them separately so an
         # infrastructure fault is never presented as "nobody can do this".
-        if db is _DEFAULT_DB:
-            db = CT.load_db()[0]
+        db = CT.load_db()[0] if turn.db is _DEFAULT_DB else turn.db
         if db is None:
             # No catalog configured (no config/backlog.toml, or store=file): nothing was actually searched,
             # so this must not be reported as no_candidate.
-            cands, no_cand_reason = [], "catalog_unavailable"
+            turn.cands, turn.reason = [], "catalog_unavailable"
         else:
-            cands = candidate_experts(db, text)
-            no_cand_reason = "no_candidate"
+            turn.cands, turn.reason = candidate_experts(db, turn.text), "no_candidate"
     except (BD.DbError, HostUnknown, tomllib.TOMLDecodeError, ValueError, TypeError, OSError):
-        cands, no_cand_reason = [], "catalog_unavailable"
-    cand_ids = tuple(e for e, _ in cands)
+        turn.cands, turn.reason = [], "catalog_unavailable"
+    return {"verdict": "candidates" if turn.cands else "none"}
 
-    if cands:
-        expert, reason, route_res = route(text, cands=cands, speaker=speaker.name, now=now, run_agent=run_agent)
-        route_summary = route_res.summary()
+
+def pick_expert(state: State) -> dict:
+    """The model only picks one of the candidates (`route`)."""
+    turn = state["turn"]
+    turn.expert, turn.reason, res = route(turn.text, cands=turn.cands, speaker=turn.speaker.name, now=turn.now,
+                                          run_agent=turn.run_agent)
+    turn.route_summary = res.summary()
+    return {"verdict": "expert" if turn.expert else "none"}
+
+
+def triage(state: State) -> dict:
+    """Expert picked: on-demand onboarding. If hits include catalog entries that are not capabilities yet, decide in code who
+    acts next (notify the owner with concrete steps / tell gideon-dev a capability is missing) via `onboard.plan` (see
+    `docs/design/onboard.md`) instead of a Bash-less expert session guessing."""
+    turn = state["turn"]
+    turn.hits = dict(turn.cands).get(turn.expert, [])
+    turn.pool = onboard_pool(turn.hits)
+    if len(turn.pool) > 1:
+        return {"verdict": "ambiguous"}
+    return {"verdict": "onboard" if turn.pool else "ask"}
+
+
+def ask_which(state: State) -> dict:
+    """Ranking cannot tell which one was meant: do not guess and fire a notification (an irreversible side effect:
+    appending "maybe you meant another" afterwards cannot undo it); ask first and leave the executor untouched this round."""
+    turn = state["turn"]
+    names = "、".join(h.get("item", h["id"]) for h in turn.pool)
+    turn.result(True, f"全景库里查到好几个还没接的候选:{names}——你问的是哪一个?说清楚一点我再接着查。",
+                degraded="onboard_ambiguous")
+    return {}
+
+
+def onboard_item(state: State) -> dict:
+    turn = state["turn"]
+    todo = turn.pool[0]
+    try:
+        outcome = turn.onboard_fn(turn.reg, todo, principal_kind=turn.principal_kind, principal_id=turn.principal_id)
+    except Exception as e:  # noqa: BLE001 - wiring problem; must not crash say(),
+                             # report it like a dispatch failure.
+        turn.result(False, f"判断 {todo.get('item', todo['id'])} 该怎么接时出了问题:{e}", degraded="dispatch_failed")
+        return {}
+    turn.result(True, OB.narrate(outcome), degraded=f"onboard_{outcome.action}")
+    return {}
+
+
+def snapshot(state: State) -> dict:
+    """Query the current state of already-onboarded read-only capabilities among the hits (`live_snapshots`)."""
+    turn = state["turn"]
+    try:
+        turn.snaps = turn.live_snapshots_fn(turn.reg, turn.hits, principal_kind=turn.principal_kind,
+                                            principal_id=turn.principal_id)
+    except Exception:  # noqa: BLE001 - prefetch is best-effort; a bug in Store init or an
+        turn.snaps = []      # injected implementation must not crash the whole Q&A
+    return {}
+
+
+def ask_expert(state: State) -> dict:
+    """Start a read-only expert session and relay its answer verbatim."""
+    turn = state["turn"]
+    try:
+        r = turn.ask_fn(turn.expert, _expert_task(turn.speaker.name, turn.text, turn.snaps), tools=DISPATCH_TOOLS)
+    except TypeError as e:
+        # ask_fn is injectable; a signature mismatch must not crash say(): treat it as a dispatch failure,
+        # same reporting path as ask_fn returning ok=False.
+        turn.result(False, f"派发给 {turn.expert} 时出了问题:{e}", degraded="dispatch_failed")
+        return {}
+    if r.ok:
+        turn.result(True, r.text, ask_path=r.path)
     else:
-        expert, reason, route_summary = "", no_cand_reason, ""
+        turn.result(False, f"已经判断要交给 {turn.expert},但那次专家会话没有应好:{r.detail}", degraded="dispatch_failed")
+    return {}
 
-    if expert:
-        hits = dict(cands).get(expert, [])
-        # On-demand onboarding: if hits include catalog entries that are not capabilities yet, decide in code who
-        # acts next (notify the owner with concrete steps / tell gideon-dev a capability is missing) via
-        # `onboard.plan` (see `docs/design/onboard.md`) instead of a Bash-less expert session guessing.
-        pool = onboard_pool(hits)
-        if len(pool) > 1:
-            # Ranking cannot tell which one was meant: do not guess and fire a notification (an irreversible
-            # side effect); ask first and leave the executor untouched this round.
-            names = "、".join(h.get("item", h["id"]) for h in pool)
-            return SayResult(True, f"全景库里查到好几个还没接的候选:{names}——你问的是哪一个?"
-                             "说清楚一点我再接着查。", expert=expert, candidates=cand_ids,
-                             degraded="onboard_ambiguous", route_summary=route_summary)
-        if pool:
-            todo = pool[0]
-            try:
-                outcome = onboard_fn(reg, todo, principal_kind=principal_kind, principal_id=principal_id)
-            except Exception as e:  # noqa: BLE001 - wiring problem; must not crash say(),
-                                     # report it like a dispatch failure.
-                return SayResult(False, f"判断 {todo.get('item', todo['id'])} 该怎么接时出了问题:{e}",
-                                 expert=expert, degraded="dispatch_failed", candidates=cand_ids,
-                                 route_summary=route_summary)
-            return SayResult(True, OB.narrate(outcome), expert=expert, candidates=cand_ids,
-                             degraded=f"onboard_{outcome.action}", route_summary=route_summary)
-        try:
-            snaps = live_snapshots_fn(reg, hits, principal_kind=principal_kind, principal_id=principal_id)
-        except Exception:  # noqa: BLE001 - prefetch is best-effort; a bug in Store init or an
-            snaps = []      # injected implementation must not crash the whole Q&A
-        try:
-            r = ask_fn(expert, _expert_task(speaker.name, text, snaps), tools=DISPATCH_TOOLS)
-        except TypeError as e:
-            # ask_fn is injectable; a signature mismatch must not crash say(): treat it as a dispatch failure,
-            # same reporting path as ask_fn returning ok=False.
-            return SayResult(False, f"派发给 {expert} 时出了问题:{e}", expert=expert,
-                             degraded="dispatch_failed", candidates=cand_ids, route_summary=route_summary)
-        if r.ok:
-            return SayResult(True, r.text, expert=expert, candidates=cand_ids, ask_path=r.path,
-                             route_summary=route_summary)
-        return SayResult(False, f"已经判断要交给 {expert},但那次专家会话没有应好:{r.detail}", expert=expert,
-                         degraded="dispatch_failed", candidates=cand_ids, route_summary=route_summary)
 
-    fb = run_agent(AgentTask(name="say-fallback",
-                             prompt=_fallback_prompt(speaker.name, now, text, cand_ids, reason),
-                             expect="text", tools="none"))
+def fallback_reply(state: State) -> dict:
+    """No expert picked: the model answers from general knowledge and suggests next steps; say so honestly if the model is unavailable too."""
+    turn = state["turn"]
+    reason, cand_ids = turn.reason, turn.cand_ids
+    fb = turn.run_agent(AgentTask(name="say-fallback",
+                                  prompt=_fallback_prompt(turn.speaker.name, turn.now, turn.text, cand_ids, reason),
+                                  expect="text", tools="none"))
     if fb.ok and fb.text.strip():
-        return SayResult(True, fb.text.strip(), degraded=reason, candidates=cand_ids,
-                         route_summary=route_summary, reply_summary=fb.summary())
+        turn.out = SayResult(True, fb.text.strip(), degraded=reason, candidates=cand_ids,
+                             route_summary=turn.route_summary, reply_summary=fb.summary())
+        return {}
     # This failure text may claim "no matching expert" only for reason=no_candidate (searched, truly none);
     # catalog_unavailable means we never searched; route failures mean candidates existed but none was confirmed.
     if reason == "catalog_unavailable":
@@ -371,6 +450,44 @@ def say(text: str, *, principal_kind: str, principal_id: str, reg: C.Registry | 
         why = f"查到了几个看起来沾边的候选({'、'.join(cand_ids)}),但没能确定该交给哪个"
     else:
         why = "这句话没有对应的专家"
-    return SayResult(False, f"{why},模型暂时也不可用,没法给出回复——可以等模型恢复,"
-                            "或者告诉 gideon-dev 这类问题该怎么接。", degraded="fallback_unavailable",
-                     candidates=cand_ids, route_summary=route_summary, reply_summary=fb.summary())
+    turn.out = SayResult(False, f"{why},模型暂时也不可用,没法给出回复——可以等模型恢复,"
+                                "或者告诉 gideon-dev 这类问题该怎么接。", degraded="fallback_unavailable",
+                         candidates=cand_ids, route_summary=turn.route_summary, reply_summary=fb.summary())
+    return {}
+
+
+def by_verdict(state: State) -> str:
+    """The node's verdict is the edge to take."""
+    return state["verdict"]
+
+
+NODES = {"identify": identify, "search_catalog": search_catalog, "pick_expert": pick_expert, "triage": triage,
+         "ask_which": ask_which, "onboard_item": onboard_item, "snapshot": snapshot, "ask_expert": ask_expert,
+         "fallback_reply": fallback_reply}
+
+
+def build():
+    return FG.build(
+        State, NODES, entry="identify", name=FLOW,
+        edges=[("snapshot", "ask_expert"), ("ask_which", FG.END), ("onboard_item", FG.END), ("ask_expert", FG.END),
+               ("fallback_reply", FG.END)],
+        branches={
+            "identify": (by_verdict, {"ok": "search_catalog", "denied": FG.END}),
+            "search_catalog": (by_verdict, {"candidates": "pick_expert", "none": "fallback_reply"}),
+            "pick_expert": (by_verdict, {"expert": "triage", "none": "fallback_reply"}),
+            "triage": (by_verdict, {"ambiguous": "ask_which", "onboard": "onboard_item", "ask": "snapshot"}),
+        })
+
+
+APP = build()
+
+
+def say(text: str, *, principal_kind: str, principal_id: str, reg: C.Registry | None = None, db=_DEFAULT_DB,
+        now: datetime | None = None, run_agent: Callable[[AgentTask], AgentResult] = _run_agent,
+        ask_fn: Callable[..., ASK.AskResult] = ASK.ask,
+        live_snapshots_fn: Callable[..., list[tuple[str, dict]]] = live_snapshots,
+        onboard_fn: Callable[..., OB.OnboardOutcome] = onboard_request) -> SayResult:
+    turn = SayTurn(text=text, principal_kind=principal_kind, principal_id=principal_id, reg=reg or C.registry(), db=db,
+                   now=now, run_agent=run_agent, ask_fn=ask_fn, live_snapshots_fn=live_snapshots_fn, onboard_fn=onboard_fn)
+    APP.invoke({"turn": turn})
+    return turn.out

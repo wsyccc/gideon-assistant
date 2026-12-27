@@ -1,0 +1,69 @@
+# External repo registry (single source of truth; read by src/gideon/dev/extrepo.py).
+# These three repos are outside Gideon, but once dev-harness goes dormant after 12-31 Gideon's dispatcher develops them: for a backlog item with expert = the expert below,
+# dispatch creates a worktree next to that repo's clone and starts a session there (each repo's own AGENTS.md / REVIEW_GUIDE.md / hooks / pre-push are its source of truth, not copied).
+# One repo = one entry (`agent` = the backlog expert value that dispatches here; the key is not `expert`: config/ tables with expert / owner are owned per entry by the domain gate, regowner); ⛔ no more per-name ifs in dispatch code. Doc: docs/design/ext-repo-dispatch.md.
+#
+# ⚠ Sessions of repos listed here are archived as Alex's personal projects (main clone and all worktrees → NAS transcripts/personal, sessions/scope.py); ⛔ no work repos here.
+#
+# Contract a repo must meet itself (missing = refused; contract_pending non-empty = not installed yet and Alex agreed to send the expert to install it):
+#   AGENTS.md / REVIEW_GUIDE.md at the root; <package_root>/<package>/__init__.py with __version__ (the repo marker);
+#   devtools/setup-dev (+ --check) prepares the worktree's .venv; githooks/pre-push runs the full suite on what is pushed (pushing vX.Y.Z checks version / CHANGELOG).
+#   In-repo hooks (.claude/settings.json → devtools/hooks/{run,read_gate.py,bash_gate.py}) come into the worktree with the checkout and load by themselves
+#   in a session started there; Gideon's gates do not apply.
+#
+# legacy_prefix: directory prefix of the worktrees the old dev-harness dispatcher made next to this repo's main clone (wt-accounts-dev-…). One writer during the transition:
+#   an unpushed / dirty worktree of this kind nearby = dev-harness has work in flight → refuse. After the handover (Alex picks the date) set it to "" to turn the check off.
+
+[[repo]]
+id = "model_accounts"
+agent = "gideon-accounts-dev"
+host = "friday"
+checkout = "~/Work/Auto/model_accounts"
+remote = "github.com/wsyccc/model-accounts"
+package = "model_accounts"
+package_root = "src"
+public = false
+contract_pending = ""
+legacy_prefix = "wt-accounts-dev-"
+what = "Account pool: accounts, quotas and switching for Claude / codex / agy / API keys; shared by Gideon and dev-harness"
+main_note = "that one is the base checkout the dispatcher cuts worktrees from (the pool service installs and upgrades itself, it does not run from here)"
+guide_note = "iron rules and DoD, including 'the pool has one source of truth' and 'never leak credentials'"
+push_note = ""
+report_note = "whether Gideon as a caller has to change its calls (changing caller code is not your job; say what to change, Gideon files the item)"
+release_note = "release = push main, then push vX.Y.Z; the pool is installed on friday and runs its own deploy upgrade, callers pin by tag, ⛔ do not upgrade it on friday or touch registry.json"
+
+[[repo]]
+id = "local_llm"
+agent = "gideon-llm-dev"
+host = "friday"
+checkout = "~/Work/Auto/local_llm"
+remote = "github.com/wsyccc/local-llm"
+package = "local_llm"
+package_root = "src"
+public = false
+contract_pending = ""
+legacy_prefix = "wt-llm-dev-"
+what = "Local model service (unified /api/v1 on friday, engines and model profiles); Gideon and dev-harness only call its API"
+main_note = "that one is the code the service on friday is running"
+guide_note = "iron rules and DoD, including iron rules 10–14 on writing LLM service / client code"
+push_note = "sub-second timing tests sometimes fail on friday (session process timer coalescing): rerun that one alone to confirm it is timing jitter, then push again, ⛔ do not disable the gate"
+report_note = "whether a server change needs a redeploy / engine restart on the host (a person does that, see this repo's docs/design/operations.md); on incompatible API changes (api_version changed / fields removed or renamed), what Gideon callers must change"
+release_note = "release = push main, then push vX.Y.Z; friday pulls new versions through local_llm's own timer, ⛔ do not install / restart the service on friday, and Gideon keeps no clone there"
+
+[[repo]]
+id = "agent-dev-harness"
+agent = "gideon-oss-dev"
+host = "friday"
+checkout = "~/Work/Auto/agent-dev-harness"
+remote = "github.com/wsyccc/agent-dev-harness"
+package = "harness"
+package_root = ""
+public = true
+contract_pending = ""
+legacy_prefix = "wt-oss-dev-"
+what = "Alex's public repo: the generic core of dispatch / pods / hard gates / pre-push / review / knowledge engine, with third parties as plugins"
+main_note = "that one is the base checkout the dispatcher cuts worktrees from"
+guide_note = "iron rules and DoD, including 'no company content in the public repo'"
+push_note = "⚠ the repo is PUBLIC: before pushing, check every pushed commit against the 'public repo discipline' in the card; releasing / pushing public content needs Alex's consent"
+report_note = "what was kept out of the public repo under the public repo discipline, and anything unclear whether it counts as company content (list it for Alex to decide)"
+release_note = "release = push main, then push vX.Y.Z; ⛔ no release or public push without Alex's consent (deleting after pushing to a public repo does not fix it)"

@@ -22,7 +22,7 @@ events. School Family Days are handled by `school-family-day`; this covers the r
 3. **Merge**: one event per day. Names on the same day merge by word sets ("K-5 Grandparents Day" ⊂ "Grandparents Day and
    Christmas Matinee (1:00pm)" -> keep the latter); disjoint names are all kept, joined alphabetically with " / ". The
    family-facing title format is fixed in code; notes = fixed text + all original entries.
-4. **Reconcile (`sync`)**, state `~/.local/state/gideon/calendar/school_activity.json` (`days`: date -> uid / rid /
+4. **Reconcile (`sync`, steps run by the calendar reconcile subgraph `calendar-reconcile.md`)**, state `~/.local/state/gideon/calendar/school_activity.json` (`days`: date -> uid / rid /
    title / notes / status; `missing`: first day it went unseen):
    - New day -> `calendar.create_event` (all-day, `dup_scope=same_day_all_day`), request_id
      `school-activity-exs-<YYYYMMDD>-<hash of title+notes>`: rerunning after lost state = executor replay; the UID is
@@ -38,10 +38,12 @@ events. School Family Days are handled by `school-family-day`; this covers the r
      window — the school did not withdraw it — so it is carried back (`carried`) before reconciling, and another item on
      the same day cannot "edit" it out of the title. Judged by **the day it first went unseen** (whole-day absence uses
      `missing`): an item that vanished while inside the window is a real withdrawal. Rounds with an unreadable /
-     incomplete newsletter never refresh `src` / `pub` / `items`. `exists` days also record and carry `items`. Old state
+     incomplete newsletter never refresh `src` / `pub` / `items`. `exists` days also record and carry `items`; a re-create from `exists`
+     records the union of the old record and what was seen this time. Old state
      without `items` is inferred from the notes + day-level `src` / `pub` (prefer keeping over wrongly deleting).
    - Newsletter unreadable (`KD.Unavailable`) or unrecognized rows -> create only, no update / delete (unknown ≠
      withdrawn; same freeze as school-day reconciliation).
+     **The same item withdrawn by the school calendar is not restored** (criteria in `school-watch-flow.md`).
    - Before creating, read that day's family calendar (`calendar.events`, read-only, `covered_by_other`): if **every**
      item that day is covered by an all-day event **someone else** created (title + description contain one of the
      item's original names, e.g. a hand-made Grandparents Day event) -> status `exists`; covering only one item -> create

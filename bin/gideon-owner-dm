@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# gideon-owner-dm — DMs Alex for the shared components (dev-harness / account pool / local_llm): body sent as is (Markdown / command blocks untouched) by the Gideon system bot,
+# one JSON line on stdout (ok / message_id / request_id); exit 0 delivered / 1 not sent / 3 outcome unknown, ⛔ no retry / 2 usage.
+# server / mac / rusty call it locally; friday via `ssh server-remote ~/Personal/Gideon/bin/gideon-owner-dm …`. Doc: docs/design/owner-dm.md.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$ROOT/bin/gideon-python" -m gideon.ownerdm "$@"

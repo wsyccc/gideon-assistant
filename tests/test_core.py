@@ -35,12 +35,12 @@ def h_write(params, ctx):
 
 def h_write_boom_before(params, ctx):
     CALLS.append(("boom_before", params))
-    raise BeforeEffectError("连不上")
+    raise BeforeEffectError("cannot connect")
 
 
 def h_write_boom_after(params, ctx):
     CALLS.append(("boom_after", params))
-    raise RuntimeError("写到一半断了")
+    raise RuntimeError("broke halfway through the write")
 
 
 def h_write_sees_store(params, ctx):
@@ -53,7 +53,7 @@ def v_ok(params, result, ctx):
 
 
 def v_not_seen(params, result, ctx):
-    return False, {"readback": "没看到"}
+    return False, {"readback": "not seen"}
 
 
 def make_config(tmp_path: Path, caps_toml: str) -> Path:
@@ -69,7 +69,7 @@ CAPS = """
 [[capability]]
 id = "t.read"
 expert = "gideon-hosts"
-title = "读"
+title = "read"
 kind = "read"
 status = "enabled"
 runs_on = ["mac"]
@@ -84,7 +84,7 @@ max = 5
 [[capability]]
 id = "t.write"
 expert = "gideon-calendar"
-title = "写"
+title = "write"
 kind = "write"
 status = "enabled"
 runs_on = ["mac"]
@@ -98,7 +98,7 @@ required = true
 [[capability]]
 id = "t.write_unseen"
 expert = "gideon-calendar"
-title = "写但读回看不到"
+title = "write whose read-back cannot see it"
 kind = "write"
 status = "enabled"
 runs_on = ["mac"]
@@ -112,7 +112,7 @@ required = true
 [[capability]]
 id = "t.boom_before"
 expert = "gideon-calendar"
-title = "副作用前失败"
+title = "fails before the side effect"
 kind = "write"
 status = "enabled"
 runs_on = ["mac"]
@@ -123,7 +123,7 @@ verified = "test"
 [[capability]]
 id = "t.boom_after"
 expert = "gideon-calendar"
-title = "副作用中途失败"
+title = "fails during the side effect"
 kind = "write"
 status = "enabled"
 runs_on = ["mac"]
@@ -134,7 +134,7 @@ verified = "test"
 [[capability]]
 id = "t.write_store"
 expert = "gideon-calendar"
-title = "写,handler 自己要查收据去重"
+title = "write whose handler checks receipts to dedup"
 kind = "write"
 status = "enabled"
 runs_on = ["mac"]
@@ -148,7 +148,7 @@ required = true
 [[capability]]
 id = "t.disabled"
 expert = "gideon-hosts"
-title = "未验收"
+title = "not accepted yet"
 kind = "read"
 status = "disabled"
 runs_on = ["mac"]
@@ -157,7 +157,7 @@ handler = "tests.test_core:h_read"
 [[capability]]
 id = "t.proposed"
 expert = "gideon-hosts"
-title = "只是设计"
+title = "design only"
 kind = "read"
 status = "proposed"
 """
@@ -272,11 +272,11 @@ def test_write_requires_request_id(ex):
 
 def test_same_request_id_never_reruns_side_effect(ex):
     # Red if: a retried voice command adds the calendar event twice
-    a = run(ex, "t.write", {"name": "钢琴"}, rid="req-1")
-    b = run(ex, "t.write", {"name": "钢琴"}, rid="req-1")
+    a = run(ex, "t.write", {"name": "piano"}, rid="req-1")
+    b = run(ex, "t.write", {"name": "piano"}, rid="req-1")
     assert a.status == b.status == "succeeded"
     assert b.receipt.replayed
-    assert [c for c in CALLS if c[0] == "write"] == [("write", {"name": "钢琴"})]
+    assert [c for c in CALLS if c[0] == "write"] == [("write", {"name": "piano"})]
 
 
 def test_handler_receives_executor_store(ex):
@@ -314,8 +314,8 @@ def test_store_recent_for_capability_filters_by_id_and_window(tmp_path):
 
 
 def test_request_id_reuse_with_different_params_is_rejected(ex):
-    run(ex, "t.write", {"name": "钢琴"}, rid="req-2")
-    assert run(ex, "t.write", {"name": "芭蕾"}, rid="req-2").status == "rejected"
+    run(ex, "t.write", {"name": "piano"}, rid="req-2")
+    assert run(ex, "t.write", {"name": "ballet"}, rid="req-2").status == "rejected"
 
 
 def test_unverified_write_is_unknown_not_success(ex):
@@ -365,7 +365,7 @@ def test_unknown_host_is_an_error_not_a_default(tmp_path, monkeypatch):
 
 def test_outbound_seal_blocks_ssh():
     import subprocess
-    from tests.conftest import OutboundBlocked
+    from tests.outbound import OutboundBlocked
     with pytest.raises(OutboundBlocked):
         subprocess.run(["ssh", "nas", "true"])
 
@@ -376,7 +376,7 @@ def test_outbound_seal_blocks_pm2(monkeypatch):
     # under tmp_path/pm2-home that is never reaped. nvm absolute paths / shell strings / deploy._pm2_jlist must all be blocked.
     import subprocess
     from gideon.dev import deploy as D
-    from tests.conftest import OutboundBlocked
+    from tests.outbound import OutboundBlocked
     for argv in (["/home/x/.nvm/versions/node/v22.0.0/bin/pm2", "jlist"], "pm2 jlist"):
         with pytest.raises(OutboundBlocked, match="God Daemon"):
             subprocess.run(argv, shell=isinstance(argv, str), capture_output=True)
@@ -389,10 +389,8 @@ def test_git_repo_env_from_hooks_is_cleared():
     # Removing the conftest block that clears GIT_DIR etc. / an incomplete list → red (pre-push real-git tests in a worktree would touch the real repo).
     import os
     import subprocess
-    from tests.conftest import GIT_LOCAL_ENV
-    assert not [k for k in GIT_LOCAL_ENV if k in os.environ]
     out = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True, check=True).stdout
-    assert set(out.split()) <= set(GIT_LOCAL_ENV)
+    assert not [key for key in out.split() if key in os.environ]
 
 
 def test_real_git_in_tmp_ignores_inherited_git_dir(tmp_path):
@@ -418,3 +416,13 @@ def test_real_git_in_tmp_ignores_inherited_git_dir(tmp_path):
     assert p.returncode == 0, p.stdout[-800:]
     hooks = (root / "githooks" / "pre-push").read_text()
     assert "unset $(git rev-parse --local-env-vars)" in hooks
+
+
+def test_write_capability_is_refused_in_an_abandoned_round(tmp_path, monkeypatch):
+    # Red if: a round abandoned on timeout in the message queue wakes up and still runs the next write
+    import inspect
+
+    from gideon.core import executor as EX
+    src = inspect.getsource(EX.Executor.execute)
+    assert src.index("turnlock.dead()") < src.index("self.store.begin(")
+    assert "turnlock.pinned(), self._lock(cap.id)" in src

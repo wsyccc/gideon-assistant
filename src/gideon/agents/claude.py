@@ -1,29 +1,34 @@
 # -*- coding: utf-8 -*-
-"""Tier 3: Claude (`claude -p`), fully on the pool's `model_accounts.pool.pick_for` / `finish`.
+"""Tier 3: Claude (`claude -p`); picking / switching accounts, cooldowns, retirement, reserve line and quota settlement all belong to the pool.
 
-- Credentials come from `creds.Creds` (backed by `model_accounts.creds.Creds`, read-only 0600 copies from the NAS); no token -> do not run, never fall back to interactive login.
-- Account switching / cooldowns / reserve line (claude:claude 7d >= 90%, decided only in the pool's `reserve.RESERVES`) / quota estimate reservation and settlement
-  all belong to the pool `model_accounts.pool.pick_for` + `pool.finish(usage=...)`; no `DEFAULT_ACCOUNTS`, no home-grown account-switch branches.
+- Gideon only carries **business preferences** (which model / effort for which work: tier table via `poolpick.order_for`;
+  Claude priority window: `enginepref`). The pool opens a ticket (`flow_start`) on them and returns the env for this host (token only via env, never printed / written to disk);
+  on rate-limit / auth failure just `flow_report`: the pool cools that account down and switches.
+  No local cooldowns, account order, retirement dates or rotation; pool unreachable = no account for now, never fall back to old local code.
+- One-shot calls (`ClaudeBackend.run`) and long dispatch sessions (`SessionAuth`) share one flow (`OneShotAuth` only changes the call site);
 - Every cloud reasoning tier is permanently capped at `high` (no xhigh / max); `astra` is never used.
-- No order defined (`pool.Undefined`) -> `poolpick.ask_owner_for_order` DMs the owner and waits in a thread.
+- No order defined (pool `order_show` rc 78) -> `poolpick.ask_owner_for_order` DMs the owner and waits in a thread.
 """
 from __future__ import annotations
 
+import http.client
 import json
+import logging
 import os
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..dev.quota import AUTH_RE, BANNER_RE, is_cloudflare, parse_banner_reset
 from . import modeltiers as MT
-from . import poolhost as PH
+from . import poolclient as PC
 from . import poolpick as PP
 from .base import AgentTask, Attempt, Run, agents_dir, clean_env, default_run, judge, which
-from .creds import Creds
-from .retire import keep as _keep_active, retired as _retired
+
+LOG = logging.getLogger(__name__)
 
 TOOLS = {"none": "", "read": "Read,Grep,Glob", "write": "Bash,Read,Edit,Write,Grep,Glob",
          "device": "Bash,Read,Edit,Write,Grep,Glob", "inspect": "Read,Grep,Glob"}
@@ -38,51 +43,40 @@ READ_GUARD = ("--permission-mode", "dontAsk", "--permission-prompts", "none")
 #: Read-only web (task.web with tools=none, used by consults)
 WEB_TOOLS = "WebSearch,WebFetch"
 TAIL = 2000
+#: family aliases the claude CLI accepts
+CLI_ALIASES = ("sonnet", "opus", "haiku")
+#: models a subscription account can use (read-only metadata endpoint, costs no quota)
+MODELS_URL = "https://api.anthropic.com/v1/models?limit=100"
 #: On rate-limit / auth failure claude -p prints only a line or two; rc=0 with longer stdout -> treat as the model's answer, not as account state
 BANNER_MAX_CHARS = 400
 
 
+def _local_zone_name() -> str:
+    """Local zone name: rate-limit banners without a zone (`resets 3pm`) are read in it (the pool runs on friday, whose default may differ)."""
+    from ..dev.quota import zone_name
+    from ..timeutil import local_tz
+    return zone_name(local_tz())
+
+
 def classify_failure(text: str) -> str:
-    """Failure text of one claude -p run -> rate_limited / transient / auth / failed (reuses the pool's `claudepool.classify_output`)."""
-    PH.ensure_installed()
-    from model_accounts import pool
-    tail = (text or "")[-TAIL:]
-    res = pool.classify_output(tail, rc=1, is_error=True)
-    oc = str(res.get("outcome") or "failed")
-    if oc == "limited":
-        return "rate_limited"
-    if oc == "auth_failed":
-        return "auth"
-    if oc == "transient":
-        return "transient"
-    # fallback for plain-text Cloudflare fragments without a 403 status code
-    if is_cloudflare(tail):
-        return "transient"
-    return "failed"
-
-
-def account_order(present=None) -> list[str]:
-    """Account order: explicit env `GIDEON_CLAUDE_ACCOUNTS` -> pool `balance.env_order()` (env `ACCOUNT_ORDER`; no more DEFAULT_ACCOUNTS)."""
-    raw = os.environ.get("GIDEON_CLAUDE_ACCOUNTS", "")
-    order = [n.strip() for n in raw.split(",") if n.strip()]
-    if not order:
-        PH.ensure_installed()
-        from model_accounts import balance as BAL
-        order = list(BAL.env_order())
-    if present is None:
-        return order
-    return [n for n in order if n in present]
+    """Failure text of one claude -p run -> rate_limited / transient / auth / failed / unknown. All criteria live in the pool's full-text
+    classifier (`classify_text` family=claude, scope=tail; `poolclient.judge_text`), no local word lists (Cloudflare fallback included);
+    organization verification counts as rate_limited (pool cools down and switches, as before); pool unreachable -> unknown (caller treats it as undecidable, no local criteria)."""
+    v = PC.judge_text((text or "")[-TAIL:], "claude", "tail", org_as="limited")
+    if v.unknown:
+        return PC.UNKNOWN
+    return {"limited": "rate_limited", "auth": "auth", "transient": "transient"}.get(v.fault, "failed")
 
 
 def _normalize_claude_model(model: str) -> str:
     m = MT.cap_cloud_model_suffix(model, "claude")
     low = m.lower()
-    if low == "sonnet":
-        return "claude-sonnet-5-5"
-    if low == "opus":
-        return "claude-opus-5-5"
-    if low == "haiku":
-        return "claude-haiku-4-5"
+    if low in CLI_ALIASES:                     # alias -> first model of that family in the tier table (no hardcoded versions); else let the CLI resolve it
+        table = MT.tiers().table()
+        for name in ("claude.default", "claude.review", "claude.dev", "claude.doctor"):
+            if (t := table.get(name)) is not None and low in t.model:
+                return t.model
+        return low
     return m
 
 
@@ -162,13 +156,10 @@ def _claude_home(account: str) -> Path:
     return cfg
 
 
-def _extract_usage(stdout: str) -> tuple[dict[str, int] | None, float | None]:
+def _extract_usage(stdout: str | dict) -> tuple[dict[str, int] | None, float | None]:
     """If stdout is claude `--output-format json`, extract token usage and total_cost_usd for pool.finish."""
-    s = (stdout or "").strip()
-    if not s.startswith("{"):
-        return None, None
     try:
-        d = json.loads(s)
+        d = stdout if isinstance(stdout, dict) else json.loads(stdout or "")
     except json.JSONDecodeError:
         return None, None
     if not isinstance(d, dict):
@@ -181,24 +172,33 @@ def _extract_usage(stdout: str) -> tuple[dict[str, int] | None, float | None]:
                    ("cache_read_input_tokens", "cache_read"), ("cache_creation_input_tokens", "cache_write"))
         for src, dst in mapping:
             v = u.get(src)
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < float("inf"):  # 1e309 = inf
                 parsed[dst] = int(v)
         if parsed:
             usage = parsed
     cost = d.get("total_cost_usd")
-    cost_usd = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0 else None
+    cost_usd = (float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) and 0 <= cost < float("inf")
+                else None)
     return usage, cost_usd
 
 
-def _merge_env(base: dict[str, str], overlay: dict[str, str]) -> dict[str, str]:
-    out = dict(base)
-    for k, v in overlay.items():
-        if v:
-            out[k] = str(v)
-        else:
-            out.pop(k, None)
-    return out
 
+def _result_json(output: Path) -> dict | None:
+    """Result line of CLI `--output-format json`; with stderr diagnostics mixed in, search from the end for the `type == result` line. Unreadable -> None."""
+    try:
+        raw = output.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    for payload in (raw, *reversed(raw.splitlines())):
+        if not payload.lstrip().startswith("{"):
+            continue
+        try:
+            result = json.loads(payload)
+        except ValueError:
+            continue
+        if isinstance(result, dict) and result.get("type") == "result":
+            return result
+    return None
 
 def _fmt_until(ts: float | None) -> str:
     if not ts:
@@ -206,206 +206,177 @@ def _fmt_until(ts: float | None) -> str:
     return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
-def _pool_state_path(custom: Path | str | None = None) -> str | None:
-    if custom is not None:
-        return str(custom)
-    return None
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None                      # never follow redirects with credentials (3xx is raised as an error)
+
+
+def _http_json(url: str, headers: dict, timeout: float = 20.0) -> dict:
+    opener = urllib.request.build_opener(_NoRedirect)
+    with opener.open(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:  # fixed URL
+        return json.load(resp)
+
+
+def _pool_tokens():
+    """Usable Claude subscription tokens the pool gives this host, one at a time (process memory only, never printed / written); ValueError if none."""
+    from . import poolflow as PF
+    why, got = "the pool reports no usable Claude account", False
+    for a in PC.account_list("claude"):
+        if not (a.get("enabled") and a.get("usable")):
+            continue
+        try:
+            env, bad = PF.load_env(PC.call("account_env", {"family": "claude", "name": str(a.get("name")),
+                                                           "machine": PF.machine_key()}))
+        except PC.PoolToolError as e:
+            why = str(e.detail)[:120]
+            continue
+        if token := env.get("CLAUDE_CODE_OAUTH_TOKEN", ""):
+            got = True
+            yield token
+        else:
+            why = bad or "the pool gave no token for this account"
+    if not got:
+        raise ValueError(why)
+
+
+def _fetch_models(token: str, get) -> list[dict]:
+    headers = {"Authorization": "Bearer " + token, "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20"}
+    out, after = [], ""
+    for _ in range(10):
+        d = get(MODELS_URL + (f"&after_id={after}" if after else ""), headers)
+        for m in d.get("data") or []:
+            caps = m.get("capabilities") or {}
+            effort = caps.get("effort") or {}
+            out.append({"id": str(m["id"]), "label": str(m.get("display_name") or m["id"]),
+                        "efforts": [e for e in ("low", "medium", "high") if (effort.get(e) or {}).get("supported")],
+                        "vision": (caps.get("image_input") or {}).get("supported"),
+                        "context": m.get("max_input_tokens")})
+        after = str(d.get("last_id") or "")
+        if not d.get("has_more") or not after:
+            break
+    return out
+
+
+def list_models(*, tokens_fn=_pool_tokens, get=_http_json) -> list[dict]:
+    """Models this kind of account can really use now -> `[{id, label, efforts, vision, context}]`. An account rejected by the API -> try the next;
+    ValueError if unavailable (message carries no credentials)."""
+    why = "no usable account"
+    try:
+        for token in tokens_fn():
+            try:
+                return _fetch_models(token, get)
+            except urllib.error.HTTPError as e:
+                if e.code not in (401, 403):
+                    raise
+                why = f"HTTP {e.code}"
+    except (OSError, ValueError, http.client.HTTPException, PC.PoolError, KeyError, TypeError, AttributeError) as e:
+        why = type(e).__name__     # class name only: an invalid-header error text contains the token
+    raise ValueError(f"cannot get the Claude model list ({why})")
 
 
 class ClaudeBackend:
+    """One-shot `claude -p`: picking / switching accounts is the pool flow's job (`OneShotAuth`); this class only runs the process, judges the output and reports back."""
     name = "claude"
 
-    def __init__(self, run: Run = default_run, creds: Creds | None = None, cooldowns=None,
-                 now=time.time, *, probe_fn=None, orders_file: Path | str | None = None,
-                 pool_state: Path | str | None = None, allow_paid: bool = True):
+    def __init__(self, run: Run = default_run, *, now=time.time,
+                 allow_paid: bool = True, flow=None):
         self.run_ = run
-        self._custom_creds = creds is not None
-        self.creds = creds or Creds(run=run, now=now)
         self.now = now
-        self.probe_fn = probe_fn
-        self.orders_file = orders_file
-        self.pool_state = pool_state
         self.allow_paid = allow_paid
+        self._flow = flow                  # test injection: pool flow handle (default: a new poolflow.Flow per call)
 
-    def env_for(self, account: str, token: str) -> dict:
-        cfg = _claude_home(account)
+    def env_for(self, account: str, env_add: dict) -> dict:
+        """Child env: clean base + the pool's auth env (token only here, never printed) + this account's own config dir."""
         env = clean_env()
-        env["CLAUDE_CONFIG_DIR"], env["CLAUDE_CODE_OAUTH_TOKEN"] = str(cfg), token
+        env["CLAUDE_CONFIG_DIR"] = str(_claude_home(account))
+        env.update({k: v for k, v in env_add.items() if v})
         return env
 
     def _order_for_task(self, task: AgentTask):
-        PH.ensure_installed()
-        from model_accounts import modelorder as MO
+        """Model / effort given explicitly -> just that slot; otherwise pool call site gideon/claude#<tier> (model from the tier table, resolved by the pool, capped at high)."""
         if task.claude_model or task.claude_effort:
             m, e = claude_tier(task)
-            c = MO.Candidate(model=_normalize_claude_model(m), effort=MT.cap_cloud_effort(e or "high", "claude"))
-            return [c]
-        return PP.order_for("gideon/claude", task.tier or "default", path=self.orders_file)
+            return [PP.Entry(model=_normalize_claude_model(m), effort=MT.cap_cloud_effort(e or "high", "claude"))]
+        return PP.order_for(OneShotAuth.SITE, task.tier or "default", now=self.now())
 
-    def _claude_opts(self, tok_map: dict[str, str], argv: list[str] | None = None, *,
-                     exclude: set[str] | None = None) -> dict:
-        order_names = account_order(tok_map) if tok_map else account_order()
-        if exclude:
-            order_names = [n for n in order_names if n not in exclude and f"claude:{n}" not in exclude]
-        opts: dict = {
-            "token_source": tok_map if (self._custom_creds or tok_map) else "store",
-            "config_dir": lambda acct: str(_claude_home(acct)),
-            "order": order_names,
-            "no_keys": not self.allow_paid,
-        }
-        if argv:
-            opts["argv"] = list(argv)
-        if self.probe_fn is not None:
-            opts["probe_fn"] = self.probe_fn
-        if self.pool_state is not None:
-            from model_accounts import claudepool as CP
-            opts["state"] = CP.load(str(self.pool_state))
-        return opts
+    @staticmethod
+    def _wait_attempt(auth, notes: list[str]) -> Attempt:
+        until = auth.next_free_at()
+        reasons = "; ".join(f"{k}:{v}" for k, v in (auth.wait_reasons or {}).items())[:300]
+        msg = f"pool Wait (earliest {_fmt_until(until)}): {reasons}"
+        if notes:
+            msg = ";".join(notes) + " | " + msg
+        return Attempt("claude", "rate_limited" if until is not None else "unavailable", msg)
 
     def run(self, task: AgentTask, *, cwd: Path, **_):
-        PH.ensure_installed()
-        from model_accounts import pool
         exe = which("claude", "CLAUDE_BIN")
         if not exe:
             return Attempt(self.name, "unavailable", "claude not found")
-        toks = _keep_active("claude", self.creds.get().get("claude") or {}, self.now())
-        if not toks and (gone := _retired("claude", "", self.now())):     # retired: skip this slot; never fall back to re-probing the store / asking the owner for an order
-            return Attempt(self.name, "unavailable", f"Claude retired: {gone}")
         try:
             order = self._order_for_task(task)
-        except Exception as e:
+        except PC.PoolError as e:                          # pool cannot resolve the order / unreachable: no account for now, never guess locally
+            return Attempt(self.name, "unavailable", f"pool unavailable ({type(e).__name__}), cannot read the model order")
+        except (ValueError, MT.ModelTierError) as e:        # model unreadable (OrderError) / bad engine preference (EnginePrefError) / non-compliant model tier: this tier is out, try the next
             return Attempt(self.name, "unavailable", f"model order error: {e}")
         if not order:
-            PP.ask_owner_for_order("gideon/claude", task.tier or "default", task_id=task.name, where="gideon/claude")
+            PP.ask_owner_for_order(OneShotAuth.SITE, task.tier or "default", task_id=task.name, where=OneShotAuth.SITE)
             return Attempt(self.name, "unavailable", "model order undefined (Undefined); owner DMed, waiting for a reply")
 
-        if not toks and not self.allow_paid:
-            return Attempt(self.name, "unavailable", "no usable Claude setup-token in the source of truth"
-                           + (f"({self.creds.note})" if self.creds.note else ""))
-        if not toks and self._custom_creds:
-            return Attempt(self.name, "unavailable", "no usable Claude setup-token in the source of truth"
-                           + (f"({self.creds.note})" if self.creds.note else ""))
-
-        tok_map = {a: str(r.get("token") or "") for a, r in toks.items() if isinstance(r, dict) and r.get("token")}
+        auth = OneShotAuth(now=self.now, category=task.tier or "default", task_id=task.name, chain=order,
+                           allow_paid=self.allow_paid, flow=self._flow)
         notes: list[str] = []
-        avoid: list[str] = []
         last: Attempt | None = None
         tries = 0
-        refreshed = False
-
-        while tries < task.max_claude_attempts:
-            tok_map = _keep_active("claude", tok_map, self.now())      # a retry that crosses the retirement instant does not start either
-            if not tok_map and (gone := _retired("claude", "", self.now())):
-                return Attempt(self.name, "unavailable", f"Claude retired: {gone}")
-            base_argv = argv_for(exe, task, model=order[0].model, effort=order[0].effort)
-            claude_opts = self._claude_opts(tok_map, argv=base_argv, exclude=set(avoid))
-            picked = PP.pick_task(
-                "gideon/claude",
-                task.tier or "default",
-                task_id=task.name,
-                order=order,
-                caller=f"gideon/claude/{task.name}",
-                claude=claude_opts,
-                now=self.now(),
-                orders_file=self.orders_file,
-            )
-            if isinstance(picked, pool.Undefined):
-                PP.ask_owner_for_order("gideon/claude", task.tier or "default", task_id=task.name, where="gideon/claude")
-                return Attempt(self.name, "unavailable", "model order undefined (Undefined); owner DMed, waiting for a reply")
-            if isinstance(picked, pool.Wait):
-                reasons = "; ".join(f"{k}:{v}" for k, v in (picked.reasons or {}).items())[:300]
-                msg = f"pool Wait (earliest {_fmt_until(picked.until)}): {reasons}"
-                if notes:
-                    msg = ";".join(notes) + " | " + msg
-                return Attempt(self.name, "rate_limited", msg)
-            if isinstance(picked, pool.External):
-                return Attempt(self.name, "unavailable", f"order slot is an external model {picked.candidate.model}")
-
-            # got a Ticket
-            tries += 1
-            acct = picked.choice.name
-            acct_id = picked.choice.account
-            run_argv = list(picked.choice.argv) if getattr(picked.choice, "argv", None) else argv_for(
-                exe, task, model=picked.candidate.model, effort=picked.candidate.effort
-            )
-            env = _merge_env(clean_env(), picked.choice.full_env())
-            try:
-                p = self.run_(run_argv, capture_output=True, text=True, env=env,
-                              timeout=task.timeout_sec, cwd=str(cwd), stdin=subprocess.DEVNULL)
-            except subprocess.TimeoutExpired:
+        try:
+            while tries < task.max_claude_attempts:
+                env_add = auth.pick()
+                if env_add is None:                        # whole chain out (pool gave the earliest time = rate_limited) / no order / pool unreachable
+                    return self._wait_attempt(auth, notes)
+                tries += 1
+                acct, model, effort = auth.account, auth.ticket.model, auth.ticket.effort
+                run_argv = argv_for(exe, task, model=model, effort=effort)
+                env = self.env_for(acct, env_add)
                 try:
-                    PP.finish_ticket(picked, {"outcome": "failed", "reason": "timeout"}, claude=claude_opts, now=self.now())
-                except (OSError, RuntimeError, ValueError, LookupError, TypeError):
-                    pass
-                return Attempt(self.name, "timeout", f"account={acct} exceeded {task.timeout_sec}s")
+                    p = auth.run_cli(self.run_, run_argv, capture_output=True, text=True, env=env,
+                                     timeout=task.timeout_sec, cwd=str(cwd), stdin=subprocess.DEVNULL)
+                except (subprocess.TimeoutExpired, OSError) as e:
+                    timed_out = isinstance(e, subprocess.TimeoutExpired)
+                    if timed_out:
+                        auth.note_started()                # the process ran: a timeout may have cost money, settle on the cost read (unreadable = pool's conservative figure)
+                    auth.release()
+                    if timed_out:
+                        return Attempt(self.name, "timeout", f"account={acct} exceeded {task.timeout_sec}s")
+                    return Attempt(self.name, "unavailable", f"account={acct} Claude failed to start: {e}")
 
-            out = (p.stdout or "") + (p.stderr or "")
-            usage, cost_usd = _extract_usage(p.stdout or "")
-            if judge(task, p.stdout or "")[0]:
-                try:
-                    PP.finish_ticket(picked, {"outcome": "ok"}, claude=claude_opts,
-                                     usage=usage, cost_usd=cost_usd, now=self.now())
-                except (OSError, RuntimeError, ValueError, LookupError, TypeError):
-                    pass
-                return Attempt(self.name, "ok",
-                               f"account={acct} model={picked.candidate.model}/{picked.candidate.effort} attempt {tries}"), p.stdout
+                out = (p.stdout or "") + (p.stderr or "")
+                usage, cost_usd = _extract_usage(p.stdout or "")
+                auth.note_started(usage, cost_usd)
+                if judge(task, p.stdout or "")[0]:
+                    auth.complete_ok()
+                    return Attempt(self.name, "ok", f"account={acct} model={model}/{effort} attempt {tries}"), p.stdout
 
-            # long rc=0 output is the model's own answer (just badly formatted): judge account state from stderr only
-            answer = p.returncode == 0 and len((p.stdout or "").strip()) > BANNER_MAX_CHARS
-            check_text = (p.stderr or "") if answer else out
-            classified = pool.classify_output(check_text[-TAIL:], rc=p.returncode,
-                                              is_error=(p.returncode != 0 or not answer), account=acct_id)
-            oc = str(classified.get("outcome") or "failed")
-            if oc == "failed" and is_cloudflare(check_text[-TAIL:]):
-                oc = "transient"
-                classified = {"outcome": "transient", "reason": "Cloudflare 临时拦截"}   # shared tag (dev/quota.CF_BLOCK_TAG), kept verbatim
-            kind = {"limited": "rate_limited", "auth_failed": "auth", "transient": "transient"}.get(oc, "failed")
-            last = Attempt(self.name, kind, f"account={acct} " + out.strip()[-200:])
+                # long rc=0 output is the model's own answer (just badly formatted): judge account state from stderr only
+                answer = p.returncode == 0 and len((p.stdout or "").strip()) > BANNER_MAX_CHARS
+                check_text = (p.stderr or "") if answer else out
+                verdict = PC.judge_text(check_text[-TAIL:], "claude", "tail", org_as="limited")
+                fault = verdict.fault                       # all criteria live in the pool (it also rules Cloudflare block pages transient), no local word lists
+                kind = {"limited": "rate_limited", "auth": "auth", "transient": "transient", PC.UNKNOWN: PC.UNKNOWN}.get(fault, "failed")
+                last = Attempt(self.name, kind, f"account={acct} " + out.strip()[-200:])
 
-            if oc == "limited":
-                # fill in the banner reset time for the pool cooldown
-                if not classified.get("until"):
-                    reset = parse_banner_reset(check_text[-TAIL:], now=datetime.fromtimestamp(self.now(), timezone.utc))
-                    if reset is not None:
-                        classified = dict(classified, until=reset.timestamp())
-                try:
-                    PP.finish_ticket(picked, classified, claude=claude_opts,
-                                     usage=usage, cost_usd=cost_usd, now=self.now())
-                except (OSError, RuntimeError, ValueError, LookupError, TypeError):
-                    pass
-                avoid.append(acct_id)
-                notes.append(f"{acct}: rate limited")
-                continue
-
-            if oc == "auth_failed":
-                if not refreshed:
-                    refreshed = True
-                    new_toks = _keep_active("claude", self.creds.get(force=True).get("claude") or {}, self.now())
-                    new_row = new_toks.get(acct)
-                    if isinstance(new_row, dict) and new_row.get("token") and new_row.get("fp") != picked.choice.token_fp:
-                        tok_map = {a: str(r.get("token") or "") for a, r in new_toks.items()
-                                   if isinstance(r, dict) and r.get("token")}
-                        # token changed: close the old ticket without cooling the new token, ask the pool again
-                        try:
-                            PP.finish_ticket(picked, {"outcome": "failed", "reason": "token refreshed"},
-                                             claude=claude_opts, now=self.now())
-                        except (OSError, RuntimeError, ValueError, LookupError, TypeError):
-                            pass
-                        continue
-                try:
-                    PP.finish_ticket(picked, classified, claude=claude_opts, now=self.now())
-                except (OSError, RuntimeError, ValueError, LookupError, TypeError):
-                    pass
-                avoid.append(acct_id)
-                notes.append(f"{acct}: auth failed")
-                continue
-
-            try:
-                PP.finish_ticket(picked, classified, claude=claude_opts,
-                                 usage=usage, cost_usd=cost_usd, now=self.now())
-            except (OSError, RuntimeError, ValueError, LookupError, TypeError):
-                pass
-            break
+                if fault == "limited":
+                    until = verdict.resets_at
+                    if not until:                          # pool gave no reset time: read the banner's (for the pool cooldown)
+                        until = PC.judge_text(check_text[-TAIL:], "claude", "banner", tz=_local_zone_name(), now=self.now()).resets_at   # the pool parses the banner's reset time
+                    auth.limited(until)
+                    notes.append(f"{acct}: rate limited")
+                    continue
+                if fault == "auth":
+                    auth.auth_failed()
+                    notes.append(f"{acct}: auth failed")
+                    continue
+                break
+        finally:
+            auth.release()                                  # still holding a ticket -> close as failed (success path already released); what cannot be delivered goes to the spool queue
 
         if last is None:
             return Attempt(self.name, "unavailable", "; ".join(notes) or "no usable account")
@@ -414,59 +385,69 @@ class ClaudeBackend:
         return last
 
     def status(self) -> list[dict]:
-        PH.ensure_installed()
-        from model_accounts import claudepool as CP
-        toks = self.creds.get().get("claude") or {}
-        st = CP.load(str(self.pool_state) if self.pool_state else None)
-        cds = st.get("cooldowns") or {}
+        """Claude accounts as the pool sees them (no credentials): usable / retirement scheduled / cooling down. Pool unreachable -> one explanatory line."""
+        try:
+            rows = PC.account_list("claude")
+            cool = ((PC.call("pool_status", {"family": "claude"}) or {}).get("claude") or {}).get("cooldowns") or {}
+        except (PC.PoolError, OSError, ValueError) as e:
+            return [{"account": "-", "state": f"号池不可用({type(e).__name__})"}]
+        cds = cool.get("accounts") if isinstance(cool.get("accounts"), dict) else {}
         out = []
-        for acct in account_order(toks):
-            t = toks[acct]
-            fp = str(t.get("fp") or "")
-            row = cds.get(f"claude:{acct}") if isinstance(cds.get(f"claude:{acct}"), dict) else {}
-            cd = row.get("all") if isinstance(row.get("all"), dict) else None
-            active = (cd is not None and float(cd.get("until") or 0) > self.now()
-                      and (not cd.get("fp") or not fp or cd.get("fp") == fp))
+        for r in rows:
+            name = str(r.get("name") or "")
+            cd = cds.get(name) or cds.get(f"claude:{name}")
             # Status values stay Chinese: a data contract parsed by services/android_checkin (alex_agent.chain_usable).
-            out.append({
-                "account": acct,
-                "fp": fp[:8],
-                "体检(真源)": t.get("check_state", ""),
-                "state": (f"冷却到 {_fmt_until(cd['until'])}({str(cd.get('reason') or '')[:60]})"
-                          if active else "可用"),
-            })
+            state = ("停用" if not r.get("enabled", True) else f"停用排期 {r['retire']}" if r.get("retire")
+                     else "冷却中" if cd else "可用" if r.get("usable") else "号池说不可用")
+            out.append({"account": name, "fp": str((r.get("login") or {}).get("fp8") or ""), "state": state})
         return out
 
 
 class SessionAuth:
-    """Claude account for long sessions (dispatch dev sessions): via the pool `pool.pick_for` / `finish`.
+    """Claude account for long sessions (dispatch dev sessions): via the pool's ticket lifecycle `flow_start` / `flow_report`.
 
-    - fixed config dir `claude-home/dispatch`;
-    - `pick()` asks the pool for a `Ticket` and returns the child-process auth env (token only via env, never printed);
-      whole chain unavailable (`pool.Wait`) records `wait_until` and returns None; `Undefined` DMs the owner and returns None;
-    - `limited(until, reason)` / `auth_failed()` / `finish_ok()` report back via `pool.finish`;
-    - `next_free_at()` returns the pool `Wait.until` (`now` if an account is free right now).
+    - fixed config dir `claude-home/dispatch` (the pool's `CLAUDE_CONFIG_DIR` is not used; token only via env, never printed);
+    - `pick()` reuses the ticket in hand (first and resumed rounds of one session = one job to the pool); else opens one with `flow_start` and returns the child auth env.
+      Whole chain out (pool wait) -> None, `next_free_at()` = earliest recovery given by the pool, `wait_reasons` = per-account reasons; no order defined -> DM the owner, return None;
+    - `limited(until)` / `auth_failed()` = **only report to the pool** (`flow_report`): the pool cools that account, switches away from it and returns a new ticket (continue at once),
+      or wait (all full, wait until the time it gives). No local cooldowns, no sleeping until reset on our own, no rotation; pool unreachable = no account for now (ask again after `POOL_RETRY_S`),
+      never fall back to old local code;
+    - `check(keep=)` asks whether dispatch is possible: `keep=True` keeps the ticket for the run that follows, otherwise the unused ticket is returned at once;
+    - `finish_round()` accumulates usage / cost per round; settled `ok` only when the session closed out (done / blocked marker) successfully;
+      `release()` closes the ticket at session end (not closed out = `failed`, paid tickets at the cost actually read); settlements that fail go to the pool spool queue
+      (`poolclient.send_or_spool`, survives process exit), and this process never runs on that ticket again;
+    - orphan tickets: opener died without closing -> `poolflow.reap_orphans` (reaped before each new ticket).
     """
 
     HOME = "dispatch"
+    SITE = "gideon/dispatch"
+    #: relay uses this for the "on rate limit just report to the pool, switch / wait per its answer" branch (codex / agy session accounts not migrated yet, old path)
+    pool_flow = True
+    #: pool unreachable: ask again after this long (relay's wait loop sleeps until `next_free_at`)
+    POOL_RETRY_S = 300
+    #: max times to return and avoid a ticket this host cannot use / may not pay for, then pick again
+    MAX_REPICK = 3
+    #: recovery time from the pool already past: still wait at least this long before asking
+    MIN_WAIT_S = 60
 
-    def __init__(self, creds: Creds | None = None, cooldowns=None, now=time.time, *,
-                 category: str = "claude", task_id: str = "", probe_fn=None,
-                 orders_file: Path | str | None = None, pool_state: Path | str | None = None,
-                 allow_paid: bool = True):
-        self._custom_creds = creds is not None
-        self.creds = creds or Creds(now=now)
+    def __init__(self, now=time.time, *, category: str = "claude", task_id: str = "",
+                 allow_paid: bool = True, flow=None, chain=None):
+        from . import poolflow as PF
         self.now = now
         self.category = category
         self.task_id = task_id
-        self.probe_fn = probe_fn
-        self.orders_file = orders_file
-        self.pool_state = pool_state
+        self.chain = chain             # order already fixed by the call site (`[poolpick.Entry]`): if given, not regenerated from the site
         self.allow_paid = allow_paid
+        self.flow = flow or PF.Flow()
         self.account = ""
-        self._fp = ""
-        self.ticket = None
+        self._fp = ""                  # current ticket id: relay compares it for "did the account change" (not a token fingerprint; no credentials here)
+        self.ticket = None             # poolflow.Step | None
+        self._session_id = ""
+        self._reset_round_state()
+        #: settlements the pool refused / never received (old ticket's flow, ticket, outcome, usage, cost, tries): retried at next pick / release, never run on again
+        self._pending: list[list] = []
         self._wait_until: float | None = None
+        self._waited = False           # last pool answer was "no account" (next_free_at returns _wait_until, never treated as available)
         self.wait_reasons: dict[str, str] = {}
 
     @staticmethod
@@ -476,127 +457,312 @@ class SessionAuth:
         os.chmod(cfg.parent, 0o700)
         return cfg
 
-    def _tokens(self, force: bool = False) -> dict:
-        return _keep_active("claude", self.creds.get(force=force).get("claude") or {}, self.now())
+    def _reset_round_state(self) -> None:
+        self._ticket_used = False
+        self._usage: dict[str, int] | None = None
+        self._cost: float | None = None
+        self._done_ok = False
+        self._mismatch = False
 
-    def _claude_opts(self, tok_map: dict[str, str]) -> dict:
-        opts: dict = {
-            "token_source": tok_map if (self._custom_creds or tok_map) else "store",
-            "config_dir": str(self.config_dir()),
-            "order": account_order(tok_map) if tok_map else account_order(),
-            "no_keys": not self.allow_paid,
-        }
-        if self.probe_fn is not None:
-            opts["probe_fn"] = self.probe_fn
-        if self.pool_state is not None:
-            from model_accounts import claudepool as CP
-            opts["state"] = CP.load(str(self.pool_state))
-        return opts
+    def bind_session(self, session_id: str, *, task_id: str | None = None) -> None:
+        """Bind the dispatch session id to this SessionAuth and to the owner record of the ticket in hand (empty = unbind)."""
+        from . import poolflow as PF
+        self._session_id = str(session_id or "")
+        if task_id is not None:
+            self.task_id = task_id
+        if self.ticket is not None and self._session_id:
+            try:
+                PF.bind_session(self.ticket.ticket, self._session_id)
+            except (OSError, ValueError) as e:
+                LOG.warning("failed to bind session id to in-flight ticket %s: %s", self.ticket.ticket, e)
+
+    # ---- asking the pool ----
+    def _orders(self):
+        """Call-site order (model from the tier table; high cap / month-end Claude priority in `poolpick.order_for`) -> inline orders (paths on the HTTP pool host are not accepted)."""
+        cands = self.chain or PP.order_for(self.SITE, self.category, now=self.now())
+        if not cands:
+            return None
+        key = PP.site_key(self.SITE, self.category)
+        return {"version": 1, "sites": {key: {"chain": [c.text() for c in cands], "by": "gideon", "at": "2026-12-06T00:00:00Z"}}}
+
+    def _wait_note(self, why: str, until: float | None, reasons: dict | None = None) -> None:
+        self.ticket, self.account, self._fp = None, "", ""
+        self._waited, self._wait_until = True, until
+        self.wait_reasons = dict(reasons or {"pool": why})
+
+    def _down(self, e: Exception) -> None:
+        """Pool unreachable / refused: treat as "no account for now", ask again after POOL_RETRY_S; never fall back to old local code or guess an account."""
+        self._wait_note(f"pool unavailable ({type(e).__name__}: {str(e)[:120]})", self.now() + self.POOL_RETRY_S)
+
+    def _take(self, step) -> bool:
+        """One step from the pool -> ticket in hand / no account. True = a usable ticket is held."""
+        from . import poolflow as PF
+        if step.kind == PF.TICKET:
+            self.ticket = step
+            self.account, self._fp = step.account, step.ticket
+            self._waited, self._wait_until, self.wait_reasons = False, None, {}
+            self._reset_round_state()
+            try:
+                PF.record_open(step, session_id=self._session_id)
+            except OSError as e:
+                LOG.warning("failed to record owner of in-flight ticket %s (pool TTL covers it): %s", step.ticket, e)
+            return True
+        if step.kind == PF.WAIT:
+            self._abandon(step.flow)
+            # pool's recovery time already past / imminent: don't keep asking (each ask opens a flow), wait at least MIN_WAIT_S
+            until = max(step.until, self.now() + self.MIN_WAIT_S) if step.until is not None else None
+            self._wait_note("pool: whole chain has no account", until, step.reasons or {"pool": "whole chain has no account"})
+        elif step.kind == PF.UNDEFINED:
+            PP.ask_owner_for_order(self.SITE, self.category, task_id=self.task_id, where=self.SITE)
+            self._wait_note(step.why or "no model order defined", None)
+        else:                                  # pool says the flow is closed / capped / unreadable reply: drop this flow, open a new one later
+            self.flow.reset()
+            self._wait_note(step.why or step.note or "the pool gave no ticket", self.now() + self.POOL_RETRY_S)
+        return False
+
+    def _abandon(self, flow: str) -> None:
+        """Chain out: the pool's flow is parked waiting to retry: abandon it (next pick opens a new flow; the old avoid list would also skip recovered accounts). Best effort."""
+        if not flow:
+            return
+        try:
+            PC.flow_report({"flow": flow, "outcome": "abandon"})
+        except PC.PoolError as e:
+            LOG.info("failed to abandon pool flow %s (harmless, the pool expires it): %s", flow, type(e).__name__)
+        finally:
+            self.flow.reset()
+
+    def _usable(self, step) -> str:
+        """Can / may this host use the pool's ticket; returns the reason if not (caller returns it, avoids it and picks again)."""
+        if not step.usable:
+            return step.why or "the pool says this slot cannot be used on this host"
+        if step.family and step.family != "claude":
+            return f"not a Claude account ({step.family})"
+        if step.tier == "paid" and not self.allow_paid:
+            return "paid key slot not allowed (allow_paid=False)"
+        return ""
+
+    def _vet(self, step, orders, avoid: list[str]):
+        """A ticket this host cannot / may not use (both picking and switching pass here) -> return it as failed at 0 cost, avoid it and pick again, up to MAX_REPICK;
+        if it cannot be returned (pool unreachable) spool it. Returns the final Step (still unusable = error)."""
+        from . import poolflow as PF
+        for _ in range(self.MAX_REPICK):
+            if step.kind != PF.TICKET or not (why := self._usable(step)):
+                return step
+            LOG.info("pool ticket unusable, returning it and picking again: %s %s", step.account_id, why)
+            self._put_back(step)
+            if orders is None:                 # no order to send: cannot pick again
+                return PF.Step(PF.ERROR, flow=step.flow, why=f"the pool's ticket cannot be used here ({why}) and there is no model order to send")
+            avoid.append(step.account_id or step.account)
+            self.wait_reasons = {step.account_id or step.account: why}
+            step = self.flow.start(site=self.SITE, category=self.category, task_id=self.task_id, orders=orders, avoid=tuple(avoid))
+        if step.kind == PF.TICKET and self._usable(step):
+            self._put_back(step)
+            return PF.Step(PF.ERROR, flow=step.flow, why="the pool kept giving tickets this host cannot use")
+        return step
+
+    def _put_back(self, step) -> None:
+        """Return an unused ticket: failed + 0 cost (pool pick docs: the account is not blamed). Unreachable -> spool; never raise and interrupt picking."""
+        try:
+            PC.send_or_spool("flow_report", {"flow": step.flow, "ticket": step.ticket, "outcome": "failed", "cost_usd": 0})
+        except PC.PoolError as e:
+            LOG.warning("failed to return pool ticket %s (pool TTL covers it): %s", step.ticket, type(e).__name__)
+        self.flow.reset()
 
     def pick(self) -> dict | None:
-        """Ask the pool for an account -> auth env for the child process; Wait / Undefined -> None."""
-        PH.ensure_installed()
-        from model_accounts import pool
-        toks = self._tokens()
-        tok_map = {a: str(r.get("token") or "") for a, r in toks.items() if isinstance(r, dict) and r.get("token")}
-        if not tok_map and (gone := _retired("claude", "", self.now())):   # retired: never fall back to re-probing the store
-            self.account, self._fp, self.ticket, self._wait_until = "", "", None, None
-            self.wait_reasons = {"claude": f"retired: {gone}"}
+        """Get an account from the pool -> auth env for the child; reuse the ticket in hand (a resumed session is the same job); no account / no order / pool unreachable -> None."""
+        from . import poolflow as PF
+        self._settle_pending()
+        if self.ticket is not None:
+            return self._ticket_env()
+        # "刚被别的任务挑走" (just picked by another task) stays Chinese: it matches the pool's reason text.
+        if (self._waited and self._wait_until is not None and self.now() < self._wait_until
+                and not any("刚被别的任务挑走" in r for r in self.wait_reasons.values())):
+            return None                # pool just gave the earliest time (or is unreachable, retry after POOL_RETRY_S): don't ask early (no open-and-abandon every minute);
+                                       # ticket contention does not count: relay waits briefly and must really ask again
+        self._waited, self._wait_until, self.wait_reasons, self.account, self._fp = False, None, {}, "", ""
+        if PC.family_usable("claude") is False:                  # pool says no Claude account is usable (retired): never probe elsewhere
+            self._wait_note("the pool reports no usable Claude account (retired)", None, {"claude": "the pool reports no usable Claude account (retired)"})
             return None
-        if not tok_map and self._custom_creds:
-            self.account, self._fp, self.ticket, self._wait_until = "", "", None, None
+        try:
+            PC.flush_spool()
+            PF.reap_orphans()
+            orders = self._orders()
+            if orders is None:
+                PP.ask_owner_for_order(self.SITE, self.category, task_id=self.task_id, where=self.SITE)
+                self._wait_note("no model order defined", None)
+                return None
+            step = self._vet(self.flow.start(site=self.SITE, category=self.category, task_id=self.task_id, orders=orders), orders, [])
+        except (PC.PoolError, OSError, ValueError) as e:
+            self._down(e)
             return None
-        claude_opts = self._claude_opts(tok_map)
-        picked = PP.pick_task(
-            "gideon/dispatch",
-            self.category,
-            task_id=self.task_id,
-            caller="gideon/dispatch",
-            claude=claude_opts,
-            now=self.now(),
-            orders_file=self.orders_file,
-        )
-        if isinstance(picked, pool.Undefined):
-            PP.ask_owner_for_order("gideon/dispatch", self.category, task_id=self.task_id, where="gideon/dispatch")
-            self.account, self._fp, self.ticket, self._wait_until = "", "", None, None
-            return None
-        if isinstance(picked, pool.Wait):
-            self.account, self._fp, self.ticket = "", "", None
-            self._wait_until = picked.until
-            self.wait_reasons = dict(picked.reasons or {})
-            return None
-        if isinstance(picked, pool.Ticket):
-            self.ticket = picked
-            self.account = picked.choice.name
-            self._fp = str((toks.get(self.account) or {}).get("fp") or getattr(picked.choice, "token_fp", "") or "")
-            self._wait_until = None
-            self.wait_reasons = {}
-            return {k: v for k, v in picked.choice.full_env().items() if v and k != "CLAUDE_CONFIG_DIR"}
-        self.account, self._fp, self.ticket = "", "", None
+        if self._take(step):
+            return self._ticket_env()
         return None
 
-    def limited(self, until: float, reason: str = "") -> None:
-        if not self.ticket:
+    def _ticket_env(self) -> dict[str, str]:
+        return {k: v for k, v in self.ticket.env.items() if v and k != "CLAUDE_CONFIG_DIR"}
+
+    def run_cli(self, run, argv: list[str], **kwargs) -> subprocess.CompletedProcess:
+        from . import poolflow as PF
+        if self.ticket is None:
+            raise OSError("the Claude pool has no usable in-flight ticket")
+        return PF.run_with_ticket(self.ticket.ticket, run, argv, **kwargs)
+
+    def check(self, *, keep: bool = False) -> bool:
+        """Is there an account to dispatch with. keep=True: keep the ticket for the run that follows in this process (must `release()` afterwards)."""
+        if self.pick() is None:
+            return False
+        if not keep and not self._ticket_used:
+            self.release()
+        return True
+
+    def finish_round(self, output: Path, rc: int | None, *, model: str, effort: str, started: bool = True,
+                     complete: bool = False) -> None:
+        """One CLI round done: accumulate the usage / cost read; settle the job `ok` only if `complete` (session closed out) and successful.
+        Account faults (rate limit / auth) are still reported by the watchdog via `limited()` / `auth_failed()`."""
+        if self.ticket is None or not started:   # process failed to start: no quota spent, keep the ticket for the next round or the close
             return
-        toks = self._tokens()
-        tok_map = {a: str(r.get("token") or "") for a, r in toks.items() if isinstance(r, dict) and r.get("token")}
+        self._ticket_used = True
+        if (model, effort) != (self.ticket.model, self.ticket.effort):
+            self._mismatch = True                # tier differs from the ticket: don't use this job's usage to calibrate account selection
+        result = _result_json(output)
+        if result is None:
+            return
+        self.note_started(*_extract_usage(result))
+        if complete and rc == 0 and result.get("is_error") is False and not self._mismatch:
+            self._done_ok = True
+            self.release()
+
+    def note_started(self, usage: dict | None = None, cost_usd: float | None = None) -> None:
+        """A model process really started on this ticket; accumulate usage / cost (cost only for paid tickets). Shared by one-shot (`ClaudeBackend.run`) and `finish_round`."""
+        if self.ticket is None:
+            return
+        self._ticket_used = True
+        if usage:
+            total = dict(self._usage or {})
+            for k, v in usage.items():
+                total[k] = total.get(k, 0) + v
+            self._usage = total
+        if cost_usd is not None and self.ticket.tier == "paid":
+            self._cost = (self._cost or 0.0) + cost_usd
+
+    def complete_ok(self) -> None:
+        """Job succeeded: settle `ok` (with accumulated usage) and close the ticket."""
+        if self.ticket is not None:
+            self._done_ok = True
+            self.release()
+
+    def release(self) -> bool:
+        """Close the ticket at session end: closed out and successful -> `ok` (accumulated usage), else `failed` (never ran = 0 cost; else the cost actually read).
+        Pool unreachable -> spool (survives process exit); explicit pool error -> keep for retry; False = something still unsettled."""
+        if self.ticket is not None:
+            if self._done_ok:
+                entry = [self.flow.flow, self.ticket.ticket, "ok", self._usage, self._cost, 0]
+            else:
+                entry = [self.flow.flow, self.ticket.ticket, "failed", self._usage if self._ticket_used else None,
+                         self._cost if self._ticket_used else 0, 0]            # failed rounds that ran also report usage (keeps the pool's quota estimate honest)
+            self.ticket, self.account, self._fp = None, "", ""
+            self._reset_round_state()
+            self._pending.append(entry)
+            self.flow.reset()                  # this flow ends here: next pick opens a new one (no report with the old flow id)
+        self._settle_pending()
+        return not self._pending
+
+    def _settle_pending(self) -> None:
+        self._pending = [e for e in self._pending if not self._close(e)]
+
+    #: retries for a settlement the pool explicitly rejects (not unreachable), then log and drop (pool TTL covers it); unlimited retries would stall every pick
+    CLOSE_TRIES = 3
+
+    def _close(self, entry: list) -> bool:
+        """Settle one ticket: sent / spooled = True; explicit pool error below the cap = False (retry later)."""
+        from . import poolflow as PF
+        flow, ticket, outcome, usage, cost, tries = entry
+        args = {"flow": flow, "ticket": ticket, "outcome": outcome, "usage": usage or None,
+                "cost_usd": float(cost) if cost is not None else None}
         try:
-            PP.finish_ticket(
-                self.ticket,
-                {"outcome": "limited", "until": max(float(until), self.now() + 60), "reason": reason or "session hit rate limit"},
-                claude=self._claude_opts(tok_map),
-                now=self.now(),
-            )
-        finally:
-            self.ticket = None
+            sent = PC.send_or_spool("flow_report", args)
+        except PC.PoolError as e:                   # includes rejection over a key: can be re-sent once the key is fixed, give up after three tries
+            entry[5] = tries + 1
+            if entry[5] >= self.CLOSE_TRIES:
+                LOG.warning("pool ticket %s not settled after %d tries (%s), giving up, pool TTL covers it", ticket, entry[5], e)
+                PF.forget(ticket)
+                return True
+            return False
+        PF.forget(ticket)
+        if not sent.get("sent"):
+            LOG.info("pool unreachable, settlement of ticket %s (%s) spooled", ticket, outcome)
+        return True
+
+    # ---- account faults: just report to the pool, the pool switches ----
+    def _swap(self, outcome: str, until: float | None) -> None:
+        """Report limited / auth_failed to the pool: a new ticket (now holding a new account) or wait (record the pool's recovery time). Unreachable = no account for now."""
+        from . import poolflow as PF
+        old = self.ticket
+        cost, usage = self._cost, self._usage
+        try:
+            orders = self._orders()            # computed first: a failure after a successful report must not lose the new ticket (order_show can raise)
+        except (PC.PoolError, OSError, ValueError) as e:      # no order at all (pool down / bad definition): treat as "report failed", close the old ticket and re-report the fault
+            self.ticket, self.account, self._fp = None, "", ""
+            self._reset_round_state()
+            self._settle_failed_swap(old, outcome, until, usage, cost)
+            self._down(e)
+            return
+        avoid = [old.account_id or old.account]
+        self.ticket, self.account, self._fp = None, "", ""
+        self._reset_round_state()
+        try:
+            step = self.flow.report(outcome, until=until, usage=usage, cost_usd=cost,
+                                    evidence={"family": "claude", "account": old.account_id or old.account,
+                                              "outcome": outcome, "until": until})
+        except (PC.PoolError, OSError, ValueError) as e:      # report failed: close the old ticket as failed, re-report the account via report_outcome
+            self._settle_failed_swap(old, outcome, until, usage, cost)
+            self._down(e)
+            return
+        PF.forget(old.ticket)                  # reported: the pool has the old ticket, nothing later touches it
+        try:
+            if step.is_ticket:                 # the new ticket must pass the same "usable here / may pay" check (old account stays avoided)
+                step = self._vet(step, orders, avoid)
+        except (PC.PoolError, OSError, ValueError) as e:      # pool dropped while re-picking: _vet already returned the rejected ticket, nothing to lose
+            self._down(e)
+            return
+        self._take(step)
+
+    def _settle_failed_swap(self, old, outcome: str, until: float | None, usage, cost) -> None:
+        """Rate limit / auth failure not reported (pool unreachable / error): no local cooldown. Close the old ticket as failed (with cost / usage, spooled),
+        then re-report the account fault with the ticketless `report_outcome` (re-sending flow_report limited would open a ticket nobody takes)."""
+        self._pending.append([self.flow.flow, old.ticket, "failed", usage, cost, 0])
+        # full account id (claude:claude / claude-api:claude): the short name claude is both a paid slot and the main subscription; the pool would cool the wrong one or reject it
+        who = old.account_id or old.account
+        evidence = {"family": "claude", "account": who, "outcome": outcome, "until": until}
+        if not self.flow.outcome_deferred:     # pool answered after a timeout but unclear whether the report applied: re-report already queued on the pending-reap row, don't send again
+            try:
+                PC.send_or_spool("report_outcome", evidence)
+            except PC.PoolError as e:
+                LOG.warning("failed to re-report %s %s to the pool (it may pick this account again): %s", who, outcome, type(e).__name__)
+        self.flow.reset()
+
+    def limited(self, until: float | None = None, reason: str = "") -> None:
+        """Rate limited: report to the pool (`until` = structured reset time read in the session; None if unread, never pass a guess). The pool returns a new ticket or the all-full recovery time."""
+        if self.ticket is None:
+            return
+        self._swap("limited", max(float(until), self.now() + 60) if until is not None else None)
 
     def auth_failed(self) -> None:
-        if not self.ticket:
+        if self.ticket is None:
             return
-        new = self._tokens(force=True).get(self.account)
-        toks = self._tokens()
-        tok_map = {a: str(r.get("token") or "") for a, r in toks.items() if isinstance(r, dict) and r.get("token")}
-        try:
-            if isinstance(new, dict) and new.get("fp") and new.get("fp") != self._fp:
-                PP.finish_ticket(self.ticket, {"outcome": "failed", "reason": "token refreshed"},
-                                 claude=self._claude_opts(tok_map), now=self.now())
-            else:
-                PP.finish_ticket(self.ticket, {"outcome": "auth_failed", "reason": "session auth failed"},
-                                 claude=self._claude_opts(tok_map), now=self.now())
-        finally:
-            self.ticket = None
-
-    def finish_ok(self, *, usage: dict | None = None, cost_usd: float | None = None) -> None:
-        if not self.ticket:
-            return
-        toks = self._tokens()
-        tok_map = {a: str(r.get("token") or "") for a, r in toks.items() if isinstance(r, dict) and r.get("token")}
-        try:
-            PP.finish_ticket(self.ticket, {"outcome": "ok"}, claude=self._claude_opts(tok_map),
-                             usage=usage, cost_usd=cost_usd, now=self.now())
-        finally:
-            self.ticket = None
+        self._swap("auth_failed", None)
 
     def next_free_at(self) -> float | None:
-        """Earliest time an account is free (free now -> now); all cooling down -> pool Wait.until; no accounts at all -> None."""
-        if self._wait_until is not None:
-            return self._wait_until
-        PH.ensure_installed()
-        from model_accounts import claudepool as CP
-        toks = self._tokens()
-        if not toks:
-            return None
-        st = CP.load(str(self.pool_state) if self.pool_state else None)
-        cds = st.get("cooldowns") or {}
-        times = []
-        for acct in account_order(toks):
-            fp = str((toks[acct] or {}).get("fp") or "")
-            row = cds.get(f"claude:{acct}") if isinstance(cds.get(f"claude:{acct}"), dict) else {}
-            cd = row.get("all") if isinstance(row.get("all"), dict) else None
-            if isinstance(cd, dict) and float(cd.get("until") or 0) > self.now() and (
-                not cd.get("fp") or not fp or cd.get("fp") == fp
-            ):
-                times.append(float(cd["until"]))
-            else:
-                times.append(self.now())
-        return min(times) if times else None
+        """Earliest time an account is available: ticket in hand -> now; pool says all full -> its recovery time (None if it cannot tell); pool unreachable -> ask again after POOL_RETRY_S.
+        Only reads pool answers already known to this object; never opens a ticket just to answer (nobody would close a probe ticket)."""
+        if self.ticket is not None:
+            return self.now()
+        return self._wait_until if self._waited else None
+
+
+class OneShotAuth(SessionAuth):
+    """Account for one-shot `claude -p` calls (`ClaudeBackend.run`): same pool flow, but call site `gideon/claude` and order given by the caller (`chain`).
+    One ticket covers account-switch retries within a job: on rate limit / auth failure `limited()` / `auth_failed()` only report; the pool switches and returns a new ticket."""
+    HOME = "claude"
+    SITE = "gideon/claude"

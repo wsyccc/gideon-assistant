@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 from datetime import datetime, time, timedelta
 
+from .. import readonly
+from ..core.executor import RetryableBeforeEffectError
 from . import calendar_fallback as CF
 from . import ha
 from ..timeutil import home_tz
@@ -97,7 +99,9 @@ def read_range(ctx, start: datetime, end: datetime, cal: str = "family") -> list
     agent diagnosis: this is for internal wide-window queries (course_find reads ~300 days at once; the 62-day cap on
     calendar.events only limits model input). Raises on read failure; callers treat it as a failed read."""
     raw = ha.call(ctx, {"op": "calendar", "entity_id": CALENDARS[cal], "start": start.isoformat(), "end": end.isoformat()})["events"]
-    return sorted((normalize_event(x) for x in raw), key=lambda x: (x["start"], x["summary"]))
+    evs = sorted((normalize_event(x) for x in raw), key=lambda x: (x["start"], x["summary"]))
+    evs = readonly.visible_events(ctx, evs, cal)      # the read-only family profile only sees child-related entries
+    return [readonly.with_last_day(e) for e in evs] if readonly.restricted(ctx) else evs
 
 
 def events(params: dict, ctx) -> dict:
@@ -115,6 +119,8 @@ def events(params: dict, ctx) -> dict:
         evs = read_range(ctx, start, end, cal)
     except Exception as e:  # noqa: BLE001 -- a failed read is still failed (code.connector-semantics.md);
                             # we only ask the agent for a one-line "why" before re-raising, never swallow it
+        if readonly.restricted(ctx):      # a read-only member's query starts no agent and doesn't bother Alex
+            raise
         # `situation` (judge() dedupes Bark pushes on it, see calendar_fallback._request_id) must not include the
         # raw exception text: Connection refused/timeout details vary between attempts during an outage, which
         # would defeat "same situation, one push per day" and spam pushes. The detail goes into `evidence`
@@ -126,7 +132,7 @@ def events(params: dict, ctx) -> dict:
                                f"error: {type(e).__name__}: {e}"[:500])
         diag = f"{e};{fb['label']}:{fb['verdict']}"
         try:
-            new_exc = type(e)(diag)
+            new_exc = RetryableBeforeEffectError(diag, e.kind) if isinstance(e, RetryableBeforeEffectError) else type(e)(diag)   # keep the "temporary" class: duplicate-check reads of writes (school calendar …) queue a retry on it
         except TypeError:  # some exception classes need more than one constructor arg; fall back to RuntimeError
             new_exc = RuntimeError(diag)
         raise new_exc from e
@@ -135,7 +141,7 @@ def events(params: dict, ctx) -> dict:
     if dups:
         out["duplicates"] = dups
     drift = detect_time_drift(evs)
-    if drift:
+    if drift and not readonly.restricted(ctx):
         out["time_drift"] = drift
         out["fallback"] = CF.judge(
             name="calendar.events", today=ctx.now().astimezone(home_tz()).date(),

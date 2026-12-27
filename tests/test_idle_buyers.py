@@ -4,15 +4,20 @@ periodic conversation reading pushing only new ones. The DB is the throwaway PG 
 Card / toast fragments and item names are Chinese by design (owner-facing text); Muse replies are English."""
 from __future__ import annotations
 
+import dataclasses
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from gideon.connectors import museapprove as A
+from gideon.connectors import musechat as MC
 from gideon.dev import backlogdb as BD
 from gideon.core.executor import BeforeEffectError
 from gideon.idle import buyers as B
 from gideon.idle import draft as D
+from gideon.idle import keepalive as K
 from gideon.idle import publish as P
 from gideon.idle.store import IdleError, Store
 
@@ -1027,3 +1032,372 @@ def test_seed_since_legacy_last_ok_older_than_window_wins():
     B._seed_since(st, [{"id": "a"}], NOW)
     assert B._iso(st["item_since"]["a"]) == NOW - timedelta(days=40)
 
+
+
+# ---------- A relayed price change hits Muse's approval sheet (replay) ----------
+
+LAMP = "White Clip-On Lamp Holder with Inline Switch"
+LAMP_URL = "https://www.facebook.com/marketplace/item/1000000000000001/"
+EDIT_XML = (Path(__file__).parent / "fixtures" / "muse_approval_edit_1207.xml").read_text()
+QUIET = datetime(2026, 12, 15, 7, 0, tzinfo=timezone.utc)        # 23:00 local: chat reading is quiet, this section only watches the relay
+WAIT_SHEET = "[等待允许:允许 / 拒绝]"                               # as muse.chat returns it
+
+
+def lamp(store):
+    """The lamp case: draft / final / listing readback are all 15, the keepalive status check reads price 10, no floor set."""
+    it = store.add(name="夹式灯座")
+    store.transition(it["id"], "researched", research={})
+    d = {"title": LAMP, "price_cad": 15, "publish": {"final": {"title": LAMP, "price_cad": 15},
+                                                     "listing": {"url": LAMP_URL, "title": LAMP, "price_cad": 15.0}},
+         "keepalive": {"status": {"state": "ACTIVE", "price": 10.0, "at": QUIET.isoformat()}}}
+    store.transition(it["id"], "drafted", draft=d)
+    store.transition(it["id"], "approved", expect="drafted")
+    return store.transition(it["id"], "listed")
+
+
+def lamp_ask(store, tmp_path, kind="keepalive_price", amount=9):
+    it = lamp(store)
+    a, _ = B.ask(store, it, kind=kind, amount=amount,
+                 summary=f"Gideon suggests lowering the listing price from 10 to {amount} CAD (no buyer messages for 7 days, 2026-12-15)")
+    click(store, a, "ask_yes")
+    B.save_state({"rules": B.rules_version(B.buyer_rules())}, tmp_path / "st.json")
+    return it, B.Asks.of(store).get(a["id"])
+
+
+def sheet_at(price, it=None):
+    """A captured dump with the new price set to price (the sheet Muse raises for the amount Alex approved); the item id in the plain summary is swapped for the test store's."""
+    xml = EDIT_XML.replace('text="15"', f'text="{price}"').replace("更新为 15 CAD", f"更新为 {price} CAD")
+    return xml.replace("idle-941539d0", it["id"]) if it else xml
+
+
+class Phone:
+    """muse.approve stand-in: judges the on-screen sheet with the real museapprove.find_card + judge (⛔ no phone); results can preset executor states."""
+
+    def __init__(self, xml, results=()):
+        self.xml, self.results, self.calls = xml, list(results), []
+
+    def __call__(self, expect, rid):
+        self.calls.append((rid, dict(expect)))
+        if self.results:
+            r = self.results.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+        card, why = A.find_card(self.xml)
+        if card is None:
+            return "succeeded", {"decision": "skip" if why else "none", "reasons": [why] if why else []}, "ok"
+        d, reasons = A.judge(card, A._expect(expect))
+        return "succeeded", {"decision": d, "reasons": reasons, "card": card.brief(), "gone": d != "skip"}, "ok"
+
+
+def relay_deps(muse, phone, cards, now=None):
+    return dataclasses.replace(deps(muse, cards, now=now or Clock(QUIET)), approve=phone)
+
+
+def wait_sheet_then(*peeks):
+    return Muse(replies=[("succeeded", WAIT_SHEET, "approval")], peeks=list(peeks))
+
+
+DONE_OK = {"found": True, "status": "done", "reply": "OK", "truncated": False}
+
+
+def test_relay_hits_matching_price_sheet_allows_and_never_sends_failure_card(store, tmp_path):
+    # Red if: reply_status=approval takes the "Muse did not reply OK" path → relay refused + the red "could not confirm Muse got it" card;
+    # or the check uses the wrong item / Alex's approved amount
+    it, a = lamp_ask(store, tmp_path)
+    muse, phone, cards = wait_sheet_then(DONE_OK), Phone(sheet_at(9, it)), []
+    tick(store, relay_deps(muse, phone, cards), tmp_path)
+    assert B.Asks.of(store).get(a["id"])["relay"]["state"] == "allowed" and not muse.peeked   # ⛔ no read in the round that taps (Muse has not finished replying)
+    tick(store, relay_deps(muse, phone, cards), tmp_path)
+    row = B.Asks.of(store).get(a["id"])
+    assert row["relay"]["state"] == "done" and row["relay"]["approve"]["decision"] == "allow", row["relay"]
+    (rid, exp), = phone.calls
+    assert exp == {"kind": "price", "ref": it["id"], "title": LAMP, "price": "9", "mismatch": "skip", "link": LAMP_URL}
+    assert rid.startswith(row["relay"]["rid"]) and muse.peeked == [row["relay"]["text"]]
+    assert not [k for k, _ in cards if ":relayfail:" in k or ":approval:" in k], cards
+    # keepalive follows: relay succeeded → approved; the price change counts only when the status check reads price 9
+    it = store.get(it["id"])
+    ka = K._ka(it)
+    K._save(store, it, {**ka, "suggest": {"state": "asked", "ask": a["id"], "from": 10.0, "to": 9, "at": QUIET.isoformat()}})
+    it = K._sync_suggest(store, store.get(it["id"]), QUIET)
+    assert K._ka(it)["suggest"]["state"] == "approved"
+    tags = K._apply_status(store, it, {"state": "ACTIVE", "price": 9.0, "at": (QUIET + timedelta(hours=1)).isoformat()})
+    assert "price_verified" in tags and K._ka(store.get(it["id"]))["price_cad"] == 9.0
+
+
+@pytest.mark.parametrize("xml,word", [
+    (EDIT_XML, "新价格"),                                          # the real sheet says 15, Alex approved 9
+    (sheet_at(9).replace("idle-941539d0", "idle-0000aaaa"), "idle-0000aaaa"),   # the summary names another item
+    (sheet_at(9).replace("1000000000000001", "1111111111111111"), "链接"),   # another listing
+])
+def test_price_sheet_not_matching_goes_to_alex_never_auto_allowed(store, tmp_path, xml, word):
+    # Red if: it taps allow / deny on a mismatch; or still sends "could not confirm Muse got it" instead of the approval card
+    it, a = lamp_ask(store, tmp_path)
+    muse, phone, cards = wait_sheet_then(), Phone(xml.replace("idle-941539d0", it["id"])), []
+    tick(store, relay_deps(muse, phone, cards), tmp_path)
+    row = B.Asks.of(store).get(a["id"])
+    assert row["relay"]["state"] == "owner" and row["relay"]["approve"]["decision"] == "skip"
+    sent = [c for k, c in cards if ":approval:" in k]
+    assert len(sent) == 1 and word in str(sent[0]) and "C$9" in str(sent[0])
+    assert not [k for k, _ in cards if ":relayfail:" in k] and not muse.peeked
+    tick(store, relay_deps(muse, phone, cards), tmp_path)                     # no more taps or sends afterwards
+    assert len(phone.calls) == 1 and len([k for k, _ in cards if ":approval:" in k]) == 1
+    ka = K._ka(store.get(it["id"]))                                            # keepalive reads the price back after Alex taps on the phone
+    K._save(store, store.get(it["id"]), {**ka, "suggest": {"state": "asked", "ask": a["id"], "from": 10.0, "to": 9}})
+    assert K._ka(K._sync_suggest(store, store.get(it["id"]), QUIET))["suggest"]["state"] == "approved"
+
+
+def test_price_sheet_busy_retries_new_rid_failed_counts_unknown_never_reclicks(store, tmp_path):
+    # Red if: a busy phone counts as an attempt / the same rid is called again (a failed receipt is replayed) / it taps again on unknown outcome
+    it, a = lamp_ask(store, tmp_path)
+    busy = ("failed", {}, f"{MC.PhoneBusy.TAG} check-in around 08:30, phone left alone")
+    phone, cards = Phone(sheet_at(9, it), [busy, busy, ("failed", {}, "adb disconnected"), ("unknown", {}, "tapped, no readback")]), []
+    muse = wait_sheet_then()
+    for _ in range(5):
+        tick(store, relay_deps(muse, phone, cards), tmp_path)
+    rids = [r for r, _ in phone.calls]
+    assert len(rids) == 4 and len(set(rids)) == 4
+    row = B.Asks.of(store).get(a["id"])
+    assert row["relay"]["state"] == "unknown" and row["relay"]["approve"]["n"] == 1
+    assert len([k for k, _ in cards if ":approval:" in k]) == 1 and len(muse.said) == 1
+
+
+def test_price_sheet_crash_while_approving_is_unknown_not_reclicked(store, tmp_path):
+    # Red if: it crashed after persisting approving and this round taps again
+    it, a = lamp_ask(store, tmp_path)
+    asks = B.Asks.of(store)
+    asks.update(a, relay={**a["relay"], "state": "approving", "rid": "idle-ask-x-approved-3-0", "text": "t",
+                          "approve": {"calls": 1, "rid": "idle-ask-x-approved-3-0-ap0"}})
+    phone, cards = Phone(sheet_at(9, it)), []
+    tick(store, relay_deps(Muse(), phone, cards), tmp_path)
+    assert not phone.calls and asks.get(a["id"])["relay"]["state"] == "unknown"
+    assert len([k for k, _ in cards if ":approval:" in k]) == 1
+
+
+def test_after_allow_cannot_is_refused_and_unread_waits_then_falls_back(store, tmp_path):
+    # Red if: Muse saying CANNOT after allow is still recorded done; or with no reply it waits forever / counts as success (Muse's own price questions have no keepalive readback)
+    it, a = lamp_ask(store, tmp_path)
+    cards = []
+    tick(store, relay_deps(wait_sheet_then({"found": True, "status": "done", "truncated": False,
+                                            "reply": "CANNOT: Marketplace rejected the edit"}), Phone(sheet_at(9, it)), cards), tmp_path)
+    assert B.Asks.of(store).get(a["id"])["relay"]["state"] == "allowed"
+    tick(store, relay_deps(Muse(peeks=[{"found": True, "status": "done", "truncated": False,
+                                        "reply": "CANNOT: Marketplace rejected the edit"}]), Phone(sheet_at(9, it)), cards), tmp_path)
+    assert B.Asks.of(store).get(a["id"])["relay"]["state"] == "refused"
+    assert any("rejected the edit" in str(c) for k, c in cards if ":relayfail:" in k)
+
+    nothing = {"found": False, "status": "done", "reply": "", "truncated": False}
+    for kind, end in (("keepalive_price", "done"), ("price_change", "unknown")):
+        it, a = lamp_ask(store, tmp_path, kind=kind, amount=12)
+        clock, cards = Clock(QUIET), []
+        muse = wait_sheet_then(nothing, nothing)
+        tick(store, relay_deps(muse, Phone(sheet_at(12, it)), cards, now=clock), tmp_path)
+        assert B.Asks.of(store).get(a["id"])["relay"]["state"] == "allowed"
+        clock.t = QUIET + B.AFTER_ALLOW_WAIT + timedelta(minutes=5)
+        tick(store, relay_deps(muse, Phone(sheet_at(12, it)), cards, now=clock), tmp_path)
+        assert B.Asks.of(store).get(a["id"])["relay"]["state"] == end
+        assert bool([k for k, _ in cards if ":relayfail:" in k]) == (end == "unknown")
+
+
+def test_sheet_again_after_allow_is_rechecked_then_handed_to_alex(store, tmp_path):
+    # Red if: Muse raising another sheet after allow leads to endless tapping / tapping back and forth in one round
+    it, a = lamp_ask(store, tmp_path)
+    again = {"found": True, "status": "approval", "reply": "Needs approval", "truncated": True}
+    phone, cards = Phone(sheet_at(9, it)), []
+    muse = wait_sheet_then(again, again, again)
+    tick(store, relay_deps(muse, phone, cards), tmp_path)
+    assert len(phone.calls) == 1 and B.Asks.of(store).get(a["id"])["relay"]["state"] == "allowed"
+    tick(store, relay_deps(muse, phone, cards), tmp_path)
+    assert len(phone.calls) == 2 and B.Asks.of(store).get(a["id"])["relay"]["state"] == "allowed"
+    tick(store, relay_deps(muse, phone, cards), tmp_path)
+    assert len(phone.calls) == 2 and B.Asks.of(store).get(a["id"])["relay"]["state"] == "owner"
+    assert any("又弹了审批单" in str(c) for k, c in cards if ":approval:" in k)
+
+
+def test_other_kinds_waiting_for_approval_are_still_refused(store, tmp_path):
+    # Red if: sheets with no "amount Alex approved" to check (meetup / decline) are auto-approved too
+    it = listed(store)
+    a, _ = B.ask(store, it, kind="meetup", summary="Saturday 2pm")
+    click(store, a, "ask_yes")
+    B.save_state({"rules": B.rules_version(B.buyer_rules())}, tmp_path / "st.json")
+    phone, cards = Phone(sheet_at(9, it)), []
+    tick(store, relay_deps(wait_sheet_then(), phone, cards, now=Clock(datetime(2026, 11, 11, 7, 0, tzinfo=timezone.utc))), tmp_path)
+    assert not phone.calls and B.Asks.of(store).get(a["id"])["relay"]["state"] == "refused"
+
+
+def test_price_cards_show_marketplace_price_not_draft(store, tmp_path):
+    # Red if (card said "from 10 to 9" with "list price C$15"): the list price comes from draft price_cad, not the Marketplace readback price
+    it, a = lamp_ask(store, tmp_path)
+    it = store.get(it["id"])
+    for c in (B.ask_card(it, a), B.decided_card(it, a), B.relay_failed_card(it, a, "x"), B.approval_card(it, a, "x")):
+        assert "标价:C$10" in str(c) and "C$15" not in str(c)
+    assert B.listed_price(it) == K.current_price(it) == 10.0
+    d = dict(it["draft"])
+    d.pop("keepalive")
+    assert B.listed_price({**it, "draft": d}) == 15.0                         # status never checked: listing readback price
+
+
+def test_after_allow_judges_only_muse_last_paragraph(store, tmp_path):
+    # Red if: peek reads the pre-approval lines + the OK after allow, comparing the whole block to OK never matches → Muse's own price question also sends a false failure card
+    it, a = lamp_ask(store, tmp_path, kind="price_change", amount=12)
+    got = {"found": True, "status": "done", "truncated": False,
+           "reply": "I'll change the price to 12 CAD. This needs your approval.\nOK"}
+    cards, muse = [], wait_sheet_then(got)
+    for _ in range(2):
+        tick(store, relay_deps(muse, Phone(sheet_at(12, it)), cards), tmp_path)
+    assert B.Asks.of(store).get(a["id"])["relay"]["state"] == "done" and not cards
+
+
+def test_sheet_gone_before_click_is_not_reported_as_allowed(store, tmp_path):
+    # Red if: the sheet is already gone when about to tap (not tapped) but the red card still says "Gideon tapped allow"
+    it, a = lamp_ask(store, tmp_path, kind="price_change", amount=12)
+    got = {"found": True, "status": "done", "truncated": False, "reply": "CANNOT: the approval was declined"}
+    cards, muse = [], wait_sheet_then(got)
+    for _ in range(2):
+        tick(store, relay_deps(muse, Phone("<hierarchy/>"), cards), tmp_path)
+    row = B.Asks.of(store).get(a["id"])
+    assert row["relay"]["approve"]["decision"] == "none" and row["relay"]["state"] == "refused"
+    (c,) = [c for k, c in cards if ":relayfail:" in k]
+    assert "已不在" in str(c) and "点了允许" not in str(c)
+
+
+def test_new_relays_wait_while_a_price_sheet_is_pending(store, tmp_path):
+    # Red if: with a price sheet not yet verified (phone busy) another relay goes to Muse → the new sheet covers the old one, verification sees another item and hands it to Alex
+    it, a = lamp_ask(store, tmp_path)
+    busy = ("failed", {}, f"{MC.PhoneBusy.TAG} check-in")
+    phone, cards, muse = Phone(sheet_at(9, it), [busy, busy]), [], wait_sheet_then(DONE_OK)
+    tick(store, relay_deps(muse, phone, cards), tmp_path)
+    assert B.Asks.of(store).get(a["id"])["relay"]["state"] == "approval"
+    other = listed(store)
+    b, _ = B.ask(store, other, kind="meetup", summary="Saturday 2pm")
+    click(store, b, "ask_yes")
+    said = len(muse.said)
+    tick(store, relay_deps(muse, phone, cards), tmp_path)        # A still busy, not tapped: B ⛔ sent
+    assert B.Asks.of(store).get(a["id"])["relay"]["state"] == "approval"
+    assert B.Asks.of(store).get(b["id"])["relay"]["state"] == "todo" and len(muse.said) == said
+    tick(store, relay_deps(muse, phone, cards), tmp_path)        # A tapped → allowed (waiting for Muse): B still ⛔ sent
+    assert B.Asks.of(store).get(a["id"])["relay"]["state"] == "allowed"
+    assert B.Asks.of(store).get(b["id"])["relay"]["state"] == "todo" and len(muse.said) == said
+    tick(store, relay_deps(muse, phone, cards), tmp_path)        # A reads OK → done, B is sent in the same round
+    assert B.Asks.of(store).get(a["id"])["relay"]["state"] == "done"
+    assert B.Asks.of(store).get(b["id"])["relay"]["state"] == "done" and len(muse.said) == said + 1
+
+
+def test_untitled_item_goes_to_alex_without_waking_phone(store, tmp_path):
+    # Red if: a title that cannot become ASCII → muse.approve rejects the args, counted as "not tapped", waking the phone until attempts run out
+    it, a = lamp_ask(store, tmp_path)
+    d = store.get(it["id"])["draft"]
+    store.transition(it["id"], "listed", expect="listed", draft={**d, "title": "夹式灯座", "publish": {
+        "final": {"title": "夹式灯座", "price_cad": 15}}})            # no listing link either
+    phone, cards = Phone(sheet_at(9, it)), []
+    tick(store, relay_deps(wait_sheet_then(), phone, cards), tmp_path)
+    assert not phone.calls and B.Asks.of(store).get(a["id"])["relay"]["state"] == "owner"
+    assert any("英文标题" in str(c) for k, c in cards if ":approval:" in k)
+
+
+def test_covering_sheet_after_allow_is_never_clicked_and_told_once(store, tmp_path):
+    # After allow another approval sheet covers the chat (peek sees a sheet, not our line) → it used to wait until timeout without telling Alex.
+    # Unknown which sheet it is (maybe raised by keepalive / publish) → ⛔ tap, ⛔ change the ask state; tell Alex once; resend next round if the card failed
+    it, a = lamp_ask(store, tmp_path)
+    cover = {"found": False, "status": "approval", "reply": "", "truncated": True}
+    phone, cards, muse = Phone(sheet_at(9, it)), [], wait_sheet_then(cover, cover, cover, DONE_OK)
+    tick(store, relay_deps(muse, phone, cards), tmp_path)
+    down = relay_deps(muse, phone, cards)
+    down.send_card = lambda card, key: ""
+    tick(store, down, tmp_path)
+    assert not B.Asks.of(store).get(a["id"])["relay"].get("covered")
+    for _ in range(2):
+        tick(store, relay_deps(muse, phone, cards), tmp_path)
+    row = B.Asks.of(store).get(a["id"])
+    assert len(phone.calls) == 1 and row["relay"]["state"] == "allowed" and row["relay"]["approve"]["decision"] == "allow"
+    assert len([k for k, _ in cards if ":covered:" in k]) == 1
+    assert not [k for k, _ in cards if ":approval:" in k or ":relayfail:" in k]
+    tick(store, relay_deps(muse, phone, cards), tmp_path)
+    assert B.Asks.of(store).get(a["id"])["relay"]["state"] == "done"
+
+
+def test_covering_sheet_card_that_never_sends_does_not_hold_the_ask_forever(store, tmp_path):
+    # Chat covered + card keeps failing: past the look-back limit it still takes the "covered" branch, the ask stays allowed forever and blocks all later relays → red.
+    # Resends of one card must use the same dedup key (a lost reply ⛔ becomes two cards)
+    it, a = lamp_ask(store, tmp_path)
+    cover = {"found": False, "status": "approval", "reply": "", "truncated": True}
+    phone, cards, muse = Phone(sheet_at(9, it)), [], wait_sheet_then(cover, cover, cover)
+    tick(store, relay_deps(muse, phone, cards), tmp_path)
+    keys = []
+    down = relay_deps(muse, phone, cards)
+    down.send_card = lambda card, key: keys.append(key) or ""
+    for _ in range(2):
+        tick(store, down, tmp_path)
+    covered = [key for key in keys if ":covered:" in key]
+    assert len(covered) == 2 and len(set(covered)) == 1, keys
+    late = relay_deps(muse, phone, cards, now=Clock(QUIET + B.AFTER_ALLOW_WAIT + timedelta(minutes=5)))
+    late.send_card = down.send_card
+    tick(store, late, tmp_path)
+    assert B.Asks.of(store).get(a["id"])["relay"]["state"] != "allowed"
+
+
+def test_inbox_waits_while_price_sheet_open_and_unknown_click_still_awaits_readback(store, tmp_path):
+    # Red if: chat reading still sends while a price sheet is unsettled → peek treats it as the reading's "waiting for allow" and asks Alex to tap;
+    # or allow has an unknown outcome (probably tapped) and keepalive records relay_unknown → proposes another cut without waiting for the readback
+    it, a = lamp_ask(store, tmp_path)
+    busy = ("failed", {}, f"{MC.PhoneBusy.TAG} check-in")
+    day = Clock(datetime(2026, 12, 15, 20, 0, tzinfo=timezone.utc))          # 12:00 local, chat reading is due
+    muse, cards = wait_sheet_then(), []
+    out = tick(store, relay_deps(muse, Phone(sheet_at(9, it), [busy]), cards, now=day), tmp_path)
+    assert out.get("inbox") == "inbox_held" and len(muse.said) == 1, out
+    out = tick(store, relay_deps(muse, Phone(sheet_at(9, it), [("unknown", {}, "tapped, no readback")]), cards, now=day), tmp_path)
+    assert B.Asks.of(store).get(a["id"])["relay"]["state"] == "unknown" and out.get("inbox") == "inbox_held"   # the sheet may still be there
+    ka = K._ka(store.get(it["id"]))
+    K._save(store, store.get(it["id"]), {**ka, "suggest": {"state": "asked", "ask": a["id"], "from": 10.0, "to": 9}})
+    assert K._ka(K._sync_suggest(store, store.get(it["id"]), QUIET))["suggest"]["state"] == "approved"
+
+
+def test_listing_title_edited_after_publish_still_matches_by_link(store, tmp_path):
+    # Red if (seen on a real phone: the Marketplace title was changed, the stored final still has the old one): matching by title →
+    # the sheet still goes to Alex, never reaching "consistent = auto allow"; a matching link (item id) identifies it, a different link still goes to Alex
+    it, a = lamp_ask(store, tmp_path)
+    edited = sheet_at(9, it).replace(LAMP, "White Clip-On Desk Lamp Holder with Inline Switch")
+    phone, cards, muse = Phone(edited), [], wait_sheet_then(DONE_OK)
+    for _ in range(2):
+        tick(store, relay_deps(muse, phone, cards), tmp_path)
+    assert B.Asks.of(store).get(a["id"])["relay"]["state"] == "done" and not cards
+
+
+def test_sheet_handed_to_alex_holds_other_sends_for_a_while(store, tmp_path):
+    # Red if: handing a price sheet to Alex (still waiting on the phone) releases other relays / chat reading → a new sheet covers it, reading asks for another tap
+    it, a = lamp_ask(store, tmp_path)
+    day = Clock(datetime(2026, 12, 15, 20, 0, tzinfo=timezone.utc))
+    muse, cards = wait_sheet_then(), []
+    tick(store, relay_deps(muse, Phone(EDIT_XML.replace("idle-941539d0", it["id"])), cards, now=day), tmp_path)
+    assert B.Asks.of(store).get(a["id"])["relay"]["state"] == "owner"
+    other = listed(store)
+    b, _ = B.ask(store, other, kind="meetup", summary="Saturday 2pm")
+    click(store, b, "ask_yes")
+    out = tick(store, relay_deps(muse, Phone(sheet_at(9, it)), cards, now=day), tmp_path)
+    assert out.get("inbox") == "inbox_held" and B.Asks.of(store).get(b["id"])["relay"]["state"] == "todo"
+    B.save_state({}, tmp_path / "st.json")                                     # rules need resending: ⛔ not sent while the approval is unsettled
+    out = tick(store, relay_deps(muse, Phone(sheet_at(9, it)), cards, now=day), tmp_path)
+    assert out.get("rules") == "rules_held" and not [r for r, _ in muse.said if r.startswith("idle-rules-")]
+    day.t += B.AFTER_ALLOW_WAIT + timedelta(minutes=1)
+    tick(store, relay_deps(muse, Phone(sheet_at(9, it)), cards, now=day), tmp_path)
+    assert B.Asks.of(store).get(b["id"])["relay"]["state"] == "done"
+
+
+def test_sheet_seen_again_after_none_goes_to_alex(store, tmp_path):
+    # Red if: "none" when about to tap but peek sees it again → the phone is woken repeatedly until attempts run out
+    it, a = lamp_ask(store, tmp_path)
+    again = {"found": True, "status": "approval", "reply": "Needs approval", "truncated": True}
+    phone, cards, muse = Phone("<hierarchy/>"), [], wait_sheet_then(again)
+    for _ in range(2):
+        tick(store, relay_deps(muse, phone, cards), tmp_path)
+    assert len(phone.calls) == 1 and B.Asks.of(store).get(a["id"])["relay"]["state"] == "owner"
+    assert any("又看见" in str(c) for k, c in cards if ":approval:" in k)
+
+
+def test_unknown_click_card_does_not_say_not_clicked(store, tmp_path):
+    # Red if: allow with unknown outcome also says "Gideon did not tap for you", and Alex thinks the price is unchanged
+    it, a = lamp_ask(store, tmp_path)
+    cards = []
+    tick(store, relay_deps(wait_sheet_then(), Phone(sheet_at(9, it), [("unknown", {}, "tapped, no readback")]), cards), tmp_path)
+    (c,) = [c for k, c in cards if ":approval:" in k]
+    assert "可能已点过" in str(c) and "没替你点" not in str(c)

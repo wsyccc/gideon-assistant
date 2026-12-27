@@ -85,7 +85,7 @@ def challenge(v=VER):
     return base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
 
 
-def authorize(gw, cid, profile="grok", pw=PW, decision="allow", ru=RU, peer="203.0.113.5"):
+def authorize(gw, cid, profile="owner", pw=PW, decision="allow", ru=RU, peer="203.0.113.5"):
     from urllib.parse import urlencode, quote
     q = {"client_id": cid, "redirect_uri": ru, "code_challenge": challenge(), "code_challenge_method": "S256", "state": "st1", "response_type": "code"}
     g = gw.handle(req("GET", "/oauth/authorize?" + urlencode(q), peer=peer))
@@ -95,7 +95,7 @@ def authorize(gw, cid, profile="grok", pw=PW, decision="allow", ru=RU, peer="203
     return gw.handle(req("POST", "/oauth/authorize", body.encode(), peer=peer))
 
 
-def get_tokens(gw, profile="grok", cid=None):
+def get_tokens(gw, profile="owner", cid=None):
     cid = cid or register(gw)
     r = authorize(gw, cid, profile)
     assert r.status == 302, r.body
@@ -121,7 +121,7 @@ def test_full_oauth_flow_and_tools_list_is_profile_scoped(tmp_path):
     _, tk = get_tokens(gw, "muse")
     names = [t["name"] for t in body(rpc(gw, tk["access_token"], "tools/list"))["result"]["tools"]]
     assert names == ["check_floor", "scrub_outbound"]   # ask_owner / record_sale capabilities are proposed → invisible
-    _, tg = get_tokens(gw, "grok")
+    _, tg = get_tokens(gw, "owner")
     assert [t["name"] for t in body(rpc(gw, tg["access_token"], "tools/list"))["result"]["tools"]] == ["announce"]
 
 
@@ -231,7 +231,7 @@ def test_authorize_requires_valid_csrf(tmp_path):
     from urllib.parse import urlencode
     gw, *_ = make(tmp_path)
     cid = register(gw)
-    q = {"client_id": cid, "redirect_uri": RU, "code_challenge": challenge(), "code_challenge_method": "S256", "state": "s", "profile": "grok", "password": PW, "decision": "allow", "csrf": "bad"}
+    q = {"client_id": cid, "redirect_uri": RU, "code_challenge": challenge(), "code_challenge_method": "S256", "state": "s", "profile": "owner", "password": PW, "decision": "allow", "csrf": "bad"}
     assert gw.handle(req("POST", "/oauth/authorize", urlencode(q).encode())).status == 403
 
 
@@ -363,7 +363,7 @@ def test_call_allowed_tool_goes_through_executor_with_principal_and_filters_resu
 def test_tool_outside_profile_is_refused_and_alerts(tmp_path):
     # Red when: Grok can call Muse's tools / disabled tools / nonexistent tools; no alert
     gw, _, calls, alerts, _ = make(tmp_path)
-    _, tk = get_tokens(gw, "grok")
+    _, tk = get_tokens(gw, "owner")
     for name in ("check_floor", "ac_set_temperature", "tesla_unlock", "../x", 5):
         r = rpc(gw, tk["access_token"], "tools/call", {"name": name, "arguments": {}})
         assert body(r)["error"]["code"] == -32602
@@ -399,13 +399,13 @@ def test_write_tool_request_id_is_stable_for_retry_and_distinct_for_new_call(tmp
     Reg.ENABLED = Reg.ENABLED | {"ha.cover_set"}
     try:
         gw, _, calls, *_ = make(tmp_path)
-        _, tk = get_tokens(gw, "grok")
+        _, tk = get_tokens(gw, "owner")
         c = lambda mid, a: rpc(gw, tk["access_token"], "tools/call", {"name": "curtain", "arguments": {"action": a}}, mid=mid)
-        gw.cfg["profile"]["grok"]["tools"].append("curtain")
+        gw.cfg["profile"]["owner"]["tools"].append("curtain")
         c(7, "open")
         c(7, "open")
         c(8, "open")
-        assert calls[0][3] == calls[1][3] != calls[2][3] and calls[0][3].startswith("mcp-grok-")
+        assert calls[0][3] == calls[1][3] != calls[2][3] and calls[0][3].startswith("mcp-owner-")
         # retries inside the window reuse the rid; but the window counts from first sight and isn't renewed — the same command repeated within one authorization can't be swallowed as retries forever
         gw.now.t += S.RID_WINDOW / 2
         c(7, "open")
@@ -418,7 +418,7 @@ def test_write_tool_request_id_is_stable_for_retry_and_distinct_for_new_call(tmp
         gw.now.t += S.RID_WINDOW + 1
         c(7, "open")
         assert calls[-1][3] not in (calls[0][3], calls[2][3], first_new)
-        _, tk2 = get_tokens(gw, "grok")   # another authorization (new family) with the same id and params → also a new call
+        _, tk2 = get_tokens(gw, "owner")   # another authorization (new family) with the same id and params → also a new call
         rpc(gw, tk2["access_token"], "tools/call", {"name": "curtain", "arguments": {"action": "open"}}, mid=7)
         assert calls[-1][3] not in (calls[0][3], calls[-2][3])
     finally:
@@ -442,7 +442,7 @@ def test_config_forbids_dangerous_capabilities_and_wildcard_bind():
     assert any("bind" in p for p in S.config_problems(cfg))
     cfg["server"]["bind"] = "10.0.1.6"
     T.TOOLS["evil"] = {"cap": "tesla.unlock", "write": True, "desc": "", "props": {}, "required": [], "expose": []}
-    cfg["profile"]["grok"]["tools"].append("evil")
+    cfg["profile"]["owner"]["tools"].append("evil")
     try:
         assert any("tesla.unlock" in p for p in S.config_problems(cfg))
     finally:
@@ -530,13 +530,15 @@ def test_alerter_queue_full_does_not_start_cooldown():
 
 
 def test_register_returns_fast_while_alert_send_blocks_and_alert_lands_once(tmp_path):
-    # Red when: Alerter sends synchronously on the request thread (push + plain-language rewrite once made /oauth/register take 37–44 s to return 201,
+    # Red if: Alerter sends synchronously on the request thread (push + plain-language rewrite once made /oauth/register take 37–44 s to return 201,
     #         and Grok's add-connector dialog timed out) → registration waits for the sender's full 30 s; or background sends are lost / duplicated
+    # Criterion: "sender still stuck and unsent when 201 returns" + a relative bound (far below the sender block time), ⛔ not an absolute 1s (flaky under a loaded pre-push)
     import time
     release, sent = threading.Event(), []
+    BLOCK_S = 30.0
 
     def slow_send(title, body, rid, **k):
-        release.wait(30)            # stand-in: the sender hangs for 30 s (model rewrite / slow Feishu)
+        release.wait(BLOCK_S)       # stand-in: the sender hangs for 30 s (model rewrite / slow Feishu)
         sent.append((title, body))
 
     gw, *_ = make(tmp_path)
@@ -552,8 +554,8 @@ def test_register_returns_fast_while_alert_send_blocks_and_alert_lands_once(tmp_
                                     headers={"content-type": "application/json"})
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(rq, timeout=40) as r:
             assert r.status == 201
-        assert time.monotonic() - t0 < 1.0
-        assert sent == []
+        assert time.monotonic() - t0 < BLOCK_S / 3
+        assert sent == [] and not release.is_set()      # the sender is still stuck when 201 is returned: the request thread did not wait for it
         release.set()
         assert gw.alert.flush(5)
         assert len(sent) == 1 and "Grok" in sent[0][0] and "申请接入" in sent[0][1]
@@ -683,7 +685,7 @@ def test_authorize_form_post_with_own_origin_is_allowed(tmp_path):
     gw, *_ = make(tmp_path)
     cid = register(gw)
     q = {"client_id": cid, "redirect_uri": RU, "code_challenge": challenge(), "code_challenge_method": "S256", "state": "st1"}
-    body = urlencode({**q, "csrf": gw._csrf(cid, RU, q["code_challenge"], "st1"), "profile": "grok", "password": PW, "decision": "allow"}).encode()
+    body = urlencode({**q, "csrf": gw._csrf(cid, RU, q["code_challenge"], "st1"), "profile": "owner", "password": PW, "decision": "allow"}).encode()
     own = gw.handle(req("POST", "/oauth/authorize", body, {"origin": "https://gideon.home.example"}))
     assert own.status == 302 and "code=" in own.headers["Location"]
     evil = gw.handle(req("POST", "/oauth/authorize", body, {"origin": "https://evil.example"}))
@@ -884,15 +886,15 @@ def _issue(tmp_path, st, profile="muse", pw=PW, tty=True):
     return rc, t, asked
 
 
-def test_issue_key_refuses_grok_profile(tmp_path):
-    # Red when: grok is added to KEY_PROFILES / profiles aren't checked → the grok profile (controls home devices) gets a non-expiring key
+def test_issue_key_refuses_owner_profile(tmp_path):
+    # Red if: owner is added to KEY_PROFILES / profiles aren't checked → the owner profile (reads home data, controls devices) gets a non-expiring key
     gw, st, *_ = make(tmp_path)
-    for prof in ("grok", "nope", ""):
+    for prof in ("owner", "grok", "nope", ""):
         rc, t, asked = _issue(tmp_path, st, prof)
         assert rc == 2 and not t.buf and not asked
     again = State(st.root)
     assert not again.d["keys"] and not again.d["clients"]
-    assert [json.loads(x)["why"] for x in st.audit_path.read_text().splitlines()] == ["profile"] * 3
+    assert [json.loads(x)["why"] for x in st.audit_path.read_text().splitlines()] == ["profile"] * 4
 
 
 def test_issue_key_needs_password_and_terminal(tmp_path):

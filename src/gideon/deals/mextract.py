@@ -350,14 +350,14 @@ def make_agent(*, run_agent_fn=None, log=print, timeout_s: int = ATTEMPT_TIMEOUT
     can't hold ingest.lock for many minutes). Prompts pass `scrub_for_cloud` before leaving the host."""
     def agent(text: str, check_fn, keys, deadline: float | None = None):
         from ..agents.high import scrub_for_cloud
-        from ..agents.runner import REVIEW_CHAIN, AgentTask
+        from ..agents.runner import REVIEW_CHAIN, AgentTask, active_chain
         fn = run_agent_fn
         if fn is None:
             from ..agents.runner import run_agent as fn
         text, notes = scrub_for_cloud(text), []
         # retry reason fed back to the model (Chinese by design)
         shape = f"要一个 JSON 对象,键:{'、'.join(keys)}"
-        for name in REVIEW_CHAIN:
+        for name in active_chain(REVIEW_CHAIN):     # current order codex → agy → claude (claude precedes agy before month end)
             for k in range(TIER_TRIES):
                 left = None if deadline is None else deadline - clock()
                 if left is not None and left < MIN_ATTEMPT_S:

@@ -9,4 +9,4 @@ tests = ["tests/test_diskclean.py"]
 +++
 - Criteria and protections are code (`ALLOWED_ROOTS` / `FORBIDDEN_DIRS` / `PROTECTED_NAMES` / `check_conf`); config only holds the switch, days and allow-listed dirs.
 - Worktrees are removed only via git (⛔ never --force); unjudgeable → never deleted. Scheduled job diskclean-server runs daily on server.
-- ⛔ Never cleans shared software caches (dev-harness's job), `.quarantine-*` (separate secret-retirement process), `face/` or credentials.
+- ⛔ Never cleans shared software caches (owned by the swclean card), `.quarantine-*` (separate secret-retirement process), `face/` or credentials.

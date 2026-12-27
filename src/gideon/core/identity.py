@@ -15,14 +15,16 @@ class IdentityError(PermissionError):
     pass
 
 
-def actor_for_principal(reg: Registry, kind: str, pid: str) -> Actor:
-    """Authenticated principal → actor. Unregistered / maps to someone who cannot give commands → rejected (⛔ never falls back to the owner)."""
+def actor_for_principal(reg: Registry, kind: str, pid: str, *, readonly_ok: bool = False) -> Actor:
+    """Authenticated principal → actor. Unregistered / maps to someone who cannot give commands → rejected (⛔ never falls back to the owner).
+    readonly_ok: pass only when the caller itself restricts to the read-only profile; admits people with can_invoke = false
+    who have a profile (executor, read-only chat entry); rejected by default, so new entries can't get in."""
     for p in reg.principals:
         if p.kind == kind and p.id == pid:
             a = reg.actor(p.actor)
             if a is None:
                 raise IdentityError(f"principal {kind}:{pid} points to a nonexistent actor")
-            if not a.can_invoke:
+            if not a.can_invoke and not (readonly_ok and a.profile and reg.profile(a.profile)):
                 raise IdentityError(f"{a.name} cannot give Gideon commands directly")
             return a
     raise IdentityError(f"unregistered principal {kind}:{pid}")

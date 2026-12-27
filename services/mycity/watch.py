@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """mycity-watch: Mia's City of Example City community courses -> family calendar / change alerts / new enrolments / spot alerts.
-Feature card docs/features/mycity.md, design doc docs/design/mycity.md (calendar reconciliation: docs/design/mycity-calendar.md).
+Feature card docs/features/mycity.md, design doc docs/design/mycity.md (calendar reconciliation mycity-calendar.md, flow diagram mycity-flow.md).
+One round is graph `mycity-watch` (flow.py), calendar reconciliation is graph `mycity-calendar` (cal_flow.py); this module holds criteria, bookkeeping, wording and real dependencies.
 
 Runs from server cron every 15 minutes (`config/services.toml` mycity-watch):
 - Spot subscriptions: checked every run (public PerfectMind course page, no login, no OTP); full -> spot opens -> one alert (`spots.py`).
-- My courses: log in only once per local SLOTS hour (each login sends an OTP email to Alex's inbox, so be frugal); failures back off
+- My courses: one login per day in the slot opening at local LOGIN_HOUR (each login sends an OTP email to Alex's inbox, so be frugal); failures back off
   exponentially and alert once via the system bot after ALERT_AFTER consecutive failures. A rejected password is never retried until the stored secret changes (avoids account lockout).
   Login -> read courses -> log out -> trash the OTP email only if the code was accepted; diff against the last snapshot by course number -> changes go to Alex via Elsa; calendar is reconciled against the calendar ledger.
 - Calendar writes go through the executor with a request_id; failed -> retry as -rN up to RETRY_MAX times; unknown / running are never re-run, Alex is told to check.
@@ -31,17 +32,20 @@ for _p in (ROOT, ROOT / "src"):
 from services.mycity import courses as K
 from services.mycity import login as L
 from services.mycity import otpmail as O
+from services.mycity import readback as R
 from services.mycity import spots as P
 
 SERVICE = "mycity-watch"
 CATEGORY, OPS_CATEGORY = "mycity", "mycity.ops"
-SLOTS = (8, 13, 19)                       # local hours at which "my courses" is checked (one successful login per slot)
-BACKOFF_MIN = (15, 30, 60, 120, 240)      # minutes to wait after the n-th consecutive failure (capped at the last step, never earlier than the next slot)
+LOGIN_HOUR = 13                           # local time
+LOGIN_DAYS = 1
+BACKOFF_MIN = (15, 30, 60, 120, 240)      # minimum backoff after the n-th consecutive failure, also bounded by the next login slot
 ALERT_AFTER = 2
 RETRY_MAX = 3                             # max attempts for a failed calendar step (as -rN)
 USED_KEEP = 50
 TOLD_KEEP_DAYS = 60
 PUSH_TRIES = 3
+RESUME_MAX = 3                            # max resumes of a timetable whose reconciliation was interrupted
 AGENT_RAW_MAX = 30_000
 AGENT_WINDOW = 1500                       # an agent-read course: number / first date / start time must all appear within this many chars of the course number in the raw text
 REUSED_MARK = "已用于另一个请求"  # executor's "request_id reused" marker (data, matched verbatim)
@@ -90,29 +94,45 @@ def _h(*parts) -> str:
 
 # ---------------------------------------------------------------- when to log in
 
-def slot_start(now: datetime) -> datetime:
-    """Start of the login slot containing now (family timezone); before today's first slot -> yesterday's last slot."""
-    for h in sorted(SLOTS, reverse=True):
-        s = now.replace(hour=h, minute=0, second=0, microsecond=0)
-        if now >= s:
-            return s
-    return (now - timedelta(days=1)).replace(hour=max(SLOTS), minute=0, second=0, microsecond=0)
+def login_slot(now: datetime, days: int = 0) -> datetime:
+    """Computed on the local calendar date so the opening hour stays fixed."""
+    return (now + timedelta(days=days)).replace(hour=LOGIN_HOUR, minute=0, second=0, microsecond=0)
+
+
+def next_login(lg: dict, now: datetime) -> float:
+    if lg.get("attempt_at"):
+        return float(lg["next_at"])
+    if lg.get("ok_at"):                               # old state: next_at only held the minute-level backoff
+        last_ok = datetime.fromtimestamp(lg["ok_at"], now.tzinfo)
+        return login_slot(last_ok, LOGIN_DAYS).timestamp()
+    return login_slot(now).timestamp()
+
+
+def align_next(lg: dict, now: datetime) -> None:
+    """Pull a next slot scheduled under a longer old cadence in to the nearest next opening (only earlier; never reopen the day a code was sent). Idempotent."""
+    if not (lg.get("attempt_at") and lg.get("next_at")):
+        return
+    last = datetime.fromtimestamp(float(lg["attempt_at"]), now.tzinfo)
+    soon = login_slot(now, 0 if now <= login_slot(now) else 1)
+    lg["next_at"] = min(float(lg["next_at"]), max(login_slot(last, LOGIN_DAYS), soon).timestamp())
 
 
 def login_due(lg: dict, now: datetime, pw_digest, *, force: bool = False) -> str:
     """-> "" (log in now) or the reason not to. After a rejected password: skip while the stored password sha is unchanged (or unreadable), even with --force (avoids lockout)."""
+    retry_at = float(lg.get("retry_at") or (lg.get("next_at") if not lg.get("attempt_at") else 0) or 0)
     if lg.get("bad_pw"):
         d = pw_digest()
         if not d or d == lg["bad_pw"]:
             return "password rejected; stored secret unchanged (or unreadable), waiting for a new password"
-        if lg["bad_pw"] == "?" and now.timestamp() < float(lg.get("next_at") or 0):
+        if lg["bad_pw"] == "?" and now.timestamp() < retry_at:
             return "password rejected and the attempted version is unknown; retrying after a day"
     if force:
         return ""
-    if float(lg.get("ok_at") or 0) >= slot_start(now).timestamp():
-        return "already checked in this slot"
-    if now.timestamp() < float(lg.get("next_at") or 0):
+    if now.timestamp() < retry_at:
         return "last login failed, backing off"
+    due = max(next_login(lg, now), login_slot(now).timestamp())
+    if now.timestamp() < due:
+        return f"next login {datetime.fromtimestamp(due, now.tzinfo):%Y-%m-%d %H:%M %Z}"
     return ""
 
 
@@ -124,22 +144,29 @@ def on_fail(lg: dict, kind: str, why: str, now: float, digest: str) -> str:
         lg["fails"] = int(lg.get("fails") or 0) + 1
         lg["bad_pw"] = digest or "?"
         if not digest:
-            lg["next_at"] = now + 24 * 3600              # sha unreadable, cannot tell whether it changed: retry after a day (--force waits too)
+            lg["retry_at"] = now + 24 * 3600             # sha unreadable, cannot tell whether it changed: retry after a day (--force waits too)
         if lg.get("alerted_pw") == lg["bad_pw"]:
             return ""
         lg["alerted_pw"] = lg["bad_pw"]
         return "MyCity 登录密码被拒了,为防锁号不再试;改好密码、存进秘密表后会自动恢复"
     n = lg["fails"] = int(lg.get("fails") or 0) + 1
-    lg["next_at"] = now + 60 * BACKOFF_MIN[min(n, len(BACKOFF_MIN)) - 1]
+    lg["retry_at"] = now + 60 * BACKOFF_MIN[min(n, len(BACKOFF_MIN)) - 1]
     if n == ALERT_AFTER and not lg.get("alerted"):
         lg["alerted"] = True
         return f"MyCity 连续 {n} 次没登上读课程,我会退避后再试,登上了再告诉你"
     return ""
 
 
+def login_worked(lg: dict) -> None:
+    """The login itself worked: clear backoff / password stop. "Recovered" waits until the timetable is readable too (on_ok)."""
+    for k in ("fails", "retry_at", "bad_pw", "last_error", "tried_pw"):
+        lg.pop(k, None)
+
+
 def on_ok(lg: dict, now: float) -> str:
     back = bool(lg.get("alerted") or lg.get("alerted_pw"))
-    for k in ("fails", "next_at", "bad_pw", "alerted", "alerted_pw", "last_error", "tried_pw"):
+    login_worked(lg)
+    for k in ("alerted", "alerted_pw"):
         lg.pop(k, None)
     lg["ok_at"] = now
     return "MyCity 又能登上了,课程监控恢复" if back else ""
@@ -152,20 +179,23 @@ def fetch_real(st: dict, *, log=print):
     held: dict = {}
 
     def password() -> str:                               # record the sha of the password actually submitted (never re-read before login: a change in between would record the wrong version)
-        pw = L.read_password()
+        pw = held["password"] = L.read_password()
         st.setdefault("login", {})["tried_pw"] = hashlib.sha256(pw.encode("utf-8")).hexdigest()
+        box = held["box"] = O.connect(user)              # cannot connect -> don't submit the password (would waste an OTP email)
+        held["stale"] = box.existing(time.time())        # OTP emails already in the mailbox are not this login's
         return pw
 
     def otp(since: float) -> str:
-        box = held["box"] = O.connect(user)
-        code, ref = O.wait_code(box, since, used=st.get("used_otp") or [], log=log)
+        box = held.get("box") or held.setdefault("box", O.connect(user))
+        code, ref = O.wait_code(box, since, used=[*(st.get("used_otp") or []), *held.get("stale", ())], log=log)
+        held["code"] = code
         held["ref"] = ref
         st["used_otp"] = ((st.get("used_otp") or []) + [O.used_key(ref)])[-USED_KEEP:]
         return code
 
     def read(http, token):
         held["accepted"] = True                          # got tokenId = OTP accepted (only then is this email "used" and safe to delete)
-        return L.activities(http, token)
+        return L.activities(http, token, log=log, private=(user, held.get("password"), held.get("code")))
     try:
         return L.session(read, user=user, password=password, otp=otp, log=log)
     finally:
@@ -238,6 +268,13 @@ def _first_place(s: K.Session) -> str:
     return K._loc(s.venue, s.address)
 
 
+def _note_doubt(rec: dict, op: K.Op, status: str, msg: str) -> None:
+    """Single cancel with unknown outcome: record it and verify by reading the calendar next round (never treat it as still on the series)."""
+    unsure = status in R.UNSURE or (status == "rejected" and REUSED_MARK in msg)
+    if unsure and op.mark and op.mark[0] == "cancel":
+        rec["doubt"] = sorted(set(rec.get("doubt") or []) | {op.mark[1]})
+
+
 def _decide(c: K.Course, cal: dict, st: dict, lookup, today: date, now: float) -> list[str] | None:
     """No own event for this course in the calendar ledger yet (or last time adopted / unsure): read the family calendar on the first upcoming session day and decide. Re-checked on every login,
     so it follows Alex deleting / editing his own entry. -> None = create our own (cal may already hold a re-adopted own series or covered); list = adopted / unsure (lines to tell)."""
@@ -256,6 +293,9 @@ def _decide(c: K.Course, cal: dict, st: dict, lookup, today: date, now: float) -
                         "rid": re.sub(r"-r\d{1,2}$", "", uid[len("gideon-"):]),
                         "kind": "series" if CS.recurring(e) else "single", "course": None}   # take the kind from the calendar entry (never guess from the current session count)
             _bump_gen(st, c.no, int(m.group(3)))
+            if not R.recover(c, cal[key], lookup, today):
+                cal[key]["recover"] = True               # some day unread: keep recovering next round
+            R.take(st, c.no, cal[key])
             return None
     w = CS.Want(title=c.title, day=date.fromisoformat(s.day), start=s.start, end=s.end, location=_first_place(s) or c.location,
                 source="MyCity 报名")  # event source label (family-visible)
@@ -267,9 +307,11 @@ def _decide(c: K.Course, cal: dict, st: dict, lookup, today: date, now: float) -
     if m.kind == "same" and CS.ev_hm(e) != s.start:     # all-day placeholder / different time: not this session
         m = CS.Match("hold", e, why="他那条是全天的或钟点对不上")
     if m.kind == "same" and (CS.recurring(e) or len(c.sessions) == 1):   # Alex added the whole course himself: adopt it, do not create or edit his
-        short = _series_short(c, e, lookup)
+        also = set(prev.get("also") or [])
+        short = _series_short(c, e, lookup, s.day, also)
         if not short:
-            cal[key] = {"mode": "adopted", "uid": str(e.get("uid") or ""), "title": str(e.get("summary") or "")}
+            cal[key] = {"mode": "adopted", "uid": str(e.get("uid") or ""), "title": str(e.get("summary") or ""),
+                        **({"also": sorted(also)} if also else {})}
             return []
         m = CS.Match("hold", e, why=short)               # only matches the first few sessions: do not adopt (would report unscheduled sessions as in the calendar)
     if m.kind == "same":                                 # Alex added just this one session: still create the series, cancel this day on it (avoid duplicates)
@@ -280,17 +322,24 @@ def _decide(c: K.Course, cal: dict, st: dict, lookup, today: date, now: float) -
                                                    f"像是报名的 {c.title} 但对不全({m.why}),没另加也没改", now)
 
 
-def _series_short(c: K.Course, e: dict, lookup) -> str:
-    """Before adopting a whole course, check the last session day: Alex's series covers it too -> ""; not covered (ends early / alternate weeks) -> reason it does not fully match. Unreadable -> "" (check at next login)."""
-    if len(c.sessions) == 1:
-        return ""
-    evs = lookup(date.fromisoformat(c.last))
-    if evs is None:
-        return ""
-    uid = str(e.get("uid") or "")
-    if any(str(x.get("uid") or "") == uid for x in evs):
-        return ""
-    return f"他那条排不到最后一次 {K.md(c.last)}"
+def _series_short(c: K.Course, e: dict, lookup, since: str, also: set | None = None) -> str:
+    """Before adopting a whole course, check their series covers every session (last one first, then the middle: alternate weeks / exceptions / a second one the same day)
+    -> "" / why it does not fully match. A separately created same-name entry for that session (by them, or by a course change) also counts (UID recorded in also). Unreadable days don't count as missing (check at next login)."""
+    from gideon import calendar_same as CS
+    uid, names = str(e.get("uid") or ""), {str(e.get("summary") or ""), c.title}
+    later = sorted((x for x in c.sessions if x.day >= since), key=lambda x: (x.day != c.last, x.day, x.start))
+    for s in later:
+        evs = lookup(date.fromisoformat(s.day))
+        if evs is None:
+            continue
+        hit = {str(x.get("uid") or "") for x in evs
+               if CS.ev_hm(x) == s.start and (str(x.get("uid") or "") == uid or str(x.get("summary") or "") in names)}
+        if hit:
+            if also is not None and uid not in hit:
+                also |= hit
+            continue
+        return f"他那条排不到最后一次 {K.md(s.day)}" if s.day == c.last else f"他那条 {K.md(s.day)} 那次没排"
+    return ""
 
 
 def _delete_op(rec: dict, rid_tail: str) -> K.Op:
@@ -301,7 +350,7 @@ def _delete_op(rec: dict, rid_tail: str) -> K.Op:
 
 
 def _old_of(rec: dict) -> dict:
-    return {k: rec[k] for k in ("rid", "uid", "title", "kind", "extra", "main_gone") if k in rec}
+    return {k: rec[k] for k in ("rid", "uid", "title", "kind", "extra", "main_gone", "maybe", "days", "orphan") if k in rec}
 
 
 def _clean_old(rec: dict, st: dict, execute, now: float, log) -> list[str]:
@@ -345,63 +394,62 @@ def _mark(rec: dict, op: K.Op, used: str) -> None:
         rec.setdefault("extra_h", {}).pop(op.mark[1], None)
 
 
-def _course(c: K.Course, cal: dict, st: dict, *, execute, lookup, today: date, now: float, real: bool, log) -> tuple[list[str], str]:
-    """One course not yet finished -> (calendar problems to tell, calendar result: created / replaced / same / adopted / hold / "" (not fully written this run))."""
-    key = c.no
-    rec = cal.get(key)
-    if rec is None or rec.get("mode") in ("adopted", "hold", "new"):
-        said = _decide(c, cal, st, lookup, today, now)
-        if said is not None:
-            return said, cal[key]["mode"]
-        rec = cal.get(key)
-    own = rec if rec and rec.get("mode") == "own" else None
-    result = "same"
-    if own is None or own.get("sig") != K.sig(c) or own.get("main_gone"):   # main_gone: main deleted on unenrol and the course came back -> new generation
-        covered = list((rec or {}).get("covered") or [])
-        gen = _next_gen(st, c.no)
-        op = K.create_op(c, gen, force=bool(own) or bool(covered))
-        if op is None:
-            return [], ""
-        stt, msg, used = run_op(op, st, execute)
-        log(f"  {op.cap} {op.rid}: {stt}")
-        if stt != "succeeded":
-            if stt == "dry-run" and not real:            # dev session: list the remaining steps after creation (against an empty ledger); nothing is written
-                draft = {"rid": op.rid, "uid": K.uid_of(op.rid), "kind": "series" if op.cap != "calendar.create_event" else "single",
-                         "covered": covered}
-                for o in K.follow_ops(c, draft, today=today, fresh=True):
-                    log(f"  {o.cap} {o.rid}: dry-run")
-            return _problem(st, op, stt, msg, now), ""
-        _bump_gen(st, c.no, gen)
-        cal[key] = rec = {"mode": "own", "sig": K.sig(c), "gen": gen, "rid": op.rid, "uid": K.uid_of(used), "title": c.title,
-                          "kind": "single" if op.cap == "calendar.create_event" else "series", "course": c.snapshot(),
-                          "cancelled": [], "over": {}, "extra": {}, "k": {}, "covered": covered,
-                          "old": list((own or {}).get("old") or []) + ([_old_of(own)] if own else [])}
-        rec["backfill"] = True                           # a new series also backfills past sessions; if incomplete, continue next run (not only in the creating run)
-        result = "replaced" if own and not own.get("main_gone") else "created"
+def new_course(c: K.Course, today: date, covered=()) -> dict:
+    """The "new course" for the conflict check subgraph (`services/course_change/conflict.py`): every occurrence from today; identity = course number + weekdays + hours (only a retime is a new question;
+    not K.sig: a room / venue change or first cancellation would change identity too, sending another card and blocking the new generation).
+    No self-conflict: this course's own series of any generation (uid prefix by course number; the old one still exists while replacing); occurrences Alex added (covered, cancelled on the series) don't count."""
+    skip = {str(x)[:16] for x in covered or ()}
+    return {"key": clash_key(c), "title": c.title, "source": "MyCity 报名", "own_prefixes": ["gideon-myr-" + c.no + "-"],
+            "slots": [{"start": f"{s.day}T{s.start}:00", "end": f"{s.day}T{s.end}:00"} for s in c.sessions
+                      if s.day >= today.isoformat() and s.start and s.end and f"{s.day}T{s.start}" not in skip]}
+
+
+def clash_key(c: K.Course) -> str:
+    return "myr:" + c.no + ":" + hashlib.sha256(json.dumps([c.weekdays, list(c.hours)]).encode()).hexdigest()[:8]
+
+
+def _clash(c: K.Course, st: dict, gate, today: date, now: float, covered=()) -> tuple[list[str], str] | None:
+    """Conflict check before writing this course: no clash -> None (create); clash / Alex chose not to add / calendar unreadable / card not sent -> (lines, result), not created this round.
+    Alex's decision is kept in state (still known after graph prune clears the decision thread in two weeks; never re-ask / treat as undecided / stick forever): "don't add" -> clash_skip,
+    "add anyway / old one stops" -> clash_ok (same identity = hours unchanged, later generations are created)."""
+    key, mem, ok = clash_key(c), st.setdefault("clash_skip", {}), st.setdefault("clash_ok", {})
+    if key in mem:
+        g = {"verdict": "skip", "ask": mem[key]}
+    elif key in ok:
+        return None
     else:
-        rec["course"] = c.snapshot()
-    out: list[str] = []
-    behind = False
-    bad_days: set[str] = set()
-    for op in K.follow_ops(c, rec, today=today, fresh=bool(rec.get("backfill"))):   # write the new series' follow-up steps first, then delete the old one
-        if op.mark and op.mark[0] == "unextra" and op.mark[1][:10] in bad_days:
-            behind = True                                # the new session for that day was not created: keep the old one (never let the session vanish)
-            continue
-        stt, msg, used = run_op(op, st, execute)
-        log(f"  {op.cap} {op.rid}: {stt}")
-        if stt == "succeeded":
-            _mark(rec, op, used)
-        else:
-            behind = True
-            if op.mark and op.mark[0] == "extra":
-                bad_days.add(op.mark[1][:10])
-            out += _problem(st, op, stt, msg, now)
-    if not behind:
-        rec.pop("backfill", None)
-    if rec.get("old") and not behind:                    # a new-series step not confirmed (failed / unknown / gave up): keep the old one (never lose sessions on both sides)
-        out += _clean_old(rec, st, execute, now, log)
-    behind = behind or bool(rec.get("old"))
-    return out, ("" if behind else result)
+        try:
+            g = gate(new_course(c, today, covered), today) or {}
+        except Exception as e:  # broad catch on purpose — conflict check error: don't create this round (never treat as no clash), retry next slot
+            g = {"verdict": "unreadable", "reason": type(e).__name__}
+    v = g.get("verdict")
+    if v == "clear":
+        if g.get("ask"):                                 # Alex decided (a clear without clashes has no ask id and is not recorded)
+            ok[key] = str(g["ask"])
+        return None
+    if v == "skip":
+        mem[key] = str(g.get("ask") or "")
+        return tell_once(st, f"clashskip:{c.no}:{g.get('ask')}", f"日历:{c.title} 你定了不加,没写进家庭出行日历", now), "skip"
+    if v == "held" and not g.get("unsent"):
+        cl = g.get("clashes") or []
+        olds = "、".join(sorted({x["old_title"] for x in cl})) or "已有安排"
+        first = min((x["day"] for x in cl), default="")
+        return tell_once(st, f"clash:{c.no}:{g.get('ask')}",
+                         f"日历:{c.title} 跟「{olds}」时间撞了({K.md(first) + ' 起' if first else ''}),没写进日历,"
+                         "在冲突卡上定(旧的哪天停 / 两个都留 / 不加)", now), "clash"
+    return [], ""                                        # calendar unreadable / card not sent: don't create yet, retry next slot (don't say "decide on the card")
+
+
+def _same_hours(own: dict | None, c: K.Course) -> bool:
+    """A new generation of a course already on the calendar (room change / first cancellation …) with unchanged hours -> no conflict check: it has been there all along (including ones created before this feature),
+    and blocking the replacement would skip all follow-ups and freeze the calendar in the old state. Hours changed / previous course unreadable -> check."""
+    if not own or own.get("main_gone") or not own.get("course"):
+        return False
+    try:
+        prev = K.Course.from_snapshot(own["course"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return clash_key(prev) == clash_key(c)
 
 
 def _gone(rec: dict, st: dict, *, execute, at: datetime, log) -> tuple[list[str], bool, str]:
@@ -450,6 +498,9 @@ def _gone(rec: dict, st: dict, *, execute, at: datetime, log) -> tuple[list[str]
                 rec["main_gone"] = True                  # remember the main entry is gone: if extras remain and the course returns, do not treat it as still present
         else:
             ok = False
+            if op in main and stt in R.UNSURE:
+                rec["main_unsure"] = True                # maybe deleted: verify by reading the calendar before the course returns (never reuse a deleted UID)
+            _note_doubt(rec, op, stt, msg)
             out += _problem(st, op, stt, msg, now)
     done = ok and not rec.get("old")
     return out, done, ("removed" if done and todo else "")
@@ -469,24 +520,11 @@ def _prune(st: dict, keep_nos) -> None:
         st[k] = {**dict(rest), **mine}
 
 
-def reconcile(cur: dict, st: dict, *, execute, lookup, at: datetime, real: bool, log=print) -> tuple[list[str], dict]:
-    """-> (calendar problems to tell, {course number: created / replaced / same / adopted / hold / removed / theirs / ""})."""
-    today, now = at.date(), at.timestamp()
-    cal = st.setdefault("cal", {})
-    lines: list[str] = []
-    res: dict[str, str] = {}
-    for no, c in cur.items():
-        said, r = _course(c, cal, st, execute=execute, lookup=lookup, today=today, now=now, real=real, log=log)
-        lines += said
-        res[no] = r
-    for no in [n for n in cal if n not in cur]:
-        said, done, r = _gone(cal[no], st, execute=execute, at=at, log=log)
-        lines += said
-        res[no] = r if done else ""
-        if done:
-            cal.pop(no, None)
-    _prune(st, set(cur) | set(cal))
-    return lines, res
+def reconcile(cur: dict, st: dict, *, execute, lookup, at: datetime, real: bool, log=print, gate=None, save=lambda: None,
+              book: dict | None = None) -> tuple[list[str], dict]:
+    """-> (calendar problems to tell, {course number: created / replaced / same / adopted / hold / removed / theirs / ""}); graph in cal_flow.py."""
+    from services.mycity import cal_flow
+    return cal_flow.run(cur, st, execute=execute, lookup=lookup, at=at, real=real, log=log, gate=gate, save=save, book=book)
 
 
 # ---------------------------------------------------------------- messages to Alex (three plain-language sections, must pass the plain-language gate)
@@ -494,8 +532,9 @@ def reconcile(cur: dict, st: dict, *, execute, lookup, at: datetime, real: bool,
 # User-facing push templates below are Chinese by design (read by the family).
 TAIL = {"created": "已加进家庭出行日历", "replaced": "日历已改", "removed": "日历里已去掉", "same": "日历已对上",
         "adopted": "日历里本来就有,没重复加", "hold": "日历里有个像的,没动", "theirs": "日历里那条是你自己加的,没替你删",
-        "": "日历这轮还没写上"}
-BEHIND = ("", "hold")                    # these results mean the calendar has not caught up (headline must not say it has)
+        "clash": "跟已有安排撞了,还没写进日历", "skip": "你定了不加,没写进日历", "": "日历这轮还没写上",
+        "followed": "你自己加的那条日历也照着改了(不对就在系统机器人的卡上撤销)"}
+BEHIND = ("", "hold", "clash")           # these results mean the calendar has not caught up (headline must not say it has)
 TOLD_KINDS = ("new", "gone", "time", "venue", "room", "moved", "spot")
 
 
@@ -507,7 +546,7 @@ def course_message(chs: list[K.Change], res: dict, problems: list[str]) -> tuple
     lines, behind = [], 0
     for c in chs:
         r = res.get(c.no, "")
-        tail = TAIL.get(r, "") if c.kind in TOLD_KINDS and c.no in res else ""
+        tail = TAIL.get(r, "") if (c.kind in TOLD_KINDS or r == "followed") and c.no in res else ""
         behind += bool(c.no in res and r in BEHIND)
         lines.append(c.line + (f",{tail}" if tail else ""))
     if len(lines) > 4:
@@ -700,136 +739,13 @@ def agent_lines(data, raw: str, today: date | None = None) -> list[str] | None:
 # ---------------------------------------------------------------- one run
 
 def run(st: dict, *, now: datetime, real: bool, force: bool, fetch, execute, lookup, push, alert, spot_fetch,
-        pw_digest, agent, save=lambda: None, log=print) -> int:
-    """One run: spot subscriptions -> (when due) courses -> send (including anything unsent from last run). push / alert(title, body, rid) -> status.
-    save(): saved right after login bookkeeping / calendar reconciliation (so a push failure later never loses "password rejected" or "calendar written" records)."""
-    rc = 0
-    ts = now.timestamp()
-    outbox: list[dict] = []
-    pend = st.setdefault("pending", [])
-
-    def flush() -> None:                                 # move this run's messages into the outbox first, then save: nothing is lost if the process exits midway
-        pend.extend({**m, "tries": 0, "at": ts} for m in outbox)
-        outbox.clear()
-        save()
-
-    # 1. spot subscriptions
-    subs = st.setdefault("spots", {})
-    for eid, sub in list(subs.items()):
-        try:
-            info, err = P.parse(spot_fetch(eid), eid), None
-        except P.SpotError as e:
-            info, err = None, e
-        new, line, warn = P.step(sub, info, err, ts)
-        if new is None:
-            subs.pop(eid, None)
-        else:
-            subs[eid] = new
-        if line:
-            t, b = spot_message(line, P.url_of(eid), now.strftime("%H:%M"))
-            outbox.append({"cat": CATEGORY, "title": t, "body": b, **({"spot": eid} if line.startswith("有空位了") else {})})
-        if warn:
-            t, b = ops_message(warn, f"课程页 {P.url_of(eid)} {(new or {}).get('last_error') or ''}")
-            outbox.append({"cat": OPS_CATEGORY, "title": t, "body": b})
-
-    # 2. my courses
-    lg = st.setdefault("login", {})
-    why = login_due(lg, now, pw_digest, force=force)
-    if why:
-        log(f"not logging in this run: {why}")
-        if lg.get("bad_pw") and lg.get("alerted_pw") != lg["bad_pw"] and why.startswith("password rejected"):
-            lg["alerted_pw"] = lg["bad_pw"]
-            t, b = ops_message("MyCity 登录密码被拒了,为防锁号不再试;改好密码、存进秘密表后会自动恢复", lg.get("last_error") or "")
-            outbox.append({"cat": OPS_CATEGORY, "title": t, "body": b})
-    else:
-        lg.pop("tried_pw", None)
-        digest = pw_digest()                             # fallback; a real login records the sha actually submitted (tried_pw)
-        try:
-            payload = fetch(st)
-        except (L.LoginError, O.OtpError) as e:
-            rc = 1
-            log(f"login / fetch failed: {e.kind} {e}")
-            shape = getattr(e, "shape", None)
-            if shape:
-                log("login step shape: " + json.dumps(shape, ensure_ascii=False)[:600])
-            warn = on_fail(lg, e.kind, str(e), ts, lg.pop("tried_pw", None) or digest)
-            if warn:
-                t, b = ops_message(warn, lg.get("last_error") or "")
-                outbox.append({"cat": OPS_CATEGORY, "title": t, "body": b})
-            flush()
-        else:
-            back = on_ok(lg, ts)
-            if back:
-                t, b = ops_message(back)
-                outbox.append({"cat": OPS_CATEGORY, "title": t, "body": b})
-            flush()
-            rc = max(rc, _courses(st, payload, at=now, real=real, execute=execute, lookup=lookup, agent=agent,
-                                  outbox=outbox, log=log))
-            flush()
-
-    # 3. send (unsent messages from last run first)
-    flush()
-    keep = []
-    for m in pend:
-        eid = m.get("spot")
-        sub = subs.get(eid) or {} if eid else {}
-        if eid and sub.get("armed", True):               # full again / unsubscribed before resend: never send a stale "spot open"
-            log(f"not resending 《{m['title']}》: course is full again or unsubscribed")
-            continue
-        if eid and sub.get("last_error"):                # course page unreadable this run: spot status unknown, hold it
-            keep.append(m)
-            continue
-        base = f"myr-push-{_h(m['cat'], m['title'], m['body'], m.get('at'))}"   # includes enqueue time: the same words on a later day are a new message
-        rid = base if not m["tries"] else f"{base}-r{m['tries']}"
-        fn = alert if m["cat"] == OPS_CATEGORY else push
-        status = fn(m["title"], m["body"], rid)
-        log(f"push 《{m['title']}》: {status}")
-        if status == "failed" and m["tries"] + 1 < PUSH_TRIES:
-            keep.append({**m, "tries": m["tries"] + 1})
-            rc = max(rc, 1)
-    st["pending"] = keep
-    cut = ts - TOLD_KEEP_DAYS * 86400
-    st["told"] = {k: v for k, v in (st.get("told") or {}).items() if isinstance(v, (int, float)) and v >= cut}
-    return rc
-
-
-def _courses(st: dict, payload, *, at: datetime, real: bool, execute, lookup, agent, outbox: list, log) -> int:
-    ts, today = at.timestamp(), at.date()
-    try:
-        courses = K.parse(unwrap(payload))
-    except K.ParseError as e:
-        log(f"course data unrecognised: {e}")
-        dig = _h(json.dumps(payload, ensure_ascii=False, sort_keys=True))
-        if st.get("agent_seen") != dig:
-            st["agent_seen"] = dig
-            lines = agent(redact(payload, known_names(st)), today)
-            t, b = agent_message(lines or ["agent 也没读出课程"])
-            outbox.append({"cat": CATEGORY, "title": t, "body": b})
-            t, b = ops_message("MyCity 课程数据格式变了,日历暂停跟进,等修", str(e))
-            outbox.append({"cat": OPS_CATEGORY, "title": t, "body": b})
-        return 1
-    cur = K.current(courses, today)
-    old = {no: K.Course.from_snapshot(d) for no, d in (st.get("courses") or {}).items() if isinstance(d, dict)}
-    alive = any(o.last >= today.isoformat() for o in old.values())
-    if not cur and alive:                                # all unfinished courses vanished at once: assume an API glitch, only believe it if still empty next slot (never wipe the calendar on one empty read)
-        prev = float(st.get("empty_seen") or 0)
-        recent = prev > 0 and ts - prev < 24 * 3600
-        if not (recent and prev < slot_start(at).timestamp()):
-            if not recent:
-                st["empty_seen"] = ts
-            log("no courses read this time (there were some last time), checking again next slot")
-            return 0
-    st.pop("empty_seen", None)
-    chs = K.changes(old, cur, today)
-    problems, res = reconcile(cur, st, execute=execute, lookup=lookup, at=at, real=real, log=log)
-    for ch in chs:
-        log(ch.line)
-    msg = course_message(chs, res, problems)
-    if msg:
-        outbox.append({"cat": CATEGORY, "title": msg[0], "body": msg[1]})
-    st["courses"] = {no: c.snapshot() for no, c in cur.items()}
-    st["checked_at"] = ts
-    return 0
+        pw_digest, agent, save=lambda: None, log=print, gate=None, sync=None) -> int:
+    """One round (graph `mycity-watch`, flow.py). push / alert(title, body, rid) -> status; sync see theirs.py.
+    save(): saved right after login bookkeeping / each course's reconciliation (so a later push failure never loses "password rejected" or "calendar written" records)."""
+    from services.mycity import flow  # imported on demand: the spots command doesn't pay the langgraph import cost
+    return flow.run(st, flow.Deps(now=now, real=real, force=force, fetch=fetch, execute=execute, lookup=lookup, push=push,
+                                  alert=alert, spot_fetch=spot_fetch, pw_digest=pw_digest, agent=agent, save=save, log=log,
+                                  gate=gate, sync=sync))
 
 
 # ---------------------------------------------------------------- real dependencies
@@ -850,13 +766,22 @@ def execute_real(real: bool):
     return run_
 
 
+def gate_real(real: bool):
+    """Conflict check subgraph (services/course_change/conflict.py): dev / dispatch sessions (real=False) only judge, no cards."""
+    def gate(new: dict, today: date) -> dict:
+        from services.course_change import conflict as X
+        return X.gate(new, X.real_deps(write=real), today=today)
+    return gate
+
+
 def pusher(real: bool, category: str, log=print):
     def push(title: str, body: str, rid: str) -> str:
         if not real:
             log(f"(dry-run, not pushed)[{category}]《{title}》\n{body}")
             return "dry-run"
         from gideon import notifyclient
-        return notifyclient.push(title, body, category, rid, service=SERVICE, to="alex", real=True)
+        to = "alex" if category == OPS_CATEGORY else ""
+        return notifyclient.push(title, body, category, rid, service=SERVICE, to=to, real=True)
     return push
 
 
@@ -948,29 +873,34 @@ def main(argv=None) -> int:
                 print("(dry-run, not saved; add --real to record)")
             return 0
         from gideon import calendar_same as CS
+        from services.course_change.flow import CHUNK, read_events_real
+        from services.mycity.theirs import sync_real
 
         def save():
             if real:
                 save_state(path, st)
                 return
-            lg = st.get("login") or {}                   # dev sessions log in for real too: record a rejected password / used OTP email (never resubmit a rejected password)
-            if lg.get("bad_pw") or st.get("used_otp"):
-                try:
-                    disk = load_state(path)
-                    dl = disk.setdefault("login", {})
-                    for k in ("bad_pw", "next_at", "last_error"):
-                        if lg.get(k):
-                            dl[k] = lg[k]
-                    disk["used_otp"] = st.get("used_otp") or disk.get("used_otp") or []
-                    save_state(path, disk)
-                except OSError as e:
-                    print(f"dev session: login ledger not saved: {type(e).__name__}")
+            lg = st["login"]
+            if lg.get("attempt_at") != attempt_before:
+                disk = load_state(path)
+                dl = disk.setdefault("login", {})
+                for k in ("attempt_at", "next_at", "retry_at", "bad_pw", "last_error"):
+                    if k in lg:
+                        dl[k] = lg[k]
+                    else:
+                        dl.pop(k, None)
+                for k in ("used_otp", "last_trash"):
+                    if k in st:
+                        disk[k] = st[k]
+                save_state(path, disk)
+
+        attempt_before = (st.get("login") or {}).get("attempt_at")
         rc = run(st, now=datetime.now(home_tz()), real=real, force=a.force, fetch=fetch_real, execute=execute_real(real),
-                 lookup=CS.lookup_real, push=pusher(real, CATEGORY), alert=pusher(real, OPS_CATEGORY), spot_fetch=P.fetch,
-                 pw_digest=L.password_digest, agent=agent_read_real, save=save)
+                 lookup=R.Lookup(CS.lookup_real, read_events_real, CHUNK), push=pusher(real, CATEGORY), alert=pusher(real, OPS_CATEGORY), spot_fetch=P.fetch,
+                 pw_digest=L.password_digest, agent=agent_read_real, save=save, gate=gate_real(real), sync=sync_real(real))
         save()
         if not real:
-            print("(dry-run: state not saved)")
+            print("(dry-run: only the real login ledger is saved)")
         return rc
 
 

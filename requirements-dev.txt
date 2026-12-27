@@ -2,3 +2,4 @@
 # Each line says what breaks without it -- don't remove silently.
 pytest>=9        # full suite and the pre-push gate; missing = can't push
 pytest-timeout   # a hung test turns red by timeout instead of hanging pre-push
+pytest-xdist     # friday's pre-push runs in parallel by core count (pushgate.parallel_args); missing = friday falls back to serial, about 8x slower

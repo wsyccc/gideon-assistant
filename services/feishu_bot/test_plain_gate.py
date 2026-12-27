@@ -52,8 +52,8 @@ def test_elsa_draft_reply_keeps_letter_verbatim(reg, tmp_path, monkeypatch):
     monkeypatch.delenv(plainout.OFF_ENV, raising=False)
     summary = "结论:回信拟好了。\n发生了什么:拟了感谢老师的回信。\n要你做什么:不用你做"
     monkeypatch.setattr(plainout, "default_rewrite", lambda: (lambda _p: summary))
-    raw = (Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "elsa_draft_1117.txt").read_text()
-    _, fs, _ = run(ev(), reg, FakeLlm({"content": raw}), tmp=tmp_path)
+    raw = (Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "elsa_draft_1117.txt").read_text().rsplit("\n---", 1)[0] + "\n---"
+    _, fs, _ = run(ev("给我可以复制的回信范例，我自己发"), reg, FakeLlm({"content": raw}), tmp=tmp_path)
     sent = fs.replies[-1][1]
     assert plainout.drafts(raw)[0] in sent and "So far she's been completely herself" in sent
     assert plainout.drafts_problem(raw, sent) is None
@@ -85,3 +85,12 @@ def test_recovery_resend_uses_same_answer_exit_as_say(reg, tmp_path, monkeypatch
     fs.reply_text = real
     assert B.recover_executions(tmp_path, fs=fs, reg=reg, executor=ex) == 1
     assert fs.replies[-1][1] == B.exit_text(rec["text"], answer=True)
+
+
+def test_rewritten_answer_cannot_add_a_confirmation_request_without_a_card(reg, tmp_path, monkeypatch):
+    # Red: the draft never hit the exit gate, the rewrite layer adds reply-a-word confirmation wording and it goes out as is.
+    from feishu_bot import bot as B
+
+    monkeypatch.setattr(B, "exit_text", lambda *_a, **_kw: "稿子在下面，没问题回我一声再发。")
+    tag, fs, ex = run(ev("帮我看看"), reg, FakeLlm({"content": "我看看。"}), tmp=tmp_path)
+    assert tag == "replied" and fs.replies == [("om_1", B.CC.PENDING_MISSING)] and ex.calls == []

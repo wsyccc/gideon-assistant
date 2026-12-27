@@ -52,5 +52,12 @@
   "auto_switch": true,
   "churn_window_s": 300,
   "churn_min_cycles": 3,
-  "renotify_h": 6
+  "renotify_h": 6,
+  "scan_rounds": 3,
+  "scan_min_aps": 5,
+  "scan_min_valid": 3,
+  "scan_seen_h": 48,
+  "scan_seen_keep": 60,
+  "revert_window_min": 60,
+  "scan_cooldown_min": 10
 }

@@ -38,7 +38,7 @@ No usable Git command / Git Server package was found on the Synology, so v1 does
 | Machine | Dev or run directory | Purpose |
 | --- | --- | --- |
 | MacBook | `/Users/alex/Personal/Gideon` | main dev workspace before Friday; afterwards an on-demand dev entry |
-| Friday | (no Gideon clone) | local model host only; dispatch / tests / pre-push stay on server (assessment in `docs/design/dispatch-friday.md`) |
+| Friday | `/Users/alex/Personal/Gideon` | dev + dispatch host: coding / full tests / pre-push / dispatch sessions (`docs/design/dispatch-friday.md`); server is only the gateway, its dev ability kept to switch back |
 | Friday | `/Users/alex/Services/gideon/releases/<commit>` | tested release, run read-only, never edited in place |
 | Friday | `/Users/alex/Services/gideon/current` | points at the current release |
 | Friday | `/Users/alex/.local/state/gideon` | local locks, run registry, cursors, cache and offline pending-archive records |

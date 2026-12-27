@@ -68,3 +68,7 @@ and three risks for the owner to decide) + `relay block`. No worktree was built 
   `hooks.CODE_DIRS`), but dispatch does not check whether such changes were committed and pushed (`verify(ops=True)` skips the git tree).
   The design assumes ops items neither write code nor edit repo docs, only investigate / call capabilities; for a mixed case, per
   `OPS_PROMPT`, file a new `kind=feature` item (with a worktree and verification).
+
+## Records in the dispatch prompt
+
+The prompt includes the last 5 records plus every requirement merged in by a duplicate match; an item that was already being worked on must account for each of them at `done` (`backlog-dedup.md`).

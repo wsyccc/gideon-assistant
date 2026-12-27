@@ -98,6 +98,8 @@ class FakePhone(M.Phone):
         self.swipes += 1
         if max(y1, y2) >= 719:                                # swiping on the input box / keyboard: no scroll (as on the device)
             return
+        if y1 < 450:                                          # starting on the Muse avatar in the top bar: the swipe doesn't move (seen on the device)
+            return
         n = len(self._flat())
         top = self._top()
         step = max(1, self.window - 1)
@@ -856,6 +858,66 @@ def test_peek_not_finding_own_sentence_returns_no_reply():
     assert not r["found"] and r["reply"] == ""
 
 
+SHEET_1207 = (Path(__file__).parent / "fixtures" / "muse_approval_edit_1207.xml").read_text()
+
+
+class SheetPhone(FakePhone):
+    """Real MI 6 dump: an approval sheet for a price change covers the chat (hatch-chat-view + input box present, no bubbles in the dump).
+    Dragging down (y2 > y1, _collect's gesture for finding our own line) = drags the bottom sheet away and reveals the chat (our line is already off screen)."""
+
+    def __init__(self, xml=SHEET_1207):
+        super().__init__(history=[("muse", ["Sure, updating the price now."])])
+        self.xml, self.dragged = xml, False
+
+    def swipe(self, x1, y1, x2, y2):
+        self.swipes += 1
+        self.dragged = self.dragged or y2 > y1
+
+    def dump(self):
+        return super().dump() if self.dragged else self.xml
+
+
+def test_peek_sheet_covering_chat_returns_approval_without_swiping():
+    # Red if: the approval sheet covers the chat -> peek goes into _collect, drags down for our own line and drags the sheet away -> status=done,
+    # approvals=[], publish sends no "waiting for your approval" card; or the first screen isn't recognized as a sheet (the "允许" text node isn't clickable)
+    ph = SheetPhone()
+    r = M.peek(PUB, Ctx(ph))
+    assert r["status"] == "approval" and r["approvals"] == ["允许", "拒绝"], r
+    assert not r["found"] and r["reply"] == "" and ph.swipes == 0 and not ph.dragged
+    assert ph.events[-1] == "done" and r["screen_off"]
+
+
+def test_approval_marker_alone_counts_as_approval():
+    # Red if: the sheet is long, "允许 / 拒绝" are scrolled out / not rendered and only the bottom "需要批准" bar is left -> approvals=[] read as not waiting,
+    # peek swipes the screen; or a Muse reply bubble that happens to be just "需要批准" is also taken as a sheet
+    no_btn = SHEET_1207.replace('text="允许"', 'text=""').replace('text="拒绝"', 'text=""')
+    assert M.parse(no_btn).approvals == ["需要批准"]
+    assert M.parse(SHEET_1207).approvals == ["允许", "拒绝"]      # button present: record only the button, no extra marker
+    r = M.peek(PUB, Ctx(SheetPhone(no_btn)))
+    assert r["status"] == "approval" and r["approvals"] == ["需要批准"]
+    bubble = ("<?xml version='1.0'?><hierarchy>" + _node("hatch-chat-view", kids=_node(
+        "hatch-message-assistant", kids=_node(text="需要批准", cls="android.widget.TextView"))) + "</hierarchy>")
+    assert M.parse(bubble).approvals == []
+    foreign = bubble.replace('<node text="需要批准"', '<node package="com.android.systemui" text="需要批准"')
+    foreign = foreign.replace("hatch-message-assistant", "")          # outside a bubble, but text from the system notification shade
+    assert M.parse(foreign).approvals == []
+    assert M.parse(no_btn.replace('resource-id="hatch-chat-view"', 'resource-id=""')).approvals == []   # not on the chat page
+
+
+def test_peek_foreign_allow_dialog_is_not_muse_approval():
+    # Red if: "允许 / 拒绝" of a system permission box / another app on top is taken as a Muse sheet -> peek returns approval,
+    # publish spends its only auto-allow; it should still count as not on the chat page (BeforeEffectError, look again next round)
+    btns = "".join(_node(clickable="true", bounds=f"[60,{y}][1020,{y + 100}]",
+                         kids=_node(text=t, cls="android.widget.TextView")) for t, y in (("允许", 1200), ("拒绝", 1350)))
+    xml = "<?xml version='1.0'?><hierarchy>" + btns.replace("<node ", '<node package="com.android.permissioncontroller" ') \
+        + "</hierarchy>"
+    assert M.parse(xml).approvals == []
+    with pytest.raises(BeforeEffectError):
+        M.peek(PUB, Ctx(SheetPhone(xml)))
+    with pytest.raises(BeforeEffectError):       # buttons but not on the Muse chat page: still counts as not on the chat page
+        M.peek(PUB, Ctx(SheetPhone(SHEET_1207.replace('resource-id="hatch-chat-view"', 'resource-id=""'))))
+
+
 def test_peek_respects_checkin_window():
     # Fails if: the phone is woken during check-in windows
     ph = FakePhone(history=[("user", [PUB])])
@@ -1121,17 +1183,31 @@ def _label(ts, t=None):
     return f"拍摄于 {t.year}年{t.month}月{t.day}日 {half}{h}:{t.minute:02d}:{t.second:02d}的照片"
 
 
+def _grid(n):
+    """Bubbles with images (real device): 1 image is described "图片"; several form a 2×2 grid, visible cells "图片，i/N", above 4 the 4th cell is "另外K张图片"."""
+    if n == 1:
+        return _node(desc="图片")
+    if n <= 4:
+        return "".join(_node(desc=f"图片，{i + 1}/{n}") for i in range(n))
+    return "".join(_node(desc=f"图片，{i + 1}/{n}") for i in range(3)) + _node(desc=f"另外{n - 4}张图片") + _node(text="")
+
+
 class PhotoPhone(FakePhone):
     """FakePhone + attachment button / "+" menu / system photo picker / attachment previews / bubbles with images. album: {filename: timestamp}; others: other images' timestamps.
     drop_on_add: how many the app drops after tapping "Add"; bubble_images: how many the sent bubble shows (None = as many as sent); wall: {timestamp: local time}
     override (wall clock repeats when DST falls back); lag: dumps until the new bubble appears after sending (generating meanwhile); hide_images: images in the bubble need a swipe to appear;
-    chip_at_menu: the "照片" menu item's spot covers something tappable on the chat page; blind_after_add: UI unreadable after tapping "Add"."""
+    chip_at_menu: the "照片" menu item's spot covers something tappable on the chat page (chip_scrolls: one swipe of the chat scrolls it away); blind_after_add: UI
+    unreadable after tapping "Add". eat_drags: how many first slow drags have no effect; fling: extra pixels each slow drag slides (inertia).
+    Attachment strip per real device geometry (MI 6): horizontal scroll, cell pitch 288, thumbnail width 264, viewport 48..1032, off-screen cells not in the dump,
+    a half-scrolled cell has its tappable box narrowed. Picker per real device: a big backward swipe past the top drags the bottom sheet away."""
     ATTACH = (117, 795)
     MENU_PHOTOS = (54 + P.MENU_PHOTOS_DX, 723 + P.MENU_PHOTOS_DY)
 
     def __init__(self, frames=(), *, album=None, others=(), picker=False, preselected=(), attachments=0,
                  drop_on_add=0, bubble_images=None, double_select=False, wall=None, lag=0, hide_images=False,
-                 chip_at_menu=False, blind_after_add=False, cloud="null", approval_on=None, **kw):
+                 chip_at_menu=False, blind_after_add=False, cloud="null", approval_on=None, chip_scrolls=False,
+                 eat_drags=0, fling=0, extra_on_add=0, drop_on_type=0, rewind_on_type=False,
+                 add_on_type=0, drag_error_at=0, **kw):
         super().__init__(frames, **kw)
         self.album, self.others = dict(album or {}), list(others)
         self.photos = sorted([*self.album.values(), *others], reverse=True)   # picker "Recent": new -> old
@@ -1142,6 +1218,10 @@ class PhotoPhone(FakePhone):
         self.cancelled, self.taps, self.double = 0, [], double_select
         self.wall, self.lag, self.pending, self.hide_after, self.hiding = dict(wall or {}), lag, None, hide_images, False
         self.chip_at_menu, self.blind_after_add, self.blind = chip_at_menu, blind_after_add, False
+        self.chip_scrolls, self.scrolled_chat = chip_scrolls, False
+        self.scroll, self.eat_drags, self.fling, self.drags = 0, eat_drags, fling, 0
+        self.extra_on_add, self.drop_on_type, self.rewind_on_type = extra_on_add, drop_on_type, rewind_on_type
+        self.add_on_type, self.drag_error_at = add_on_type, drag_error_at
         self.cloud, self.approval_on = cloud, approval_on      # approval_on: "query" (while querying the media store) / "menu" (when opening the menu) Muse shows Allow
 
     def _wall(self, ts):
@@ -1177,7 +1257,8 @@ class PhotoPhone(FakePhone):
                 self.cancelled += 1
             elif (x, y) == (884, 1787) and self.selected:              # Add (N)
                 self.attached = list(self.selected)[: max(0, len(self.selected) - self.drop_on_add)]
-                self.picker, self.selected, self.blind = False, [], self.blind_after_add
+                self.attached += [None] * self.extra_on_add
+                self.picker, self.selected, self.blind, self.scroll = False, [], self.blind_after_add, 0
             else:
                 for ts, box in self._tiles():
                     x1, y1, x2, y2 = box
@@ -1197,8 +1278,8 @@ class PhotoPhone(FakePhone):
             if self.approval_on == "menu":
                 self.approval = True
             return
-        for i in range(len(self.attached)):
-            if (x, y) == (288 + 300 * i, 503):
+        for i, box, _ in self._strip():
+            if (x, y) == ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2):
                 self.attached.pop(i)
                 return
         if (x, y) == (960, 1065) and (self.input or self.attached):
@@ -1211,11 +1292,58 @@ class PhotoPhone(FakePhone):
         super().tap(x, y)
 
     def swipe(self, x1, y1, x2, y2):
+        if not self.picker and y1 == y2 and self.attached:       # fast swipe on the attachment strip: high inertia, swiping right goes straight back to the far left
+            self.scroll = 0 if x2 > x1 else self._max_scroll()
+            return
         if not self.picker:
-            self.hiding = False
+            if y1 >= 450:                                        # can't swipe starting on the avatar, nothing gets revealed
+                self.hiding, self.scrolled_chat = False, True
             return super().swipe(x1, y1, x2, y2)
+        if y2 - y1 > 500 and self.row < 3:                       # swiped past the top: the whole bottom sheet is dragged away (seen on the device)
+            self.picker, self.selected = False, []
+            return
         rows = (len(self.photos) + 2) // 3
         self.row = max(0, min(rows - 1, self.row + (2 if y2 < y1 else -2)))
+
+    def type(self, chunk):
+        super().type(chunk)
+        for _ in range(self.drop_on_type):                       # a few dropped while typing
+            self.attached.pop()
+        self.drop_on_type = 0
+        self.attached += [None] * self.add_on_type
+        self.add_on_type = 0
+        if self.rewind_on_type:                                  # the strip resets to the far left once the keyboard pops up
+            self.scroll = 0
+
+    def drag(self, x1, y1, x2, y2, ms):
+        if self.picker:                                          # a short slow drag = scroll one row
+            assert 0 < y2 - y1 <= 400
+            self.row = max(0, self.row - 1)
+            return
+        assert self.attached and y1 == y2 and 431 < y1 < 719      # horizontal drags on the strip only
+        self.drags += 1
+        if self.drags == self.drag_error_at:
+            raise RuntimeError("incoming call")
+        if self.eat_drags:
+            self.eat_drags -= 1
+            return
+        moved = abs(x1 - x2) - 20 + self.fling                   # same both ways: the touch slop eats a bit
+        self.scroll = max(0, min(self._max_scroll(), self.scroll + (moved if x1 > x2 else -moved)))
+
+    def _max_scroll(self):
+        return max(0, len(self.attached) * 288 + 24 - 984)
+
+    def _strip(self):
+        """Attachments visible on screen -> [(index, tappable box, remove button box)]."""
+        self.scroll = min(self.scroll, self._max_scroll())
+        out = []
+        for i in range(len(self.attached)):
+            left = 72 + 288 * i - self.scroll
+            if left + 252 <= 48 or left + 180 >= 1032:
+                continue
+            box = (max(left + 144, 24), 431, left + 264 if left < 48 else min(left + 288, 1032), 575)
+            out.append((i, box, (max(left + 180, 48), 467, min(left + 252, 1032), 539)))
+        return out
 
     def _tiles(self):
         out = []
@@ -1255,11 +1383,15 @@ class PhotoPhone(FakePhone):
         if self.login:
             return xml
         extra = _node(desc="添加附件", cls="android.widget.Button", bounds="[54,723][180,867]", clickable="true")
-        if self.chip_at_menu:
+        if self.chip_at_menu and not (self.chip_scrolls and self.scrolled_chat):
             extra += _node(text="Yes, run the check", clickable="true", bounds="[200,300][420,420]")
-        for i, _ in enumerate(self.attached):
-            extra += _node(clickable="true", bounds=f"[{216 + 300 * i},431][{360 + 300 * i},575]",
-                           kids=_node(desc="移除附件", bounds=f"[{252 + 300 * i},467][{324 + 300 * i},539]"))
+        for i in range(len(self.attached)):                    # thumbnails: a half-visible cell is in the dump too
+            left = 72 + 288 * i - self.scroll
+            if left + 264 > 48 and left < 1032:
+                extra += _node(desc="查看图片", bounds=f"[{max(left, 48)},431][{min(left + 264, 1032)},700]")
+        for _, box, button in self._strip():
+            extra += _node(clickable="true", bounds="[%d,%d][%d,%d]" % box,
+                           kids=_node(desc="移除附件", bounds="[%d,%d][%d,%d]" % button))
         xml = re.sub(r'(<node text="[^"]*" resource-id="hatch-message-input")', lambda m: extra + m.group(1), xml, count=1)
         flat, top = self._flat(), self._top()                  # user bubble with images: image nodes hang under that message node (matched by on-screen order)
         idxs = list(dict.fromkeys(i for i, _ in flat[top:top + self.window]))
@@ -1270,7 +1402,7 @@ class PhotoPhone(FakePhone):
                 n = self.images.get(idxs[k], 0) if k < len(idxs) else 0
                 k += 1
                 if n and not self.hiding:
-                    out.append(_node(desc="图片") * n)
+                    out.append(_grid(n))
         return "".join(out)
 
 
@@ -1544,3 +1676,202 @@ def test_recount_counts_newest_same_text_bubble_not_older_one():
     assert M._recount(ph, "same caption", lambda s: None, 1) == 0
     ph.images[2] = 1
     assert M._recount(ph, "same caption", lambda s: None, 1) == 1
+
+
+# ---------------- horizontal scrolling of the attachment strip ----------------
+
+# Real uiautomator dumps from the MI 6: the strip after attaching 4 images (cell 4 half visible, no "移除附件") and the screen scrolled to the end, cropped as is.
+def _tile(box, photo, remove=None):
+    inner = _node(desc="查看图片", bounds=photo)
+    if remove:
+        inner += _node(clickable="true", bounds=remove[0], kids=_node(desc="移除附件", bounds=remove[1]))
+    return _node(clickable="true", bounds=box, kids=inner)
+
+
+def _strip_dump(*tiles):
+    return ("<?xml version='1.0'?><hierarchy>"
+            + _node("hatch-chat-view", kids=_node(bounds="[48,1294][1032,1558]", kids="".join(tiles))) + "</hierarchy>")
+
+
+def _rm(x):
+    return f"[{x - 72},1270][{x + 72},1414]", f"[{x - 36},1306][{x + 36},1378]"
+
+
+STRIP_ADDED = _strip_dump(_tile("[72,1294][336,1558]", "[72,1294][336,1558]", _rm(288)),
+                          _tile("[360,1294][624,1558]", "[360,1294][624,1558]", _rm(576)),
+                          _tile("[648,1294][912,1558]", "[648,1294][912,1558]", _rm(864)),
+                          _tile("[936,1294][1080,1558]", "[936,1294][1032,1558]"))
+STRIP_END = _strip_dump(_tile("[0,1294][144,1558]", "[48,1294][144,1558]",
+                              ("[24,1294][144,1414]", "[60,1306][132,1378]")),
+                        _tile("[168,1294][432,1558]", "[168,1294][432,1558]", _rm(384)),
+                        _tile("[456,1294][720,1558]", "[456,1294][720,1558]", _rm(672)),
+                        _tile("[744,1294][1008,1558]", "[744,1294][1008,1558]", _rm(960)))
+
+
+class DumpStrip(M.Phone):
+    """One drag turns the just-attached screen into the scrolled-to-end one."""
+    def __init__(self):
+        self.xml, self.dragged = STRIP_ADDED, []
+
+    def dump(self):
+        return self.xml
+
+    def drag(self, x1, y1, x2, y2, ms):
+        self.dragged.append((x1, y1, x2, y2, ms))
+        self.xml = STRIP_END
+
+
+@pytest.mark.parametrize("want", [4, 5])
+def test_real_strip_dumps_count_four_not_three(want):
+    # Red if: only the "移除附件" on screen are counted (just after attaching only 3 show); or a half-scrolled, narrowed box is used as a position
+    first = M.parse(STRIP_ADDED)
+    assert len(first.attachments) == 3 and [x for x, _ in P._full_buttons(first)] == [288, 576, 864]
+    end = M.parse(STRIP_END)
+    assert len(end.attachments) == 4 and [x for x, _ in P._full_buttons(end)] == [384, 672, 960]
+    ph = DumpStrip()
+    got = P.count_attachments(ph, first, lambda s: None)[0]
+    assert got == 4 and got != want or got == want == 4                        # really one missing (5 wanted), only 4 counted -> refuse to send
+    x1, y1, x2, y2, ms = ph.dragged[0]
+    assert y1 == y2 and 1294 < y1 < 1558 and 0 < x1 - x2 < 288 and ms >= 1000     # on a thumbnail, less than one cell, slow drag
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 10])
+def test_album_of_any_size_is_counted_sent_and_verified(n):
+    # Red if: a strip that doesn't fit counts as a wrong number (N≥4 all refused); after counting to the end "visible != N" refuses again before send
+    ph = PhotoPhone([("reply", ["ok"])], album=_album(n))
+    ctx = Ctx(ph)
+    r = M.chat({"text": "x", "album": ALBUM, "photos": n}, ctx)
+    assert r["photos_sent"] == n and r["photos_seen"] == n and ph.images == {0: n}
+    assert M.verify({"album": ALBUM, "photos": n}, r, ctx)[0]
+    assert (ph.drags > 0) == (n >= 3)                        # no drag needed when it doesn't fill the screen
+
+
+def test_ten_photos_oldest_first_scrolls_back_without_dismissing_picker():
+    # Red if: one swipe back crosses the whole grid -> the picker (bottom sheet) is dragged away and picking image 8 reports "读不到拍摄时间"
+    alb = {f"{i + 1:02d}.jpg": T0 + 7 * i for i in range(10)}     # 01 is the oldest: after picking, scroll all the way up
+    ph = PhotoPhone([("reply", ["ok"])], album=alb)
+    r = M.chat({"text": "x", "album": ALBUM, "photos": 10}, Ctx(ph))
+    assert r["photos_seen"] == 10 and ph.cancelled == 0
+
+
+@pytest.mark.parametrize("n", [2, 3, 4, 10])
+def test_one_attachment_really_missing_is_still_refused_and_cleared(n):
+    # Red if: the criterion is relaxed to "count what shows / ≥1 is enough to send" -> sent with one missing
+    ph = PhotoPhone([("reply", ["ok"])], album=_album(n), drop_on_add=1)
+    with pytest.raises(BeforeEffectError, match=f"数到 {n - 1} 个附件,不是 {n} 个,已移掉"):
+        M.chat({"text": "x", "album": ALBUM, "photos": n}, Ctx(ph))
+    assert ph.sent == [] and ph.attached == []
+
+
+@pytest.mark.parametrize("n", [4, 10])
+def test_swallowed_drag_is_not_taken_as_end_of_strip(n):
+    # Red if: one unmoved drag means the end -> a gesture that occasionally misses counts 4 as 3 and refuses the batch
+    ph = PhotoPhone([("reply", ["ok"])], album=_album(n), eat_drags=1)
+    assert M.chat({"text": "x", "album": ALBUM}, Ctx(ph))["photos_seen"] == n
+
+
+def test_flinging_strip_cannot_be_counted_and_nothing_is_sent():
+    # Red if: displacement beyond the finger movement (inertia / bounce) still accumulates -> wrong count, sent anyway
+    ph = PhotoPhone([("reply", ["ok"])], album=_album(10), fling=40)
+    with pytest.raises(BeforeEffectError, match="数不清有几个附件"):
+        M.chat({"text": "x", "album": ALBUM}, Ctx(ph))
+    assert ph.sent == [] and ph.attached == []
+
+
+def test_quick_reply_chip_over_menu_point_is_scrolled_away_not_tapped():
+    # Red if: gives up when a quick reply at the end of a Muse message covers the "照片" spot (publish retries then go manual); or blind-taps and answers for Alex
+    ph = PhotoPhone([("reply", ["ok"])], album=_album(1), chip_at_menu=True, chip_scrolls=True)
+    r = M.chat({"text": "x", "album": ALBUM}, Ctx(ph))
+    assert r["photos_seen"] == 1 and ph.scrolled_chat and ph.sent == ["x"]
+
+
+@pytest.mark.parametrize("descs,want", [
+    (["图片"], 1), (["图片，1/4", "图片，2/4", "图片，3/4", "图片，4/4"], 4),
+    (["图片，1/10", "图片，2/10", "图片，3/10", "另外6张图片"], 10), (["图片，3/10"], 10),
+    (["Photo, 1 of 2", "Photo, 2 of 2"], 2), (["图片，1/4", "图片，2/10"], 0)])
+def test_bubble_image_total_comes_from_grid_labels(descs, want):
+    # Red if: only the exact "图片" is recognized -> photos_seen=0 for 2+ images, a sent message is recorded unknown and the listing goes manual
+    xml = ("<?xml version='1.0'?><hierarchy>" + _node("hatch-chat-view", kids=_node(
+        "hatch-message-user", kids="".join(_node(desc=d) for d in descs) + _node(text="hi"))) + "</hierarchy>")
+    assert M.parse(xml).msgs[0].images == want
+
+
+@pytest.mark.parametrize("n,lost", [(10, 1), (10, 7), (4, 1), (2, 1)])
+def test_attachment_lost_while_typing_is_caught_before_send(n, lost):
+    # Red if: only what is visible is counted before send -> 10 dropping to 9 / 3 is sent anyway, the missing images noticed after sending
+    ph = PhotoPhone([("reply", ["ok"])], album=_album(n), drop_on_type=lost)
+    with pytest.raises(BeforeEffectError, match=f"附件 {n - lost}/{n},已清空,没发送"):
+        M.chat({"text": "x", "album": ALBUM}, Ctx(ph))
+    assert ph.sent == [] and ph.attached == [] and ph.input == ""
+
+
+@pytest.mark.parametrize("n", [4, 10])
+def test_strip_rewound_by_keyboard_still_counts_and_sends(n):
+    # Red if: the strip is assumed still at the end before send -> wrong count when the keyboard reset it, so 4+ images can never be sent
+    ph = PhotoPhone([("reply", ["ok"])], album=_album(n), rewind_on_type=True)
+    assert M.chat({"text": "x", "album": ALBUM}, Ctx(ph))["photos_seen"] == n
+
+
+def test_extra_attachment_hidden_behind_swallowed_drag_is_refused():
+    # Red if: an unmoved drag with the exact count means the end -> an extra off-screen image (maybe a private photo) is sent along
+    ph = PhotoPhone([("reply", ["ok"])], album=_album(3), extra_on_add=1, eat_drags=1)
+    with pytest.raises(BeforeEffectError, match="数到 4 个附件,不是 3 个"):
+        M.chat({"text": "x", "album": ALBUM}, Ctx(ph))
+    assert ph.sent == [] and ph.attached == []
+
+
+def test_attachment_appearing_while_typing_a_plain_message_blocks_send():
+    # Red if: text-only send doesn't check attachments -> images that got into the input box while typing go to Muse; or gets deleted for the person
+    ph = PhotoPhone([("reply", ["ok"])], album=_album(), add_on_type=1)
+    with pytest.raises(BeforeEffectError, match="附件 1/0"):
+        M.chat({"text": "hello"}, Ctx(ph))
+    assert ph.sent == [] and len(ph.attached) == 1 and ph.input == ""
+
+
+def test_strip_that_never_moves_is_not_counted_as_three():
+    # Red if: two missed gestures mean the end -> the off-screen 4th image is not counted and it is sent as 3
+    ph = PhotoPhone([("reply", ["ok"])], album=_album(3), extra_on_add=1, eat_drags=99)
+    with pytest.raises(BeforeEffectError, match="数不清有几个附件"):
+        M.chat({"text": "x", "album": ALBUM}, Ctx(ph))
+    assert ph.sent == [] and ph.attached == []
+
+
+@pytest.mark.parametrize("at", [1, 3, 5])
+def test_phone_error_during_strip_drag_removes_attachments(at):
+    # Red if: a guard / disconnect error while dragging the strip escapes -> images stay in the input box and the next message is blocked by the leftover gate
+    ph = PhotoPhone([("reply", ["ok"])], album=_album(4), drag_error_at=at)
+    with pytest.raises(BeforeEffectError, match="incoming call.*已移掉"):
+        M.chat({"text": "x", "album": ALBUM}, Ctx(ph))
+    assert ph.sent == [] and ph.attached == []
+
+
+def test_attachment_added_while_typing_behind_the_old_end_is_counted():
+    # Red if: counting before send goes back from where the strip stands -> a 5th appended on the right is missed, sent along when exactly 4 are counted
+    ph = PhotoPhone([("reply", ["ok"])], album=_album(4), add_on_type=1)
+    with pytest.raises(BeforeEffectError, match="附件 5/4"):
+        M.chat({"text": "x", "album": ALBUM}, Ctx(ph))
+    assert ph.sent == [] and ph.attached == [] and ph.input == ""
+
+
+def test_phone_error_after_typing_clears_the_draft_too():
+    # Red if: a phone error while counting after typing removes images but not text -> the draft stays and every later muse.chat hits the draft gate
+    probe = PhotoPhone([("reply", ["ok"])], album=_album(4))
+    M.chat({"text": "x", "album": ALBUM}, Ctx(probe))
+    ph = PhotoPhone([("reply", ["ok"])], album=_album(4), drag_error_at=probe.drags)   # the last drag = after typing
+    with pytest.raises(BeforeEffectError, match="incoming call.*已移掉"):
+        M.chat({"text": "x", "album": ALBUM}, Ctx(ph))
+    assert ph.sent == [] and ph.attached == [] and ph.input == ""
+
+
+def test_phone_error_before_typing_keeps_the_existing_draft():
+    # Red if: a phone error while focusing the input box clears it in passing -> Alex's unsent draft is deleted
+    class Ph(FakePhone):
+        def dump(self):
+            if self.focused:
+                raise RuntimeError("incoming call")
+            return super().dump()
+
+    ph = Ph([("reply", ["ok"])], draft="alex's draft")
+    with pytest.raises(BeforeEffectError, match="incoming call"):
+        M.chat({"text": "hello"}, Ctx(ph))
+    assert ph.input == "alex's draft" and ph.sent == [] and not any("KEYCODE_DEL" in e for e in ph.events)

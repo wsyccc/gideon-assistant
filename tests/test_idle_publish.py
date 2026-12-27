@@ -4,10 +4,12 @@ The DB is the throwaway PG from tests/pgtmp.py; Muse (chat / peek), photo push a
 Expected card / reason fragments are Chinese by design (owner-facing text)."""
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from gideon.adapters import flowgraph as FG
 from gideon.core.executor import BeforeEffectError
 from gideon.dev import backlogdb as BD
 from gideon.idle import draft as D
@@ -16,6 +18,32 @@ from gideon.idle.store import Store
 
 NOW = datetime(2026, 11, 11, 20, 0, tzinfo=timezone.utc)
 LINK = "https://www.facebook.com/marketplace/item/1234567890/"
+
+
+CP: list = []          # in-memory checkpoints shared within one test (one thread per publication, resumed across steps; production uses PG on the NAS)
+
+
+class Fixes:
+    """Fake fix ticket: orders = ticket contents created; setting status to done resumes sending."""
+
+    def __init__(self):
+        self.orders, self.status = [], {}
+
+    def file(self, order):
+        self.orders.append(order)
+        gid = f"bl-{len(self.orders):08x}"
+        self.status[gid] = "open"
+        return gid
+
+
+FIX: list = []
+
+
+@pytest.fixture(autouse=True)
+def checkpoints():
+    CP[:] = [FG.memory_checkpointer()]
+    FIX[:] = [Fixes()]
+    yield CP[0]
 
 
 @pytest.fixture
@@ -42,13 +70,15 @@ class Muse:
     def __init__(self, replies=(), peeks=(), photo_replies=()):
         self.replies, self.peeks, self.photo_replies = list(replies), list(peeks), list(photo_replies)
         self.said, self.peeked, self.photos, self.order = [], [], [], []
+        self.receipts = {}         # fake executor receipts: request_id -> status (after an interrupted photo send the old receipt is read first)
 
     def send_photos(self, text, album, n, rid):
         self.photos.append((rid, album, n, text))
         self.order.append(("photos", rid))
-        if self.photo_replies:
-            return self.photo_replies.pop(0)
-        return "succeeded", {"reply": f"RECEIVED: {n}", "reply_status": "done", "photos_seen": n}, "ok"
+        out = self.photo_replies.pop(0) if self.photo_replies else \
+            ("succeeded", {"reply": f"RECEIVED: {n}", "reply_status": "done", "photos_seen": n}, "ok")
+        self.receipts[rid] = out[0]
+        return out
 
     def chat(self, text, rid):
         self.said.append((rid, text))
@@ -73,7 +103,9 @@ def deps(muse, cards=None, photos=None, now=lambda: NOW, send=None):
         cards.append((key, card))
         return f"om_{len(cards)}"
     return P.Deps(chat=muse.chat, peek=muse.peek, send_card=send_card, now=now, send_photos=muse.send_photos,
-                  push_photos=photos or (lambda it: {"album": f"Gideon-{it['id']}", "files": ["01.jpg"]}))
+                  push_photos=photos or (lambda it: {"album": f"Gideon-{it['id']}", "files": ["01.jpg"]}),
+                  checkpoints=lambda flow: contextlib.nullcontext(CP[0]), receipt=lambda rid: muse.receipts.get(rid),
+                  file_fix=FIX[0].file, fix_status=lambda gid: FIX[0].status[gid])
 
 
 def pub(store, iid):
@@ -94,7 +126,7 @@ def test_approved_card_with_old_pickup_needs_a_new_preview(store):
     row = approved(store, pickup_en="Public-place pickup only.")
     assert "Public-place pickup only." in P.copy_of(row["draft"])["description"]
     reviewing = P.start(store, row)
-    assert reviewing["draft"]["publish"]["stage"] == "manual"
+    assert reviewing["draft"]["publish"]["stage"] == "repair"
     assert "取货句已过期" in reviewing["draft"]["publish"]["reason"]
 
 
@@ -104,7 +136,7 @@ def test_public_copy_rejects_private_deal_pickup(store, field):
     row = approved(store, **{field: "Pickup at 1234 Pine Road, Example City."})
     assert P.copy_problem(P.copy_of(row["draft"]), draft=row["draft"])
     muse = Muse()
-    assert P.step(store, row["id"], deps(muse)) == "manual"
+    assert P.step(store, row["id"], deps(muse)) == "repair"
     assert not muse.said
 
 
@@ -182,8 +214,8 @@ def test_publish_unknown_never_resends(store):
     assert P.step(store, it["id"], deps(m, cards)) == "unknown"
     for _ in range(3):
         assert P.step(store, it["id"], deps(m, cards)) == "unknown"
-    assert len(m.said) == 2 and "结果不明" in text_of(cards[-1][1]) and "pub_listed" in text_of(cards[-1][1])
-    resp, _ = D.handle_action(store, {"idle": it["id"], "act": "pub_listed", "pk": pub(store, it["id"])["key"]}, is_owner=True)
+    assert len(m.said) == 2 and "结果不明" in text_of(cards[-1][1]) and "pub_found" in text_of(cards[-1][1])
+    resp, _ = D.handle_action(store, {"idle": it["id"], "act": "pub_found", "pk": pub(store, it["id"])["key"]}, is_owner=True)
     assert resp["toast"]["type"] == "success" and store.get(it["id"])["status"] == "listed"
 
 
@@ -204,27 +236,29 @@ def test_crash_after_marking_sent_is_unknown_not_resent(store):
     assert P.step(store, it["id"], deps(m2)) == "unknown" and not m2.said
 
 
-def test_publish_failed_retries_with_new_request_id_then_manual(store):
+def test_publish_failed_retries_with_new_request_id_then_repair(store):
     # Fails if: giving up after one failed send / retrying with the same request_id (executor replays the old result) / retrying forever
     it = approved(store)
     m = Muse([("succeeded", "VERDICT: OK", "done")] + [("failed", "", "")] * P.MAX_TRIES)
     cards = []
     stages = [P.step(store, it["id"], deps(m, cards)) for _ in range(P.MAX_TRIES)]
     rids = [r for r, _ in m.said if r.startswith("idle-pb-")]
-    assert stages[:-1] == ["ready"] * (P.MAX_TRIES - 1) and stages[-1] == "manual"
+    assert stages[:-1] == ["ready"] * (P.MAX_TRIES - 1) and stages[-1] == "repair"
     # Publish request not sent: next round resends the photos too (another item's photos may have entered the chat), new request_id each time
     assert len({r for r, *_ in m.photos}) == P.MAX_TRIES
     assert [k for k, _ in m.order[1:]] == ["photos", "chat"] * P.MAX_TRIES
-    assert len(set(rids)) == P.MAX_TRIES and "交你手动发布" in text_of(cards[-1][1])
+    assert len(set(rids)) == P.MAX_TRIES and "我记了修复单" in text_of(cards[-1][1])
 
 
-def test_muse_cannot_falls_back_to_alex_with_reason(store):
+def test_muse_cannot_waits_for_repair_with_reason(store):
     # Fails if: waiting idly when Muse says it can't / no reason given
     it = approved(store)
     m = Muse([("succeeded", "VERDICT: OK", "done"), ("succeeded", "CANNOT: Facebook is not connected", "done")])
     cards = []
-    assert P.step(store, it["id"], deps(m, cards)) == "manual"
-    assert "Facebook is not connected" in text_of(cards[-1][1])
+    assert P.step(store, it["id"], deps(m, cards)) == "repair"
+    assert "Facebook is not connected" in pub(store, it["id"])["reason"] and "Facebook is not connected" in text_of(cards[-1][1])
+    assert FIX[0].orders[-1]["auto"] is False and "手动发布" not in text_of(cards[-1][1])
+    assert "Facebook is not connected" not in str(FIX[0].orders[-1])      # the other side's raw words ⛔ go into an auto-dispatched ticket
 
 
 def test_approval_then_peek_reads_link_and_flags_mismatch(store):
@@ -262,7 +296,7 @@ def test_peek_polling_backs_off_and_times_out_to_unknown(store):
 
 
 # ---------- can't hand to Muse ----------
-def test_no_photos_or_non_ascii_goes_manual_without_bothering_muse(store):
+def test_no_photos_or_non_ascii_waits_for_repair_without_bothering_muse(store):
     # Fails if: Muse asked to publish without photos / Chinese copy given to adb input text
     a = approved(store)
     m = Muse()
@@ -270,10 +304,10 @@ def test_no_photos_or_non_ascii_goes_manual_without_bothering_muse(store):
 
     def none(it):
         raise P.NoPhotos("目录里没有图")
-    assert P.step(store, a["id"], deps(m, cards, photos=none)) == "manual" and not m.said
-    assert "至少要 1 张" in text_of(cards[-1][1])
+    assert P.step(store, a["id"], deps(m, cards, photos=none)) == "repair" and not m.said
+    assert "至少要 1 张" in pub(store, a["id"])["reason"] and "没有可用的图" in text_of(cards[-1][1])
     b = approved(store, title="索尼耳机")
-    assert P.step(store, b["id"], deps(m, cards)) == "manual" and not m.said
+    assert P.step(store, b["id"], deps(m, cards)) == "repair" and not m.said
 
 
 def test_card_send_failure_keeps_notice_and_retries(store):
@@ -461,7 +495,7 @@ def test_phone_busy_is_not_counted_and_round_stops(store):
     for n in range(1, P.MAX_TRIES):                  # real failure: one attempt per round
         assert P.step(store, it["id"], dp) == "photos"
         assert len(calls) == n and pub(store, it["id"])["tries"] == n
-    assert P.step(store, it["id"], dp) == "manual"
+    assert P.step(store, it["id"], dp) == "repair"
 
 
 def test_review_send_failure_tries_once_per_round(store):
@@ -487,14 +521,14 @@ def test_busy_phone_skips_publish_and_peek(store):
     assert P.step(store, it["id"], dp) == "done"
 
 
-def test_no_price_goes_manual_before_reviewing_and_card_renders(store):
-    # Fails if: a priceless draft persisted to reviewing/photos crashes on float(None) while building the card and gets stuck; the manual card doesn't mention the missing price
+def test_no_price_waits_for_repair_before_reviewing(store):
+    # Fails if: a priceless draft persisted to reviewing/photos crashes on float(None) while building the card and gets stuck; the fix ticket doesn't mention the missing price
     it = approved(store, price_cad=None)
     m, cards = Muse(), []
-    assert P.step(store, it["id"], deps(m, cards)) == "manual" and not m.said
+    assert P.step(store, it["id"], deps(m, cards)) == "repair" and not m.said
     row = store.get(it["id"])
-    assert row["status"] == "reviewing" and "没有价格" in text_of(cards[-1][1])
-    assert row["rev"] == it["rev"] + 2               # one write approved -> reviewing/manual + one clearing the sent card; persisting photos first would add another
+    assert row["status"] == "reviewing" and "没有价格" in pub(store, it["id"])["reason"] and len(cards) == 1
+    assert row["rev"] == it["rev"] + 3               # approved -> reviewing/repair + record the fix ticket id + clear the sent card; persisting photos first would add one
 
 
 def test_legacy_stuck_no_price_record_is_rescued(store):
@@ -504,8 +538,8 @@ def test_legacy_stuck_no_price_record_is_rescued(store):
     store.transition(it["id"], "reviewing", expect="approved", draft={**it["draft"], "publish": p})
     m, cards = Muse(), []
     pushed = []
-    assert P.step(store, it["id"], deps(m, cards, photos=lambda i: pushed.append(1))) == "manual"
-    assert not pushed and not m.said and "没有价格" in text_of(cards[-1][1])
+    assert P.step(store, it["id"], deps(m, cards, photos=lambda i: pushed.append(1))) == "repair"
+    assert not pushed and not m.said and "没有价格" in pub(store, it["id"])["reason"]
 
 
 def test_unsent_notice_blocks_progress_until_delivered(store):
@@ -586,9 +620,9 @@ def test_photo_send_failed_retries_new_request_id_once_per_round(store):
     m = Muse([("succeeded", "VERDICT: OK", "done")], photo_replies=[("failed", {}, "附件没读回")] * P.MAX_TRIES)
     cards = []
     stages = [P.step(store, it["id"], deps(m, cards)) for _ in range(P.MAX_TRIES)]
-    assert stages == ["ready"] * (P.MAX_TRIES - 1) + ["manual"]
+    assert stages == ["ready"] * (P.MAX_TRIES - 1) + ["repair"]
     assert len({r for r, *_ in m.photos}) == P.MAX_TRIES and len(m.said) == 1          # publish never requested
-    assert "把图发给 Muse" in pub(store, it["id"])["reason"] and "交你手动发布" in text_of(cards[-1][1])
+    assert "把图发给 Muse" in pub(store, it["id"])["reason"] and "我记了修复单" in text_of(cards[-1][1])
 
 
 def test_photo_send_busy_race_is_not_counted(store):
@@ -613,16 +647,16 @@ def test_photo_send_busy_race_is_not_counted(store):
                                    ("succeeded", {"reply": "RECEIVED: 2", "reply_status": "unmatched", "photos_seen": 2}, "ok"),
                                    ("succeeded", {"reply": "I have not received 2 photos.", "reply_status": "done",
                                                   "photos_seen": 2}, "ok")])
-def test_photo_send_unclear_goes_to_alex_never_resent(store, reply):
+def test_photo_send_unclear_waits_for_repair_never_resent(store, reply):
     # Fails if: unknown photo result / read-back count != pushed count / no read-back still requests publish, or photos are sent again next round (duplicated in the chat)
     it = approved(store)
     m = Muse([("succeeded", "VERDICT: OK", "done")], photo_replies=[reply])
     cards = []
-    assert P.step(store, it["id"], deps(m, cards, photos=two_photos)) == "manual"
+    assert P.step(store, it["id"], deps(m, cards, photos=two_photos)) == "repair"
     for _ in range(3):
-        assert P.step(store, it["id"], deps(m, cards, photos=two_photos)) == "manual"
+        assert P.step(store, it["id"], deps(m, cards, photos=two_photos)) == "repair"
     assert len(m.photos) == 1 and len(m.said) == 1 and store.get(it["id"])["status"] == "reviewing"
-    assert "发图" in pub(store, it["id"])["reason"] and "交你手动发布" in text_of(cards[-1][1])
+    assert "发图" in pub(store, it["id"])["reason"] and "我记了修复单" in text_of(cards[-1][1])
 
 
 def test_busy_phone_skips_photo_send(store):
@@ -636,7 +670,7 @@ def test_busy_phone_skips_photo_send(store):
     assert P.step(store, it["id"], dp) == "done" and len(m.photos) == 1
 
 
-def test_bad_copy_goes_manual_before_sending_photos(store):
+def test_bad_copy_waits_for_repair_before_sending_photos(store):
     # Fails if: photos are sent first although the final copy can't be sent (non-ASCII), leaving orphan images in the chat
     it = approved(store)
     m = Muse([("succeeded", "VERDICT: CHANGES PRICE: 160", "done")])
@@ -645,7 +679,7 @@ def test_bad_copy_goes_manual_before_sending_photos(store):
     p = pub(store, it["id"])
     bad = {**p, "stage": "ready", "final": {**p["orig"], "title": "索尼耳机"}}
     store.transition(it["id"], "reviewing", expect_rev=row["rev"], draft={**row["draft"], "publish": bad})
-    assert P.step(store, it["id"], deps(m)) == "manual" and not m.photos and len(m.said) == 1
+    assert P.step(store, it["id"], deps(m)) == "repair" and not m.photos and len(m.said) == 1
     assert "英文以外" in pub(store, it["id"])["reason"]
 
 
@@ -812,9 +846,10 @@ def test_mismatched_card_is_denied_and_alex_told_why(store):
     it = approved(store)
     m = Muse(list(WAITING_APPROVAL))
     ap, cards = Approver(ok("deny", "价格:审批单「175 CAD」≠ 定稿 C$170")), []
-    assert P.step(store, it["id"], with_approve(m, cards, ap)) == "manual"
-    t = text_of(cards[-1][1])
+    assert P.step(store, it["id"], with_approve(m, cards, ap)) == "repair"
+    t = pub(store, it["id"])["reason"]
     assert "对不上" in t and "175 CAD" in t and "拒绝" in t and pub(store, it["id"])["approve"]["state"] == "denied"
+    assert "发布审批单和定稿对不上" in text_of(cards[-1][1])
 
 
 def test_unrecognized_card_asks_alex_once_with_reason(store):
@@ -878,6 +913,33 @@ def test_crash_mid_click_is_unknown_and_not_clicked_again(store):
     again, cards_b = Approver(ok("allow")), []
     P.step(store, b["id"], with_approve(mb, cards_b, again))
     assert not again.calls and pub(store, b["id"])["approve"]["state"] == "unknown" and "进程中断" in text_of(cards_b[-1][1])
+
+
+def test_retry_after_unclicked_sheet_never_denies(store):
+    # Red if: the last tap failed, the screen may now show another create form, and the retry still treats it as its own (taps deny on mismatch)
+    it = approved(store)
+    ap = Approver(("failed", {}, "adb 断了"), ok("skip", "标题对不上"))
+    cards = []
+    d = with_approve(Muse(WAITING_APPROVAL), cards, ap)
+    for _ in range(2):
+        P.step(store, it["id"], d)
+    assert len(ap.calls) == 2 and "mismatch" not in ap.calls[0][1] and ap.calls[1][1]["mismatch"] == "skip"
+    assert "不一定是这次发布的" in text_of(cards[-1][1]) and "(不一致点拒绝)" not in text_of(cards[-1][1])
+
+
+@pytest.mark.parametrize("answers,steps", [
+    ([("failed", {}, "adb 断了")] * 3, 4),                                      # retries used up
+    ([("failed", {}, "adb 断了"), ("unknown", {}, "点了没读回")], 2),           # outcome unknown after a retry
+])
+def test_allow_card_after_retry_never_tells_to_deny(store, answers, steps):
+    # retried = the screen may show another form: red if the cards on these paths still tell him "(不一致点拒绝)"
+    it = approved(store)
+    ap, cards = Approver(*answers), []
+    d = with_approve(Muse(WAITING_APPROVAL), cards, ap)
+    for _ in range(steps):
+        P.step(store, it["id"], d)
+    t = text_of(cards[-1][1])
+    assert "不一定是这次发布的" in t and "(不一致点拒绝)" not in t
 
 
 def test_sheet_covering_chat_is_still_handled(store):
@@ -997,13 +1059,13 @@ def test_will_submit_after_approval_is_not_in_review(store):
     assert not any("已提交 Facebook 审核" in text_of(c) for _, c in cards)
 
 
-def test_review_rejected_goes_manual_with_plain_reason(store):
-    # Fails if: a rejected FB review keeps being polled until 48 hours / manual handover without the reason
+def test_review_rejected_waits_with_plain_reason(store):
+    # Fails if: a rejected FB review keeps being polled until 48 hours / Elsa's line gives no reason
     clock, m, cards = [NOW], Muse(), []
     it = in_review(store, m, cards, clock)
     clock[0] = NOW + P.REVIEW_GAP + timedelta(minutes=1)
     m.replies.append(("succeeded", "STATUS: REJECTED LINK: REASON: Listing violates commerce policy on electrical items.", "done"))
-    assert P.step(store, it["id"], deps(m, cards, now=lambda: clock[0])) == "manual"
+    assert P.step(store, it["id"], deps(m, cards, now=lambda: clock[0])) == "repair"
     t = text_of(cards[-1][1])
     assert "Facebook 审核没通过" in t and "commerce policy" in t
 
@@ -1013,7 +1075,7 @@ def test_review_rejected_goes_manual_with_plain_reason(store):
                                    ("succeeded", "STATUS: LIVE " + ok_listing().removeprefix("Published. "), "unmatched")])
 def test_status_ask_trouble_keeps_waiting_never_manual(store, reply):
     # Fails if: a failed / unknown status question / Muse saying it can't check goes manual (a late approval would duplicate the listing) or resends; links in unattributable replies are trusted
-    clock, m, cards = [NOW], Muse(), []
+    clock, m, cards = [NOW], Muse(peeks=[{"found": False}]), []   # for an unmatched reply, the next round peeks first and only asks anew if not found
     it = in_review(store, m, cards, clock)
     clock[0] = NOW + P.REVIEW_GAP + timedelta(minutes=1)
     m.replies.append(reply)
@@ -1027,14 +1089,14 @@ def test_status_ask_trouble_keeps_waiting_never_manual(store, reply):
 
 
 def test_review_timeout_goes_unknown_even_if_phone_busy(store):
-    # Fails if: review never passes / phone always held and it waits forever without handing over at 48 hours; or goes manual (possible duplicate)
+    # Fails if: review never passes / phone always held and it waits forever without handing over to Alex at 48 hours; or goes to repair-and-resend (possible duplicate)
     clock, m, cards = [NOW], Muse(), []
     it = in_review(store, m, cards, clock)
     late = P.Deps(**{**deps(m, cards).__dict__, "busy": lambda now: "打卡",
                      "now": lambda: NOW + P.REVIEW_MAX + timedelta(minutes=1)})
     assert P.step(store, it["id"], late) == "unknown" and not status_asks(m)
     t = text_of(cards[-1][1])
-    assert "48 小时" in t and "pub_listed" in t and "Your listings" in t
+    assert "48 小时" in t and "pub_found" in t and "Your listings" in t
 
 
 @pytest.mark.parametrize("reply", ["STATUS: IN_REVIEW LINK: " + LINK + " TITLE: Sony WH-1000XM4 headphones PRICE: 170 PHOTOS: 1",
@@ -1064,13 +1126,15 @@ def test_status_ask_waits_while_other_item_awaits_publish_reply(store):
 
 def test_status_ask_approval_tells_alex_once_never_clicks(store):
     # Fails if: an approval sheet popping up for a mere status check is dropped and polled until timeout without telling the owner; or a card every time
-    clock, m, cards = [NOW], Muse(), []
+    # From the second round peek that reply first: sheet still there -> don't ask anew; after MAX_TRIES looks clear it, ask again in the same round once the gap passed, no second card
+    clock, m, cards = [NOW], Muse(peeks=[{"found": True, "status": "approval", "reply": ""}] * P.MAX_TRIES), []
     it = in_review(store, m, cards, clock)
-    for _ in range(2):
+    for _ in range(1 + P.MAX_TRIES):
         clock[0] += P.REVIEW_GAP + timedelta(minutes=1)
         m.replies.append(("succeeded", "I need your approval to check Marketplace.", "approval"))
         assert P.step(store, it["id"], deps(m, cards, now=lambda: clock[0])) == "in_review"
-    assert len(status_asks(m)) == 2 and len(cards) == 2 and "查审核状态时要批准" in text_of(cards[-1][1])
+    assert len(status_asks(m)) == 2 and len(m.peeked) == P.MAX_TRIES
+    assert len(cards) == 2 and "查审核状态时要批准" in text_of(cards[-1][1])
 
 
 def test_status_live_takes_link_from_link_field_only(store):

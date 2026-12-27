@@ -18,25 +18,33 @@ All rules are in code (design: docs/design/gmail-reply.md):
 - **Failure semantics**: IMAP connect / SMTP login / recipient refused = not sent (BeforeEffectError → failed); any
   exception after hand-off = unknown whether it was sent (raised → executor records unknown, ⛔ no rerun, read Sent
   first).
+- **Image attachments**: `attachments` = the system-stored `<sha256>.<ext>` names (⛔ paths); content checked before sending, sha256 compared one by one on readback.
+  The recipient may be a contact address written in the original mail's body (noreply notices), see `_listed_contact`. Design: docs/design/gmail-compose.md.
 - IMAP is always opened readonly, only SEARCH / FETCH BODY.PEEK; ⛔ never STORE / delete / move.
 Test injection points: `SMTP_FACTORY` / `IMAP_FACTORY` / `load_password` / `SLEEP`.
 BeforeEffectError messages and read_thread / pin_thread reasons are relayed to Alex by Elsa and are Chinese by design.
 """
 from __future__ import annotations
 
+import contextlib
 import email
 import hashlib
 import imaplib
+import os
 import re
 import smtplib
+import tempfile
 import time
+import unicodedata
 from email import policy
 from email.header import decode_header, make_header
 from email.message import EmailMessage
 from email.utils import formatdate, getaddresses, parseaddr, parsedate_to_datetime
+from pathlib import Path
+from urllib.parse import unquote
 
 from .. import payline
-from ..core.executor import BeforeEffectError
+from ..core.executor import BeforeEffectError, ReadbackError
 
 USER = "alex@example.com"
 OWNER_ACTOR = "alex"
@@ -46,7 +54,33 @@ IMAP_HOST, IMAP_PORT = "imap.gmail.com", 993
 SENT = '"[Gmail]/Sent Mail"'
 ALL = '"[Gmail]/All Mail"'
 ADDR_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)+")
+# glued to more address characters in front = only half an address was caught (first!last@ → last@): drop it entirely
+BODY_ADDR_RE = re.compile(r"(?<![A-Za-z0-9._%+\-'!#$&*/=?^`{|}~])[A-Za-z0-9._%+\-']+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)+")
+FOOTER_RE = re.compile(r"(?i)^(unsubscribe|privacy|webmaster|postmaster|abuse|dpo|feedback|newsletter|marketing)[a-z0-9._+\-]*@")
+FILE_LIKE_RE = re.compile(r"\.(png|jpe?g|gif|webp|heic|svg|css|js)$", re.I)
 MSGID_RE = re.compile(r"<[^<>\s\"\\]{3,250}>")
+# sender addresses that take no mail (property / system notices): cannot reply, take the recipient from the contact address in the body
+NOREPLY_RE = re.compile(r"(?i)^([a-z0-9._+\-]*(no[-_.]?reply|do[-_.]?not[-_.]?reply)[a-z0-9._+\-]*|mailer-daemon|postmaster|"
+                        r"notifications?|ownerupdates?|newsletters?|news|marketing)@")
+# an address in a noreply notice body must be the sender's organisation, or be introduced as one to contact; "this mail was sent to x" / "account e-mail x" is the recipient's own data
+CONTACT_CUE_RE = re.compile(r"(?i)\b(contact|e-?mail|reach|report|send|write|forward|submit|reply|direct|enquir|inquir|question)\w*"
+                            r"|联系|发给|发送[至到给]|发至|报给|邮件至|回复|咨询")
+ACCOUNT_CUE_RE = re.compile(r"(?i)(((this|the) (e-?mail|message|notice|newsletter) (was|is|has been) (sent|addressed|intended) (to|for))"
+                            r"|\b(account|log-?in|sign[- ]?in|user ?name)( (e-?mail|id))?( address)?\s*(is\b|:|:)"
+                            r"|\bbilled to|账户|账号|登录邮箱|用户名)[^.!?。\n]{0,30}$")
+# public mail domains: same domain does not mean same organisation, ⛔ use mail written to someone else as reference
+FREE_DOMAINS = {"gmail.com", "googlemail.com", "hotmail.com", "hotmail.ca", "outlook.com", "live.com", "live.ca", "msn.com",
+                "yahoo.com", "yahoo.ca", "ymail.com", "rocketmail.com", "aol.com", "icloud.com", "me.com", "mac.com", "proton.me",
+                "protonmail.com", "gmx.com", "gmx.net", "gmx.ca", "mail.com", "zoho.com", "yandex.com", "fastmail.com", "qq.com",
+                "foxmail.com", "163.com", "126.com", "sina.com", "shaw.ca", "telus.net", "rogers.com", "bell.net", "sympatico.ca"}
+ORG_STYLE_PER, ORG_STYLE_CHARS = 2, 600
+SENTENCE_RE = re.compile(r"[.!?;]\s+|[。！？；]|\n\s*\n")
+NEGATED_RE = re.compile(r"(?i)(\b(do not|don't|never|no longer)\b|请勿|不要|勿发)[^.!?。\n]{0,40}$")
+ATT_RE = re.compile(r"[0-9a-f]{64}\.(jpg|png|gif|webp|heic)")     # images: gmail.send_reply carries images only
+FILE_ATT_RE = re.compile(r"[0-9a-f]{64}(-[0-9a-f]{8})?\.[a-z0-9]{1,8}")   # any file: gmail.send; files with an original name get a digest of that name appended
+MAX_ATTACH, MAX_ATTACH_BYTES = 10, 20_000_000     # Gmail caps a whole mail at 25MB; leave room before base64
+ATTACH_KEEP_SEC = 90 * 86400     # send-confirm cards do not expire: images must outlive the card; tapping after cleanup = failed and says so, ⛔ send with images missing
+ATT_SUBTYPE = {"jpg": "jpeg", "png": "png", "gif": "gif", "webp": "webp", "heic": "heic"}
 MAX_BODY, MAX_SUBJECT = 1500, 200     # the body limit must let the Feishu text echo (bot.MAX_ECHO) show the whole draft; locked by a test
 READBACK_TRIES, READBACK_WAIT = 6, 5.0
 LATEST_SCAN = 100                # how many FROM substring hits to verify, newest first
@@ -63,6 +97,166 @@ def load_password() -> str:
         return SS.load_store().get_value(SECRET)
     except SS.SecretError as e:
         raise BeforeEffectError(f"读不到秘密 {SECRET}:{e}") from None
+
+
+# ---------------------------------------------------------------- image attachments: content is pinned by the sha256 in the file name
+
+def attach_dir() -> Path:
+    base = os.environ.get("GIDEON_STATE_DIR") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "gideon")
+    p = Path(base) / "mail_attach"
+    p.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return p
+
+
+def _image_ext(data: bytes) -> str:
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:4] == b"GIF8":
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data[4:8] == b"ftyp" and data[8:12] in (b"heic", b"heix", b"mif1", b"msf1"):
+        return "heic"
+    return ""
+
+
+def save_attachment(data: bytes) -> str:
+    """Write image bytes to disk → attachment name `<sha256>.<ext>` (send params accept only this name, ⛔ paths); not an image → ValueError."""
+    ext = _image_ext(data)
+    if not ext:
+        raise ValueError("不是认得的图片格式")
+    return _store(data, ext)
+
+
+def save_file(data: bytes, filename: str = "") -> str:
+    """Write any file's bytes to disk (gmail.send attachments) → `<sha256>.<ext>`; the original name is recorded in `<name>.name` (used when sending).
+    Content recognised as an image is treated as one (extension follows content); empty file → ValueError."""
+    if not data:
+        raise ValueError("文件是空的")
+    base = re.sub(r"[\x00-\x1f/\\]+", "_", str(filename or "")).strip(" .")[-120:]
+    ext = _image_ext(data) or (base.rsplit(".", 1)[-1].lower() if "." in base else "")
+    ok = re.fullmatch(r"[a-z0-9]{1,8}", ext) and ext != "name"          # .name is the suffix of the original-name record
+    # same content, different original names are stored separately: ⛔ a later upload renaming an attachment in an older draft
+    name = _store(data, ext if ok else "bin", "-" + hashlib.sha256(base.encode()).hexdigest()[:8] if base else "")
+    if base:                                  # atomic swap: ⛔ a pending card being sent must not read an empty name
+        fd, tmp = tempfile.mkstemp(suffix=".tmp", dir=attach_dir())
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(base)
+        os.replace(tmp, attach_dir() / f"{name}.name")
+    return name
+
+
+def original_name(name: str) -> str:
+    """The original file name recorded when the attachment was stored ("" = none)."""
+    try:
+        return (attach_dir() / f"{name}.name").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _store(data: bytes, ext: str, tag: str = "") -> str:
+    name = f"{hashlib.sha256(data).hexdigest()}{tag}.{ext}"
+    path = attach_dir() / name
+    fd, tmp = tempfile.mkstemp(suffix=".tmp", dir=path.parent)     # each writer has its own temp file: concurrent saves of one image ⛔ publish a partial one
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+    _prune_attachments(path.parent)
+    return name
+
+
+def _prune_attachments(folder: Path) -> None:
+    """Delete expired attachments (failed / cancelled drafts must not pile up). A failed delete does not affect this save."""
+    old = time.time() - ATTACH_KEEP_SEC
+    for f in folder.iterdir():
+        with contextlib.suppress(OSError):
+            stem = f.name.removesuffix(".name")
+            if (FILE_ATT_RE.fullmatch(stem) or f.suffix == ".tmp") and f.stat().st_mtime < old:
+                f.unlink()
+
+
+def digest_of(name: str) -> str:
+    """The content sha256 pinned in the attachment name."""
+    return name.split(".")[0].split("-")[0]
+
+
+def attachment_names(v, pattern: re.Pattern = ATT_RE) -> list[str]:
+    names = list(dict.fromkeys(x for x in str(v or "").split(",") if x))
+    if len(names) > MAX_ATTACH:
+        raise BeforeEffectError(f"附件最多 {MAX_ATTACH} 个")
+    if any(not pattern.fullmatch(n) for n in names):
+        raise BeforeEffectError("attachments 只能是系统存下来的附件名")
+    return names
+
+
+def _load_attachments(names: list[str]) -> list[tuple[str, bytes]]:
+    out, total = [], 0
+    with contextlib.suppress(OSError):                    # size check first (unreadable ones are reported one by one below)
+        total = sum((attach_dir() / n).stat().st_size for n in names)
+    if total > MAX_ATTACH_BYTES:
+        raise BeforeEffectError(f"附件合计超过 {MAX_ATTACH_BYTES // 1_000_000}MB,少带几张")
+    for n in names:
+        try:
+            data = (attach_dir() / n).read_bytes()
+        except OSError:
+            raise BeforeEffectError(f"附件 {n[:12]}… 读不到(可能清掉了),请重新发一次") from None
+        if hashlib.sha256(data).hexdigest() != digest_of(n):
+            raise BeforeEffectError(f"附件 {n[:12]}… 内容和登记的对不上")
+        out.append((n, data))
+    return out
+
+
+def _full(c, uid: int) -> bytes:
+    typ, data = c.uid("FETCH", str(uid), "(BODY.PEEK[])")
+    if typ != "OK":
+        raise imaplib.IMAP4.error(f"FETCH {uid} body failed")
+    return next((d[1] for d in data if isinstance(d, tuple) and len(d) > 1), b"")
+
+
+def body_addresses(c, uid: int, sender: str = "") -> list[str]:
+    """Addresses written in this mail's body (in order, deduplicated; ones in quoted older mail don't count); too large / unreadable body → [].
+    With sender (looking for a contact address in a noreply notice) keep only contact-like ones: same organisation, or introduced as one to contact."""
+    size = _fetch_attr(c, uid, "RFC822.SIZE")
+    if size and int(size) > MAX_FETCH_BYTES:
+        return []
+    raw = _full(c, uid)
+    out: list[str] = []
+    for text in _contact_texts(raw) if raw else []:
+        for m in BODY_ADDR_RE.finditer(text):
+            # take the whole local part: o'connor@ cut to connor@, équipe@ cut to quipe@ = addresses the body never listed
+            if _glued(text, m.start() - 1) or _glued(text, m.end()):
+                continue
+            a = m.group(0).lstrip("'").lower()
+            # addresses the send gate rejects are no candidates; header@2x.png is an image file name; footer unsubscribe / privacy mailboxes are not contacts
+            if not ADDR_RE.fullmatch(a) or FILE_LIKE_RE.search(a) or FOOTER_RE.match(a):
+                continue
+            if not sender or _is_contact(a, sender, text[max(0, m.start() - 120):m.start()]):
+                out.append(a)
+    return list(dict.fromkeys(out))
+
+
+def _glued(text: str, i: int) -> bool:
+    """Is position i an accented / Greek / Cyrillic letter (address caught partially); Chinese right next to an address is normal and doesn't count."""
+    if not 0 <= i < len(text) or text[i].isascii():
+        return False
+    return unicodedata.category(text[i])[0] == "M" or unicodedata.name(text[i], "").startswith(("LATIN", "GREEK", "CYRILLIC"))
+
+
+def _same_org(a: str, b: str) -> bool:
+    x, y = a.rsplit("@", 1)[-1], b.rsplit("@", 1)[-1]
+    if x in FREE_DOMAINS or y in FREE_DOMAINS:       # public mail: same domain is not the same organisation
+        return False
+    return x == y or x.endswith("." + y) or y.endswith("." + x)
+
+
+def _is_contact(addr: str, sender: str, before: str) -> bool:
+    before = SENTENCE_RE.split(before)[-1]       # a contact cue only covers its own sentence
+    if ACCOUNT_CUE_RE.search(before) or NEGATED_RE.search(before):
+        return False
+    return _same_org(addr, sender) or bool(CONTACT_CUE_RE.search(before))
 
 
 def message_id_for(request_id: str) -> str:
@@ -237,12 +431,21 @@ def _resolve_thread(c, to: str, irt: str, subject: str) -> dict | None:
         if not uids:
             raise BeforeEffectError(f"没找到要回复的原邮件 {irt}")
         h = _headers(c, uids[-1])
-        if to not in h["people"]:
+        if to not in h["people"] and not _listed_contact(c, uids[-1], h, to):
             raise BeforeEffectError(f"收件人 {to} 不在原邮件线程里(原邮件来自 {h['from'] or '?'})")
         return h
     if subject:
         return None
     return _latest_from(c, to)
+
+
+def _listed_contact(c, uid: int, h: dict, to: str) -> bool:
+    """The recipient is not in the original headers but the body says to write to it (property notice "please send to the manager at …"): accepted only when the sender address takes no mail,
+    or the body address shares the sender's domain; the address must equal one in the body exactly."""
+    sender = h["from"]
+    if not sender or not (NOREPLY_RE.match(sender) or sender.split("@")[1] == to.split("@")[1]):
+        return False
+    return to in body_addresses(c, uid, sender)
 
 
 def _latest_from(c, to: str, before: float | None = None) -> dict | None:
@@ -290,7 +493,8 @@ def pin_thread(args: dict) -> tuple[dict | None, str]:
     return {**args, "in_reply_to": orig["message_id"], "subject": subject or reply_subject(orig["subject"])}, ""
 
 
-def build_message(*, to: str, body: str, subject: str, orig: dict | None, msgid: str) -> EmailMessage:
+def build_message(*, to: str, body: str, subject: str, orig: dict | None, msgid: str,
+                  files: list[tuple[str, bytes]] | None = None) -> EmailMessage:
     m = EmailMessage(policy=policy.SMTP)
     m["From"] = USER
     m["To"] = to
@@ -304,6 +508,9 @@ def build_message(*, to: str, body: str, subject: str, orig: dict | None, msgid:
     m["Date"] = formatdate(localtime=True)
     m["Message-ID"] = msgid
     m.set_content(body)
+    for i, (name, data) in enumerate(files or (), 1):
+        ext = name.rsplit(".", 1)[1]
+        m.add_attachment(data, maintype="image", subtype=ATT_SUBTYPE[ext], filename=f"photo-{i}.{ext}")
     return m
 
 
@@ -311,6 +518,7 @@ def send_reply(params: dict, ctx) -> dict:
     if ctx.actor != OWNER_ACTOR:
         raise BeforeEffectError("Gmail 回信只能由 Alex 确认后发(这次不是 Alex,没发)")
     to, body, subject, irt = _check_params(params)
+    names = attachment_names(params.get("attachments"))
     pw = load_password()
     msgid = message_id_for(ctx.request_id)
     c = _imap(pw)
@@ -324,12 +532,14 @@ def send_reply(params: dict, ctx) -> dict:
             raise BeforeEffectError(f"读原邮件 / Sent 失败:{type(e).__name__}") from None
     finally:
         _logout(c)
+    files = [] if already else _load_attachments(names)      # already sent last time: still acknowledged even if the attachments were cleaned up
     try:
-        msg = build_message(to=to, body=body, subject=subject, orig=orig, msgid=msgid)
+        msg = build_message(to=to, body=body, subject=subject, orig=orig, msgid=msgid, files=files)
     except (ValueError, TypeError) as e:
         raise BeforeEffectError(f"拼邮件失败:{e}") from None
     out = {"to": to, "subject": str(msg["Subject"]), "message_id": msgid,
-           "in_reply_to": orig["message_id"] if orig else "", "thread": bool(orig)}
+           "in_reply_to": orig["message_id"] if orig else "", "thread": bool(orig),
+           **({"attachments": len(names)} if names else {})}
     if already:                                    # it was actually sent last time (receipt lost): do not send again
         return {**out, "already_sent": True}
     try:
@@ -356,7 +566,9 @@ def send_reply(params: dict, ctx) -> dict:
 
 
 def verify_reply(params: dict, result: dict, ctx) -> tuple[bool, dict]:
-    """Read-back: Sent has this Message-ID with a matching recipient (Gmail's Sent lags a few seconds; poll a few times)."""
+    """Read-back: Sent has this Message-ID with a matching recipient (Gmail's Sent lags a few seconds; poll a few times).
+    Password / IMAP errors propagate; still not in Sent after several tries → ReadbackError: the executor write graph re-reads with backoff;
+    ⛔ never conclude "not sent" — SMTP accepted it, Sent is just slow."""
     msgid = str(result.get("message_id") or "")
     if not MSGID_RE.fullmatch(msgid):
         return False, {"error": "结果里没有 Message-ID"}
@@ -367,12 +579,26 @@ def verify_reply(params: dict, result: dict, ctx) -> tuple[bool, dict]:
             if uids:
                 h = _headers(c, uids[-1])
                 ok = result.get("to") in h["people"]
-                return ok, {"sent_uid": uids[-1], "message_id": h["message_id"] or msgid, "subject": h["subject"], "to_ok": ok}
+                seen = {"sent_uid": uids[-1], "message_id": h["message_id"] or msgid, "subject": h["subject"], "to_ok": ok}
+                want = sorted(n.split(".")[0] for n in attachment_names(params.get("attachments")))
+                if want:                                   # check attachments by content one by one: the mail in Sent really carries these
+                    got = _sent_digests(c, uids[-1])
+                    seen.update(attachments=len(got), attachments_ok=got == want)
+                    ok = ok and got == want
+                return ok, seen
             if i < READBACK_TRIES - 1:
                 SLEEP(READBACK_WAIT)
-        return False, {"error": f"Sent 里没读到 {msgid}"}
+        raise ReadbackError(f"Sent 里没读到 {msgid}(Gmail 落 Sent 可能还没到,稍后再读)")
     finally:
         _logout(c)
+
+
+def _sent_digests(c, uid: int) -> list[str]:
+    raw = _full(c, uid)
+    if not raw:                                  # no body returned ≠ no attachments: read again later
+        raise ReadbackError("Sent 里那封正文没读到,附件稍后再核")
+    msg = email.message_from_bytes(raw, policy=policy.default)
+    return sorted(hashlib.sha256(p.get_payload(decode=True) or b"").hexdigest() for p in msg.iter_attachments())
 
 
 # ---------------------------------------------------------------- read-only: thread + Alex's past replies
@@ -407,21 +633,67 @@ def strip_quoted(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
+def _drop_blockquotes(html: str) -> str:
+    """Remove quoted older mail blocks from HTML (nesting counted by depth, one pass)."""
+    depth, out = 0, []
+    for part in re.split(r"(?i)(</?blockquote\b[^>]*>)", html):
+        low = part[:12].lower()
+        if low.startswith("<blockquote"):
+            depth += 1
+        elif low.startswith("</blockquote"):
+            depth = max(0, depth - 1)
+        elif not depth:
+            out.append(part)
+    return " ".join(out)
+
+
+# mail-client containers quoting older mail (the only marker when there is no blockquote or separator line); forwarded mail is not a quote
+QUOTE_BOX_RE = re.compile(r"(?i)<div\b[^>]*(class=[\"'][^\"']*(gmail_quote|yahoo_quoted)|id=[\"'](divRplyFwdMsg|appendonsend))[^>]*>")
+MAILTO_RE = re.compile(r"(?is)<a\b[^>]*?href\s*=\s*[\"']\s*mailto:([^\"'?>]+)[^>]*>(.*?)</a>")
+
+
+def _html_text(t: str) -> str:
+    import html as _h
+    t = _drop_blockquotes(t)
+    t = _h.unescape(TAG_RE.sub(" ", re.sub(r"(?i)<br\s*/?>|</p>|</div>", "\n", t)))
+    return re.sub(r"[ \t]+", " ", t)
+
+
+def _part_text(part) -> str | None:
+    try:
+        return str(part.get_content())
+    except (LookupError, ValueError, KeyError):
+        return None
+
+
 def _text_of(raw: bytes) -> str | None:
     """Body text; unparsable → None (callers treat it as "source not read")."""
     m = email.message_from_bytes(raw, policy=policy.default)
     part = m.get_body(preferencelist=("plain", "html"))
     if part is None:                                   # no text part (attachments only) = body not read, ⛔ not an empty mail
         return None
-    try:
-        t = str(part.get_content())
-    except (LookupError, ValueError, KeyError):
-        return None
-    if part.get_content_type() == "text/html":
-        import html as _h
-        t = _h.unescape(TAG_RE.sub(" ", re.sub(r"(?i)<br\s*/?>|</p>|</div>", "\n", t)))
-        t = re.sub(r"[ \t]+", " ", t)
-    return t
+    t = _part_text(part)
+    if t is None or part.get_content_type() != "text/html":
+        return t
+    return _html_text(t)
+
+
+def _contact_texts(raw: bytes) -> list[str]:
+    """Body used to find contact addresses: both plain text and HTML (the address may only be in a mailto link), quoted older mail removed."""
+    m = email.message_from_bytes(raw, policy=policy.default)
+    out = []
+    for kind in ("plain", "html"):
+        part = m.get_body(preferencelist=(kind,))
+        t = _part_text(part) if part is not None else None
+        if t is None:
+            continue
+        if part.get_content_type() == "text/html":
+            box = QUOTE_BOX_RE.search(t)
+            if box and "forwarded message" not in t[box.start():box.start() + 600].lower():
+                t = t[:box.start()]
+            t = _html_text(MAILTO_RE.sub(lambda x: f"{x.group(2)} {unquote(x.group(1))} ", t))
+        out.append(strip_quoted(t))
+    return out
 
 
 def _message(c, uid: int, chars: int = THREAD_CHARS) -> dict:
@@ -454,7 +726,8 @@ def _style(c, who: str, skip: set[str]) -> list[dict]:
     """Alex's latest mails to `who` in Sent (each recipient verified by full address: IMAP TO is a substring match), excluding ones already listed in the thread."""
     _select(c, SENT)
     out = []
-    for u in reversed(_search(c, "TO", f'"{who}"')[-STYLE_SCAN:]):
+    hits = sorted(set(_search(c, "TO", f'"{who}"')) | set(_search(c, "CC", f'"{who}"')))
+    for u in reversed(hits[-STYLE_SCAN:]):
         h = _headers(c, u)
         if who not in h["people"] or h["message_id"] in skip:
             continue
@@ -463,6 +736,25 @@ def _style(c, who: str, skip: set[str]) -> list[dict]:
             out.append({"date": m["date"], "subject": m["subject"], "text": m["text"]})
         if len(out) >= STYLE_MAX:
             break
+    return out
+
+
+def _org_style(c, anchor: int, contact: str) -> list[dict]:
+    """Never wrote to the contact named in the notice: use Alex's mail to the same organisation — tone, plus facts Alex stated such as the unit number.
+    Same organisation only when "the organisation's own no-mail notice body says to write to someone on the same domain" (one mail domain is not one company: the public-domain list is incomplete)."""
+    domain = contact.rsplit("@", 1)[-1]
+    _select(c, ALL)
+    sender = _headers(c, anchor)["from"]
+    if domain in FREE_DOMAINS or not NOREPLY_RE.match(sender) or not sender.endswith("@" + domain) \
+            or contact not in body_addresses(c, anchor, sender):
+        return []
+    _select(c, SENT)
+    out: list[dict] = []
+    for uid in reversed(_search(c, "TO", f'"@{domain}"')[-ORG_STYLE_PER * 3:]):
+        if len(out) < ORG_STYLE_PER and any(p.endswith("@" + domain) for p in _headers(c, uid)["people"]):
+            m = _message(c, uid)
+            if m["read"] and m["text"]:
+                out.append({"date": m["date"], "subject": m["subject"], "text": m["text"][:ORG_STYLE_CHARS]})
     return out
 
 
@@ -476,6 +768,7 @@ def read_thread(params: dict, ctx) -> dict:
     mid = str(params.get("message_id") or "").strip()
     addr = _addr(str(params.get("address") or ""))
     before = float(params["before"]) if str(params.get("before") or "").isdigit() else None
+    contact = _addr(str(params.get("contact") or ""))        # writing to the contact in the notice body: take tone from old mail to them
     if mid and not MSGID_RE.fullmatch(mid):
         raise BeforeEffectError("message_id 不是 Message-ID(形如 <xxx@yyy>)")
     if not mid and not addr:
@@ -514,8 +807,15 @@ def read_thread(params: dict, ctx) -> dict:
                 full = _message(c, target["uid"], TARGET_CHARS)
                 msgs = [full if m is target else m for m in msgs]
                 target = full
+            if msgs[-1]["alex"] and msgs[-1]["cut"]:    # replying under their own sent mail: also read it in full with the large limit
+                _select(c, ALL)
+                msgs[-1] = _message(c, anchor, TARGET_CHARS)
             who = addr or (target["from"] if target else "") or next((p for p in msgs[-1]["people"] if p != USER), "")
-            style = _style(c, who, {m["message_id"] for m in msgs + later}) if who else []
+            seen = {m["message_id"] for m in msgs + later}
+            if contact:
+                style = _style(c, contact, seen) or _org_style(c, anchor, contact)
+            else:
+                style = _style(c, who, seen) if who else []
         except BeforeEffectError:
             raise
         except (imaplib.IMAP4.error, imaplib.IMAP4.abort, OSError) as e:

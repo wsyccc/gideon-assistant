@@ -32,15 +32,7 @@ Design boundaries set by the owner are noted per source.
   the day and alert; never auto-solve captchas.
 - Owner action: register the secondary account and log in once on that machine.
 
-## WeChat groups (main account - must never be banned)
+## Chat groups
 
-- **Primary path is a tablet backup** (`docs/design/deals-wechat-ipad.md`): a tablet signed in to the main account stays
-  plugged into a local machine; every 3 hours the server has it take an incremental local backup -> reads WeChat's plaintext
-  SQLite from the backup (compressed columns decoded with MsgDict) -> new messages from 3 groups are redacted, chunked and
-  stored in `deals_raw`. No jailbreak, WeChat itself untouched. The desktop route below is retired.
-- Former decision: desktop client on a local machine, read via the macOS **accessibility tree, read-only**, OCR fallback;
-  never send / inject / use protocol accounts (wechaty padlocal etc. have ban reports) / decrypt the local DB (needs SIP off;
-  keys unavailable on recent versions). Low frequency (visible messages every 30-60 minutes).
-- Groups: three deals-focused community groups.
-- Zero-touch fallback considered: WeChat notification previews from the macOS Notification Center DB (unmuted groups only,
-  truncated). The read-only helper and its guardrails are in `docs/design/deals-wechat.md`.
+- Reading chat groups is not part of this public version; a group source would store pseudonymised, chunked text in
+  `deals_raw` like the other sources and never send anything.

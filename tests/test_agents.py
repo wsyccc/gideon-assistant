@@ -18,8 +18,9 @@ import pytest
 from gideon.agents import codex as CX
 from gideon.agents import claude as CL
 from gideon.agents import creds as CR
+from gideon.agents import poolclient as PC
 from gideon.agents import runner as AR
-from gideon.agents.cooldown import Cooldowns
+from tests.poolcodexfake import FakeCodexPool
 
 TASK = dict(name="t", prompt="assess this", expect="json", required_keys=("verdict",))
 NOW = 1_800_000_000.0
@@ -41,9 +42,18 @@ def ok(name, text):
 
 # ---------------------------------------------------------------- order and fallback
 
-def test_chain_order_is_qwen_codex_claude():
-    # Fails if: someone changed the order (local Qwen first, then Codex, then Claude)
-    assert AR.CHAIN == ("qwen", "codex", "claude")
+def test_chain_order_is_qwen_codex_agy_claude():
+    # Red if: someone changes the order (local Qwen, then Codex, then agy, Claude last) / the review chain or cloud fallback chain
+    # diverges from the main chain (chains are defined only in runner, bl-091a6af9) / claude isn't ahead of agy before month end, or the order isn't restored after
+    from gideon.agents import enginepref as EP
+    end = EP.claude_first_until()
+    assert AR.CHAIN == ("qwen", "codex", "agy", "claude")
+    assert AR.REVIEW_CHAIN == ("codex", "agy", "claude") == AR.CLOUD_CHAIN
+    assert AR.active_chain(AR.CHAIN, end - 60) == ("qwen", "codex", "claude", "agy")
+    assert AR.active_chain(AR.CHAIN, end + 60) == AR.CHAIN
+    assert AR.active_chain(AR.REVIEW_CHAIN, end - 60) == ("codex", "claude", "agy")
+    from gideon.agents import consult as CS, high as H
+    assert CS.CONSULT_CHAIN is AR.CLOUD_CHAIN and H.REVIEW_CHAIN is AR.REVIEW_CHAIN and H.DRAFT_CHAIN is AR.CHAIN
 
 
 def test_first_good_backend_wins_and_later_not_called():
@@ -58,15 +68,16 @@ def test_first_good_backend_wins_and_later_not_called():
 def test_invalid_output_falls_through_to_next():
     q = FakeBackend("qwen", ok("qwen", "looks fine to me"))                    # no required JSON
     c = FakeBackend("codex", AR.Attempt("codex", "rate_limited", "rate limited"))
+    ag = FakeBackend("agy", AR.Attempt("agy", "rate_limited", "pool Wait"))
     cl = FakeBackend("claude", ok("claude", '```json\n{"verdict": "real"}\n```'))
-    r = AR.run_agent(AR.AgentTask(**TASK), {"qwen": q, "codex": c, "claude": cl})
-    assert r.backend == "claude" and r.summary() == "qwen:invalid_output → codex:rate_limited → claude:ok"
+    r = AR.run_agent(AR.AgentTask(**TASK), {"qwen": q, "codex": c, "agy": ag, "claude": cl})
+    assert r.backend == "claude" and r.summary() == "qwen:invalid_output → codex:rate_limited → agy:rate_limited → claude:ok"
 
 
 def test_all_fail_is_not_ok():
     bs = {n: FakeBackend(n, AR.Attempt(n, "failed", "x")) for n in AR.CHAIN}
     r = AR.run_agent(AR.AgentTask(**TASK), bs)
-    assert not r.ok and len(r.attempts) == 3
+    assert not r.ok and len(r.attempts) == len(AR.CHAIN)
 
 
 def test_default_cwd_is_under_state_dir_not_tmp():
@@ -102,105 +113,28 @@ def test_qwen_unavailable_without_gateway_config(tmp_path, monkeypatch):
     assert att.status == "unavailable"
 
 
-# ---------------------------------------------------------------- credential source of truth (read-only)
-
-def store_json(claude=None, codex=None) -> str:
-    claude = claude if claude is not None else {"claude_all": TOK_A, "claude": TOK_B}
-    codex = codex if codex is not None else {"codex": ("acc-1", NOW + 8 * 86400),
-                                             "codex_a": ("acc-2", NOW + 8 * 86400)}
-    return json.dumps({
-        "claude": [{"account": a, "token": t, "fingerprint": CR.fingerprint(t), "check_state": "ok", "rev": 1}
-                   for a, t in claude.items()],
-        "codex": [{"account": a, "id_token": "id-" + a, "access_token": tok, "account_id": "aid-" + a,
-                   "last_refresh": "2026-10-17T00:00:00.000Z", "refresh_state": "ok", "rev": 2, "access_exp": exp}
-                  for a, (tok, exp) in codex.items()]})
-
-
-class FakeStore:
-    """Fake psql: records argv and stdin; can be switched to "unreachable"."""
-
-    def __init__(self, payload=None):
-        self.payload, self.calls, self.down = payload or store_json(), [], False
-
-    def __call__(self, argv, **kw):
-        self.calls.append((argv, kw.get("input", "")))
-        if self.down:
-            return subprocess.CompletedProcess(argv, 2, "", "psql: error: connection to server failed")
-        return subprocess.CompletedProcess(argv, 0, self.payload + "\n", "")
-
-
-def test_sql_is_read_only_and_never_selects_refresh_token():
-    # Fails if: anything writes to the source, or the client reads codex's refresh token (that would race dev-harness's refresher and burn tokens)
-    s = CR.SQL.upper()
-    assert "BEGIN READ ONLY" in s and "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY" in s
-    for verb in ("INSERT", "UPDATE", "DELETE", "ALTER", "DROP", "CREATE", "GRANT", "TRUNCATE"):
-        assert verb not in s
-    assert "REFRESH_TOKEN" not in s and "refresh_token" not in CR.CODEX_COLS
-
-
-def test_psql_secrets_never_in_argv_and_mac_goes_via_server(tmp_path):
-    run = FakeStore()
-    c = CR.Creds(run=run, path=tmp_path / "c.json", now=lambda: NOW, host="mac")
-    c.get()
-    argv, stdin = run.calls[0]
-    assert argv[0] == "ssh" and "server-remote" in argv and "dev_harness_token" in argv[-1]
-    assert not any(TOK_A in a or "acc-1" in a for a in argv) and "SELECT" in stdin
-
-
-def test_server_runs_psql_directly(tmp_path, monkeypatch):
-    (tmp_path / "psql").write_text("")
-    monkeypatch.setenv("GIDEON_PSQL_BIN", str(tmp_path / "psql"))
-    argv = CR.psql_argv("server")
-    assert argv[0] == str(tmp_path / "psql") and argv[argv.index("-U") + 1] == "dev_harness_token" and "-w" in argv
-
-
-def test_cache_is_0600_and_reused_within_ttl(tmp_path):
-    run, now = FakeStore(), [NOW]
-    c = CR.Creds(run=run, path=tmp_path / "agents" / "c.json", now=lambda: now[0], host="mac")
-    d = c.get()
-    assert d["claude"]["claude_all"]["token"] == TOK_A and "refresh_token" not in json.dumps(d)
-    assert stat.S_IMODE((tmp_path / "agents" / "c.json").stat().st_mode) == 0o600
-    c.get()
-    assert len(run.calls) == 1                                  # no refetch within 1 hour
-    now[0] += CR.CACHE_TTL_S + 1
-    c.get()
-    assert len(run.calls) == 2
-
-
-def test_unreachable_store_falls_back_to_copy_with_note(tmp_path):
-    run, now = FakeStore(), [NOW]
-    c = CR.Creds(run=run, path=tmp_path / "c.json", now=lambda: now[0], host="mac")
-    c.get()
-    run.down, now[0] = True, NOW + CR.CACHE_TTL_S + 1
-    d = c.get()
-    assert d["claude"]["claude_all"]["token"] == TOK_A and "NAS query failed" in c.note
-    c2 = CR.Creds(run=run, path=tmp_path / "none.json", now=lambda: NOW, host="mac")
-    assert c2.get()["claude"] == {} and "no local copy" in c2.note
-
-
-def test_parse_drops_rows_with_bad_fingerprint_or_shape():
-    raw = json.loads(store_json())
-    raw["claude"][0]["fingerprint"] = "0" * 16                    # fingerprint mismatch
-    raw["claude"][1]["token"] = "two words"                      # whitespace in the middle
-    d = CR.parse(json.dumps(raw))
-    assert d["claude"] == {} and set(d["codex"]) == {"codex", "codex_a"}
-
+# ---------------------------------------------------------------- credentials: only in the pool (bl-39215d2d)
 
 def test_error_text_is_scrubbed():
+    # Red if: JWTs, sk-ant- tokens or rt. refresh tokens in errors / logs aren't masked
     jwt = "eyJ" "hbGciOiJIUzI1NiJ9.eyJ" "zdWIiOiIxMjM0NTY3ODkwIn0.abcdefgh"
     assert jwt not in CR.scrub(f"boom {jwt}")
     assert "SECRETSECRET" not in CR.scrub("sk-" "ant-oat01-SECRETSECRET")
+    assert "rt.abcdefghijklmnopqrstuv" not in CR.scrub("refresh rt.abcdefghijklmnopqrstuv")
+    for key in ("sk-" "proj-ABCDEFGHIJKLMNOPQRSTUVWX1234", "sk-" "ABCDEFGHIJKLMNOPQRSTUVWX1234"):     # OpenAI paid key
+        assert key not in CR.scrub(f"401 bad key {key}")
+    assert CR.fingerprint("x") == CR.fingerprint("x") != CR.fingerprint("y") and CR.fingerprint("") == ""
+
+
+def test_gideon_no_longer_holds_credentials_itself():
+    # Red if (bl-39215d2d acceptance): creds.py grows DB token fetching / a local credentials.json cache again, or codex generates managed_auth / auth.json files
+    assert not hasattr(CR, "Creds") and not hasattr(CR, "SQL") and not hasattr(CX, "managed_auth")
+    once = Path(CX.__file__).read_text(encoding="utf-8").split("def _once")[1].split("    def run")[0]
+    assert once.count("write_private(") == 1 and "config.toml" in once and "json.dumps" not in once   # writes only its own config.toml
 
 
 # ---------------------------------------------------------------- Codex tier
 
-def _creds(tmp_path, payload=None):
-    run = FakeStore(payload)
-    return CR.Creds(run=run, path=tmp_path / "creds.json", now=lambda: NOW, host="mac"), run
-
-
-def _cool(tmp_path, name="cd.json"):
-    return Cooldowns(tmp_path / name, now=lambda: NOW)
 
 
 def _codex_exe(tmp_path, monkeypatch):
@@ -223,39 +157,47 @@ def codex_fail(msg):
 
 
 class CodexRun:
-    """Fake codex: returns results per access_token and inspects the throwaway CODEX_HOME when called."""
+    """Fake codex: returns results per access_token in the pool-delivered auth.json and inspects the throwaway CODEX_HOME when called."""
 
     def __init__(self, outcomes):
         self.outcomes, self.calls = outcomes, []
 
     def __call__(self, argv, **kw):
         home = Path(kw["env"]["CODEX_HOME"])
-        auth = json.loads((home / "auth.json").read_text())
-        self.calls.append({"argv": argv, "env": kw["env"], "auth": auth, "home": home,
-                           "cfg": (home / "config.toml").read_text(),
-                           "mode": stat.S_IMODE((home / "auth.json").stat().st_mode),
-                           "home_mode": stat.S_IMODE(home.stat().st_mode)})
-        out = self.outcomes[auth["tokens"]["access_token"]]
+        link = home / "auth.json"
+        token = json.loads(link.read_text())["tokens"]["access_token"]
+        self.calls.append({"argv": argv, "env": kw["env"], "token": token, "home": home, "is_link": link.is_symlink(),
+                           "target": os.readlink(link) if link.is_symlink() else "",
+                           "cfg": (home / "config.toml").read_text(), "home_mode": stat.S_IMODE(home.stat().st_mode)})
+        out = self.outcomes[token]
         return subprocess.CompletedProcess(argv, 0 if '"agent_message"' in out else 1, out, "")
 
 
-def _codex(run, creds, tmp_path, cool=None):
-    return CX.CodexBackend(run, creds, cool or _cool(tmp_path), now=lambda: NOW)
+def _pool(tmp_path, **kw):
+    return FakeCodexPool(tmp_path, **kw)
 
 
-def test_codex_managed_auth_never_has_refresh_token_and_home_is_private(tmp_path, monkeypatch):
-    # Fails if: a refresh token appears in the throwaway CODEX_HOME / auth mode is not managed / last_refresh is empty (empty makes every call 401)
+def _codex(run, pool, tmp_path=None):
+    return CX.CodexBackend(run, now=lambda: NOW, pick_fn=pool.pick, report_fn=pool.report)
+
+
+def test_codex_links_pool_delivered_auth_and_never_writes_credentials(tmp_path, monkeypatch):
+    # Red if: auth.json in the throwaway CODEX_HOME isn't a symlink to the pool's copy (= Gideon generates / copies credential files again) / dir isn't 0700 /
+    # no dead refresh URL / not deleted after use / a forbidden flag is passed
     exe = _codex_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
+    pool = _pool(tmp_path)
     run = CodexRun({"acc-1": codex_ok()})
-    att, text = _codex(run, creds, tmp_path).run(AR.AgentTask(**TASK, tools="read"), cwd=tmp_path)
+    att, text = _codex(run, pool).run(AR.AgentTask(**TASK, tools="read"), cwd=tmp_path)
     c = run.calls[0]
     assert att.status == "ok" and "account=codex" in att.detail and text == '{"verdict":"benign"}'
-    assert c["auth"]["auth_mode"] == "chatgptAuthTokens" and c["auth"]["tokens"]["refresh_token"] == ""
-    assert c["auth"]["last_refresh"] and c["mode"] == 0o600 and c["home_mode"] == 0o700
+    assert c["is_link"] and c["target"] == str(pool.homes["codex"] / "auth.json") and c["home_mode"] == 0o700
     assert str(c["home"]).startswith(os.environ["GIDEON_STATE_DIR"])          # never under /tmp
     assert c["env"]["CODEX_REFRESH_TOKEN_URL_OVERRIDE"].startswith("http://127.0.0.1:")
+    assert c["env"]["CODEX_HOME"] == str(c["home"]) and "CODEX_API_KEY" not in c["env"]
     assert not c["home"].exists()                                                # deleted after use
+    assert (pool.homes["codex"] / "auth.json").exists()                          # the pool's copy untouched
+    assert pool.reports == [{"account": "codex:codex", "outcome": "ok", "reason": "", "until": None}]
+    assert pool.picks[0][0] == "gideon/runner/t"
     assert c["argv"][:2] == [str(exe), "exec"] and "--ephemeral" in c["argv"]
     for bad in ("--sandbox", "-s", "--dangerously-bypass-approvals-and-sandbox", "--approve-for-me", "--add-dir",
                 "--profile", "-p"):
@@ -298,119 +240,146 @@ def test_codex_none_disables_shell_and_write_uses_workspace(tmp_path):
     assert w["default_permissions"] == ":workspace" and "permissions" not in w
 
 
-def test_codex_rotates_on_quota_and_records_cooldown(tmp_path, monkeypatch):
-    from model_accounts import codexauto as CA
+def test_codex_rotates_on_quota_by_reporting_to_the_pool(tmp_path, monkeypatch):
+    # Red if: a rate limit isn't reported to the pool (the pool doesn't cool the account) / switching doesn't pass avoid / a local cooldown is recorded
     _codex_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
+    pool = _pool(tmp_path)
     run = CodexRun({"acc-1": codex_fail("You've hit your usage limit. Try again later."), "acc-2": codex_ok()})
-    b = _codex(run, creds, tmp_path)
+    b = _codex(run, pool)
     att, _ = b.run(AR.AgentTask(**TASK), cwd=tmp_path)
     assert att.status == "ok" and "codex_a" in att.detail
-    health = CA.load_health()
-    assert float(((health.get("accounts") or {}).get("codex") or {}).get("limited_until") or 0) > NOW
+    assert [r["outcome"] for r in pool.reports] == ["limited", "ok"] and pool.reports[0]["account"] == "codex:codex"
+    assert pool.picks[1][1] == ("codex:codex",)                               # the second pick passes avoid
     run.calls.clear()
-    b.run(AR.AgentTask(**TASK), cwd=tmp_path)                                 # accounts cooling down in the pool are not retried
-    assert [c["auth"]["tokens"]["access_token"] for c in run.calls] == ["acc-2"]
-
-
-def test_codex_skips_expiring_token(tmp_path, monkeypatch):
-    # Fails if: a near-expiry access_token is used (certain 401; skip it when the NAS copy has not been refreshed)
-    _codex_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path, store_json(codex={"codex": ("acc-1", NOW + 600), "codex_a": ("acc-2", NOW + 9e5)}))
-    run = CodexRun({"acc-2": codex_ok()})
-    att, _ = _codex(run, creds, tmp_path).run(AR.AgentTask(**TASK), cwd=tmp_path)
-    assert att.status == "ok" and len(run.calls) == 1
+    b.run(AR.AgentTask(**TASK), cwd=tmp_path)                                 # accounts cooling down in the pool are no longer handed out
+    assert [c["token"] for c in run.calls] == ["acc-2"]
 
 
 def test_codex_all_limited_is_rate_limited(tmp_path, monkeypatch):
     _codex_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
+    pool = _pool(tmp_path)
     run = CodexRun({"acc-1": codex_fail("rate limit reached"), "acc-2": codex_fail("usage_not_included")})
-    att = _codex(run, creds, tmp_path).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    att = _codex(run, pool).run(AR.AgentTask(**TASK), cwd=tmp_path)
     assert att.status == "rate_limited" and len(run.calls) == 2
 
 
 def test_codex_unrelated_failure_does_not_burn_other_accounts(tmp_path, monkeypatch):
     _codex_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
+    pool = _pool(tmp_path)
     run = CodexRun({"acc-1": codex_fail("model crashed"), "acc-2": codex_ok()})
-    att = _codex(run, creds, tmp_path).run(AR.AgentTask(**TASK), cwd=tmp_path)
-    assert att.status == "failed" and len(run.calls) == 1
+    att = _codex(run, pool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status == "failed" and len(run.calls) == 1 and pool.reports == []
 
 
-def test_codex_auth_failure_refetches_store_and_uses_new_token(tmp_path, monkeypatch):
+def test_codex_auth_failure_is_reported_and_never_refetches_locally(tmp_path, monkeypatch):
+    # Red if: after auth failure it refetches / refreshes the token locally (should only report auth_failed to the pool and switch); once reported, that account isn't used again
     _codex_exe(tmp_path, monkeypatch)
-    creds, store = _creds(tmp_path)
-    creds.get()
-    store.payload = store_json(codex={"codex": ("acc-new", NOW + 8 * 86400)})
-    run = CodexRun({"acc-1": codex_fail("unexpected status 401 Unauthorized"), "acc-new": codex_ok()})
-    att, _ = _codex(run, creds, tmp_path).run(AR.AgentTask(**TASK), cwd=tmp_path)
-    assert att.status == "ok" and [c["auth"]["tokens"]["access_token"] for c in run.calls] == ["acc-1", "acc-new"]
+    pool = _pool(tmp_path)
+    run = CodexRun({"acc-1": codex_fail("unexpected status 401 Unauthorized"), "acc-2": codex_ok()})
+    att, _ = _codex(run, pool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status == "ok" and [c["token"] for c in run.calls] == ["acc-1", "acc-2"]
+    assert [(r["account"], r["outcome"]) for r in pool.reports] == [("codex:codex", "auth_failed"), ("codex:codex_a", "ok")]
 
 
-def test_codex_unavailable_without_store_rows(tmp_path, monkeypatch):
+def test_codex_pool_down_or_no_account_is_unavailable_not_a_local_guess(tmp_path, monkeypatch):
+    # Red if: codex is started with a locally guessed account when the pool is unreachable / full
     _codex_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path, store_json(codex={}))
-    att = _codex(lambda *a, **k: pytest.fail("must not start codex"), creds, tmp_path).run(AR.AgentTask(**TASK), cwd=tmp_path)
-    assert att.status == "unavailable"
+    pool = _pool(tmp_path)
+    pool.error = "account pool did not answer: PoolUnreachable"
+    att = _codex(lambda *a, **k: pytest.fail("must not start codex"), pool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status == "unavailable" and "pool" in att.detail
+    pool.error, pool.wait = "", (NOW + 3600, {"codex": "rate limited"})
+    att = _codex(lambda *a, **k: pytest.fail("must not start codex"), pool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status == "rate_limited" and "pool Wait" in att.detail
 
 
-# ---------------------------------------------------------------- retired subscription accounts
-
-def test_retire_schedule_month_end_codex_main_and_all_claude(monkeypatch):
-    # Fails if: the retirement instant is not local 12-31 24:00 / codex_a / codex_b get retired / some Claude account is missed / retired too early
-    from gideon.agents import retire as RT
-    monkeypatch.setattr(RT, "RETIRED", RT.SCHEDULE)
-    end = RT.MONTH_END
-    assert end == 1798786800.0                                    # local 2027-01-01 00:00 (BC year-round UTC-7) = 07:00 UTC
-    assert RT.retired("codex", "codex", end - 1) == "" and "end of December" in RT.retired("codex", "codex", end)
-    assert RT.retired("codex", "codex_a", end + 86400) == "" and RT.retired("codex", "codex_b", end + 86400) == ""
-    assert RT.retired("claude", "claude_all", end) and RT.retired("claude", "", end) and not RT.retired("claude", "claude", end - 1)
-    assert RT.keep("codex", {"codex": 1, "codex_a": 2}, end) == {"codex_a": 2}
-
-
-def test_codex_pool_accounts_drop_retired_main_after_month_end(monkeypatch):
-    # Fails if: after December the main codex account is still handed to the pool (the pool would keep probing a dead account) / removed too early
-    from gideon.agents import retire as RT
-    monkeypatch.setattr(RT, "RETIRED", RT.SCHEDULE)
-    row = {"access_token": "acc", "access_exp": RT.MONTH_END + 30 * 86400}
-    rows = {"codex": row, "codex_a": row, "codex_b": row}
-    before = [a.name for a in CX._pool_accounts_from_rows(rows, RT.MONTH_END - 60, 0)]
-    after = [a.name for a in CX._pool_accounts_from_rows(rows, RT.MONTH_END + 60, 0)]
-    assert "codex" in before and "codex" not in after and set(after) == {"codex_a", "codex_b"}
+def test_codex_missing_auth_json_skips_that_account_and_tries_the_next(tmp_path, monkeypatch):
+    # Red if: when fleet-push hasn't delivered one account's auth.json here, the whole codex slot is given up (others would work) / the pool is told to cool it for nothing /
+    # a local delivery problem is treated as a bad account
+    _codex_exe(tmp_path, monkeypatch)
+    pool = _pool(tmp_path)
+    (pool.homes["codex"] / "auth.json").unlink()
+    run = CodexRun({"acc-2": codex_ok()})
+    att, _ = _codex(run, pool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status == "ok" and "codex_a" in att.detail and [c["token"] for c in run.calls] == ["acc-2"]
+    assert pool.picks[1][1] == ("codex:codex",) and [r["outcome"] for r in pool.reports] == ["ok"]
+    only = _pool(tmp_path / "one", names=("codex",), tokens=("a",))
+    (only.homes["codex"] / "auth.json").unlink()
+    att = _codex(lambda *a, **k: pytest.fail("must not start codex"), only).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status in ("unavailable", "rate_limited") and "auth.json" in att.detail and only.reports == []
 
 
-def test_claude_after_month_end_is_skipped_without_asking_pool_or_store(tmp_path, monkeypatch):
-    # Fails if: after Claude retires this slot still asks the pool / the "store" fallback picks a retired account again (it should be skipped and the chain moves on)
-    from gideon.agents import poolpick as PP
-    from gideon.agents import retire as RT
-    monkeypatch.setattr(RT, "RETIRED", RT.SCHEDULE)
+def test_codex_notes_when_pool_auth_file_changes_during_the_run(tmp_path, monkeypatch):
+    # Red if: codex writes through the symlink into the pool's auth.json (or the pool pushes a new one midway) and nothing is said
+    _codex_exe(tmp_path, monkeypatch)
+    pool = _pool(tmp_path, names=("codex",), tokens=("acc-1",))
+    target = pool.homes["codex"] / "auth.json"
+
+    def run(argv, **kw):
+        target.write_text(json.dumps({"tokens": {"access_token": "rewritten-by-codex"}}))
+        return subprocess.CompletedProcess(argv, 0, codex_ok(), "")
+    att, _ = _codex(run, pool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status == "ok" and "changed" in att.detail
+
+
+def test_codex_paid_cell_uses_pool_env_key_and_no_auth_file(tmp_path, monkeypatch):
+    # Red if: the paid slot (API key) also writes into CODEX_HOME / links the subscription auth.json; the key isn't passed to codex via child env
+    _codex_exe(tmp_path, monkeypatch)
+    seen = {}
+
+    def run(argv, **kw):
+        seen["env"], seen["has_auth"] = kw["env"], (Path(kw["env"]["CODEX_HOME"]) / "auth.json").exists()
+        return subprocess.CompletedProcess(argv, 0, codex_ok(), "")
+    from gideon.agents import poolcodex as PX
+    pick = PX.Pick(PX.CHOICE, account="codex-api:codex_a", name="codex_a", tier="paid", key_sha="abc123",
+                   env={"CODEX_API_KEY": "sk-test-paid", "OPENAI_API_KEY": "", "CODEX_HOME": "~/.codex_a"})
+    reports = []
+    b = CX.CodexBackend(run, now=lambda: NOW, pick_fn=lambda *a, **k: pick,
+                        report_fn=lambda acct, out, **kw: reports.append((acct, out, kw.get("key_sha"))))
+    att, _ = b.run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status == "ok" and seen["env"]["CODEX_API_KEY"] == "sk-test-paid" and seen["has_auth"] is False
+    assert "CODEX_REFRESH_TOKEN_URL_OVERRIDE" not in seen["env"] and "sk-test-paid" not in att.detail
+    assert reports == [("codex-api:codex_a", "ok", "abc123")]
+
+
+# ---------------------------------------------------------------- retired subscription accounts (the pool decides which, bl-e00f1bf3)
+
+def test_family_with_no_usable_account_is_dropped_from_the_chain(monkeypatch):
+    # Red if: the pool says Claude has no usable account at all (retired / past retirement) yet the chain keeps a slot for it (review reserves time per chain);
+    # or when the pool can't tell (unreachable / family absent) the slot is dropped (an unreachable pool must not shorten the chain)
+    from gideon.agents import poolclient as PC
+    monkeypatch.setattr(PC, "usable_names", lambda family, **kw: frozenset() if family == "claude" else None)
+    assert AR.active_chain(AR.CHAIN, 1.9e9) == ("qwen", "codex", "agy")
+    monkeypatch.setattr(PC, "usable_names", lambda family, **kw: None)
+    assert AR.active_chain(AR.CHAIN, 1.9e9) == AR.CHAIN
+    # all codex subscription accounts retired doesn't drop the slot (the paid key slot still works, dev-review round 1 medium)
+    monkeypatch.setattr(PC, "usable_names", lambda family, **kw: frozenset())
+    assert "codex" in AR.active_chain(AR.CHAIN, 1.9e9) and "claude" not in AR.active_chain(AR.CHAIN, 1.9e9)
+
+
+def test_claude_with_no_usable_account_is_skipped_without_opening_a_flow(tmp_path, monkeypatch, fakepool):
+    # Red if: after the pool says all of Claude is retired this slot still opens a ticket / starts claude (should be skipped, chain moves on)
+    from gideon.agents import poolclient as PC
     _claude_exe(tmp_path, monkeypatch)
-    monkeypatch.setattr(PP, "pick_task", lambda *a, **k: pytest.fail("must not ask the pool after retirement"))
-    monkeypatch.setattr(PP, "ask_owner_for_order", lambda *a, **k: pytest.fail("must not ask the owner for an order after retirement"))
-    monkeypatch.setattr(CL.ClaudeBackend, "_order_for_task", lambda self, task: [])
-    creds, _ = _creds(tmp_path)
-    att = _claude(lambda *a, **k: pytest.fail("must not start claude"), creds, tmp_path).run(AR.AgentTask(**TASK), cwd=tmp_path)
-    assert att.status == "unavailable" and "Claude retired" in att.detail
-    auth = CL.SessionAuth(creds, now=lambda: NOW)
+    monkeypatch.setattr(PC, "usable_names", lambda family, **kw: frozenset())
+    att = _claude(lambda *a, **k: pytest.fail("must not start claude"), fakepool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status == "unavailable" and "retired" in att.detail
+    assert not [c for c in fakepool.calls if c[0] == "flow_start"]
+    auth = CL.SessionAuth(now=lambda: NOW)
     assert auth.pick() is None and "retired" in auth.wait_reasons["claude"]
 
 
-def test_claude_retry_across_retire_time_does_not_start_again(tmp_path, monkeypatch):
-    # Fails if: a rate-limit retry crosses the retirement instant and still starts claude with the old ticket
-    from gideon.agents import retire as RT
-    monkeypatch.setattr(RT, "RETIRED", RT.SCHEDULE)
+def test_claude_retry_after_pool_retires_the_family_does_not_start_again(tmp_path, monkeypatch, fakepool):
+    # Red if: on a rate-limit account switch retry, the pool already says the family is retired yet claude is started again with the old ticket
     _claude_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
-    clock, calls = [RT.MONTH_END - 600], []
+    calls = []
 
     def run(argv, **kw):
         calls.append(argv)
-        clock[0] = RT.MONTH_END + 60
-        return subprocess.CompletedProcess(argv, 1, "You've hit your weekly limit · resets Feb 1, 1am (UTC)", "")
-    b = CL.ClaudeBackend(run, creds, _cool(tmp_path), now=lambda: clock[0])
-    att = b.run(AR.AgentTask(**TASK), cwd=tmp_path)
-    assert len(calls) == 1 and att.status == "unavailable" and "retired" in att.detail
+        fakepool.retired = {"claude_all", "claude"}                 # retirement time reached during this run: the pool's pick gives none of them any more
+        return subprocess.CompletedProcess(argv, 1, "You've hit your session limit · resets 4pm", "")
+    att = _claude(run, fakepool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert len(calls) == 1 and att.status in ("rate_limited", "unavailable") and "停用" in att.detail
 
 
 # ---------------------------------------------------------------- Claude tier
@@ -420,24 +389,24 @@ def _claude_exe(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_BIN", str(tmp_path / "claude"))
 
 
-def _claude(run, creds, tmp_path, cool=None):
-    return CL.ClaudeBackend(run, creds, cool or _cool(tmp_path), now=lambda: NOW)
+def _claude(run, fp):
+    """One-shot claude slot: account picking / switching goes through the pool flow double (`fakepool`, clock follows NOW)."""
+    fp.now = lambda: NOW
+    return CL.ClaudeBackend(run, now=lambda: NOW)
 
 
-def test_claude_without_store_tokens_never_falls_back_to_login(tmp_path, monkeypatch):
-    # Fails if: no setup-token falls back to interactive login (hangs unattended / races login refresh)
+def test_claude_pool_with_no_ticket_never_falls_back_to_login(tmp_path, monkeypatch, fakepool):
+    # Red if: when the pool gives no ticket (no account) it falls back to interactive login / finds a token itself (hangs unattended / races login refresh)
     _claude_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path, store_json(claude={}))
-    att = _claude(lambda *a, **k: pytest.fail("must not start claude"), creds, tmp_path).run(AR.AgentTask(**TASK), cwd=tmp_path)
-    assert att.status == "unavailable" and "setup-token" in att.detail
+    fakepool.tokens = {}
+    att = _claude(lambda *a, **k: pytest.fail("must not start claude"), fakepool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status == "unavailable" and "pool" in att.detail
 
 
-def test_claude_switches_account_on_limit_with_cooldown_and_own_config_dir(tmp_path, monkeypatch):
-    # Fails if: rate limits do not switch accounts / pool cooldown not recorded / config dir points back at dev-harness's ~/.<account>
-    from model_accounts import claudepool as CP
+def test_claude_switches_account_on_limit_by_reporting_to_the_pool(tmp_path, monkeypatch, fakepool):
+    # Red if: rate limits don't switch accounts / the outcome isn't reported to the pool (pool cools that account) / a local cooldown is recorded / config dir points back at dev-harness's ~/.<account>
     _claude_exe(tmp_path, monkeypatch)
     monkeypatch.setenv("CLAUDECODE", "1")
-    creds, _ = _creds(tmp_path)
     calls = []
 
     def run(argv, **kw):
@@ -447,17 +416,17 @@ def test_claude_switches_account_on_limit_with_cooldown_and_own_config_dir(tmp_p
         if len(calls) == 1:
             return subprocess.CompletedProcess(argv, 1, "You've hit your weekly limit · resets Feb 1, 1am (UTC)", "")
         return subprocess.CompletedProcess(argv, 0, '{"verdict":"real"}', "")
-    att, text = _claude(run, creds, tmp_path).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    att, text = _claude(run, fakepool).run(AR.AgentTask(**TASK), cwd=tmp_path)
     assert att.status == "ok" and calls == [TOK_A, TOK_B] and "account=claude" in att.detail
-    cd = ((CP.load().get("cooldowns") or {}).get("claude:claude_all") or {}).get("all")
-    assert cd and float(cd.get("until") or 0) > NOW
+    assert fakepool.limits and fakepool.limits[0]["account"] == "claude_all" and fakepool.limits[0]["outcome"] == "limited"
+    assert float(fakepool.limits[0]["until"]) > NOW                                  # reset time for the pool's cooldown (resets_at from the pool's judgement)
+    assert [c["outcome"] for c in fakepool.closed] == ["ok"] and not fakepool.tickets   # settled as success, no in-flight ticket left
+    assert not (Path(os.environ["GIDEON_STATE_DIR"]) / "agents" / "cooldown.json").exists()   # ⛔ no local cooldown
 
 
-def test_claude_auth_failure_refetches_and_cools_down_by_fingerprint(tmp_path, monkeypatch):
-    from model_accounts import claudepool as CP
+def test_claude_auth_failure_is_reported_and_pool_swaps_the_account(tmp_path, monkeypatch, fakepool):
+    # Red if: auth failure isn't reported to the pool (account not cooled, no switch) / the token is force-refetched locally and the same account retried
     _claude_exe(tmp_path, monkeypatch)
-    creds, store = _creds(tmp_path)
-    creds.get()
     seen = []
 
     def run(argv, **kw):
@@ -465,51 +434,98 @@ def test_claude_auth_failure_refetches_and_cools_down_by_fingerprint(tmp_path, m
         if kw["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == TOK_A:
             return subprocess.CompletedProcess(argv, 1, "Failed to authenticate. API Error: 401", "")
         return subprocess.CompletedProcess(argv, 0, '{"verdict":"x"}', "")
-    att, _ = _claude(run, creds, tmp_path).run(AR.AgentTask(**TASK), cwd=tmp_path)
-    assert att.status == "ok" and seen == [TOK_A, TOK_B] and len(store.calls) == 2   # forced one refetch of the source
-    cd = ((CP.load().get("cooldowns") or {}).get("claude:claude_all") or {}).get("all")
-    assert cd and float(cd.get("until") or 0) > NOW and cd.get("fp") == CR.fingerprint(TOK_A)
+    att, _ = _claude(run, fakepool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status == "ok" and seen == [TOK_A, TOK_B]
+    assert fakepool.limits[0]["account"] == "claude_all" and fakepool.limits[0]["outcome"] == "auth_failed"
 
 
-def test_claude_auth_failure_with_new_token_in_store_retries_same_account(tmp_path, monkeypatch):
+def test_claude_all_accounts_limited_reports_the_pool_wait_time(tmp_path, monkeypatch, fakepool):
+    # Red if: the pool's earliest recovery time is lost when the whole chain has no account (caller / runner escalates on rate_limited), or it sleeps / guesses locally
     _claude_exe(tmp_path, monkeypatch)
-    creds, store = _creds(tmp_path)
-    creds.get()
-    store.payload = store_json(claude={"claude_all": "sk-" "ant-oat01-NEWNEWNEWNEW"})
-    seen = []
+    calls = []
 
     def run(argv, **kw):
-        seen.append(kw["env"]["CLAUDE_CODE_OAUTH_TOKEN"])
-        if len(seen) == 1:
-            return subprocess.CompletedProcess(argv, 1, "OAuth token has expired", "")
-        return subprocess.CompletedProcess(argv, 0, '{"verdict":"x"}', "")
-    att, _ = _claude(run, creds, tmp_path).run(AR.AgentTask(**TASK), cwd=tmp_path)
-    assert att.status == "ok" and seen == [TOK_A, "sk-" "ant-oat01-NEWNEWNEWNEW"]
+        calls.append(1)
+        return subprocess.CompletedProcess(argv, 1, "You've hit your weekly limit · resets Feb 1, 1am (UTC)", "")
+    att = _claude(run, fakepool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status == "rate_limited" and "pool Wait" in att.detail and len(calls) == 2
+    assert not fakepool.tickets                                                      # no in-flight ticket left
 
 
-def test_claude_unrelated_failure_does_not_rotate(tmp_path, monkeypatch):
+def test_claude_unrelated_failure_does_not_rotate(tmp_path, monkeypatch, fakepool):
     _claude_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
     seen = []
 
     def run(argv, **kw):
         seen.append(1)
         return subprocess.CompletedProcess(argv, 1, "boom", "")
-    att = _claude(run, creds, tmp_path).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    att = _claude(run, fakepool).run(AR.AgentTask(**TASK), cwd=tmp_path)
     assert att.status == "failed" and len(seen) == 1
+    assert fakepool.limits == [] and [c["outcome"] for c in fakepool.closed] == ["failed"]   # not about the account: pool flow ends failed, no cooldown
+
+
+def test_swap_survives_the_order_lookup_failing_after_a_limit(fakepool):
+    # Red if (dev-review round 3 medium): a SessionAuth without chain (dispatch / ask) recomputes the call site order before switching after a rate limit (pool order_show),
+    # and its raise (pool down / bad definition) escapes limited(): old ticket not closed, account fault not reported, caller (relay / ask) crashes
+    from gideon.agents import poolpick as PP
+    fakepool.now = lambda: NOW
+    auth = CL.SessionAuth(now=lambda: NOW, category="claude", task_id="t-swap")
+    assert auth.pick() is not None and auth.ticket is not None
+    real = PP.order_for
+
+    def down(*a, **kw):
+        raise PC.PoolUnreachable("test: order_show unreachable")
+    PP.order_for = down
+    try:
+        auth.limited(NOW + 3600)                          # does not raise
+    finally:
+        PP.order_for = real
+    assert auth.ticket is None
+    auth.release()                                        # the old ticket awaiting settlement is sent
+    assert not fakepool.tickets                           # old ticket closed (failed), account fault reported
+    assert [c["outcome"] for c in fakepool.closed] == ["failed"] or fakepool.limits
+    assert auth.next_free_at() is not None                # no account for now: ask again later, no crash
+
+
+def test_active_chain_survives_a_broken_engine_prefs_file(tmp_path, monkeypatch):
+    # Red if (dev-review round 3 medium): a broken preference file makes every run_agent (including local-only chains) raise EnginePrefError
+    from gideon.agents import enginepref as EP
+    f = tmp_path / "prefs.toml"
+    f.write_text("bad [[[", encoding="utf-8")
+    monkeypatch.setenv(EP.ENV, str(f))
+    assert AR.active_chain(AR.CHAIN, 1.9e9) == AR.CHAIN                 # original chain (no Claude-first window), no raise
+
+
+def test_claude_failed_round_still_reports_the_token_usage_it_burned(tmp_path, monkeypatch, fakepool):
+    # Red if (dev-review round 2 medium): when a run finishes with bad format (failed), release writes usage as None → the pool's quota estimate misses this round
+    _claude_exe(tmp_path, monkeypatch)
+    out = json.dumps({"result": "Not the required JSON. " * 60, "usage": {"input_tokens": 1200, "output_tokens": 340}, "total_cost_usd": 0.02})
+
+    def run(argv, **kw):
+        return subprocess.CompletedProcess(argv, 0, out, "")
+    att = _claude(run, fakepool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status == "failed" and [c["outcome"] for c in fakepool.closed] == ["failed"]
+    assert fakepool.closed[0]["usage"]["input"] == 1200 and fakepool.closed[0]["usage"]["output"] == 340
+
+
+def test_claude_pool_down_is_not_a_local_fallback(tmp_path, monkeypatch, fakepool):
+    # Red if: the pool is unreachable and claude is started with a locally picked account (⛔ fall back to old local code)
+    _claude_exe(tmp_path, monkeypatch)
+    fakepool.down = True
+    att = _claude(lambda *a, **k: pytest.fail("pool unreachable, must not start claude"), fakepool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status in ("unavailable", "rate_limited") and "pool" in att.detail
 
 
 @pytest.mark.parametrize("tools,want", [("none", ""), ("read", "Read,Grep,Glob")])
-def test_claude_tools_isolation_and_read_guard(tmp_path, monkeypatch, tools, want):
-    # Fails if: tool-less / read-only tasks load the account's MCP and user hooks, or reads outside cwd get authorized
+def test_claude_tools_isolation_and_read_guard(tmp_path, monkeypatch, tools, want, fakepool):
+    # Red if: tool-less / read-only tasks load the account's MCP and user hooks, or reads outside cwd get authorized (bl-c029bde0)
     _claude_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
     seen = {}
 
     def run(argv, **kw):
         seen["argv"], seen["cwd"] = argv, kw["cwd"]
         return subprocess.CompletedProcess(argv, 0, '{"verdict":"benign"}', "")
-    _claude(run, creds, tmp_path).run(AR.AgentTask(**TASK, tools=tools), cwd=tmp_path)
+    _claude(run, fakepool).run(AR.AgentTask(**TASK, tools=tools), cwd=tmp_path)
     a = seen["argv"]
     assert a[a.index("--tools") + 1] == want and seen["cwd"] == str(tmp_path)
     assert "--strict-mcp-config" in a and a[a.index("--mcp-config") + 1] == '{"mcpServers":{}}'
@@ -519,16 +535,15 @@ def test_claude_tools_isolation_and_read_guard(tmp_path, monkeypatch, tools, wan
     assert TOK_A not in " ".join(a)                                           # token only via env
 
 
-def test_claude_device_profile_auto_allows_tools_and_adds_dirs(tmp_path, monkeypatch):
-    # Fails if: the device tier loses --permission-mode (no approver = deny), drops --add-dir, or write / read tiers change with it
+def test_claude_device_profile_auto_allows_tools_and_adds_dirs(tmp_path, monkeypatch, fakepool):
+    # Red if: the device tier goes back to no --permission-mode (no approver = deny), drops --add-dir, or write / read tiers change with it (bl-a1289d7d)
     _claude_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
     seen = []
 
     def run(argv, **kw):
         seen.append(argv)
         return subprocess.CompletedProcess(argv, 0, '{"verdict":"benign"}', "")
-    b = _claude(run, creds, tmp_path)
+    b = _claude(run, fakepool)
     b.run(AR.AgentTask(**TASK, tools="device", add_dirs=("/a/up", "/b/home")), cwd=tmp_path)
     b.run(AR.AgentTask(**TASK, tools="write"), cwd=tmp_path)
     dev, wr = seen
@@ -556,28 +571,33 @@ def test_classify_failure():
 
 # ---------------------------------------------------------------- status / CLI
 
-def test_status_shows_accounts_without_token_values(tmp_path, monkeypatch):
-    # Fails if: bin/gideon agent status prints tokens
-    from model_accounts import claudepool as CP
+def test_status_shows_accounts_without_token_values(tmp_path, monkeypatch, fakepool):
+    # Red if: bin/gideon agent status prints tokens / Claude account states aren't what the pool says (retirement schedule / cooling / usable)
     _claude_exe(tmp_path, monkeypatch)
     _codex_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
-    CP.report("claude:claude", {"outcome": "limited", "until": NOW + 100, "reason": "rate limited"},
-              token_fp=CR.fingerprint(TOK_B), now=NOW)
-    bs = {"qwen": AR.QwenBackend(), "codex": _codex(FakeStore(), creds, tmp_path),
-          "claude": _claude(FakeStore(), creds, tmp_path)}
+    pool = _pool(tmp_path)
+    fakepool.now = lambda: NOW
+    fakepool.cool["claude"] = NOW + 100
+    fakepool.retired = {"claude_all"}
+    claude_rows = PC.account_list
+    monkeypatch.setattr(PC, "account_list", lambda family=None, **kw: [
+        {"name": "codex", "enabled": True, "usable": True, "login": {"fp8": "00000000", "reason": "NAS managed"}}]
+        if family == "codex" else claude_rows(family, **kw))
+    bs = {"qwen": AR.QwenBackend(), "codex": _codex(None, pool), "claude": _claude(None, fakepool)}
     s = json.dumps(AR.status(bs), ensure_ascii=False)
     for secret in (TOK_A, TOK_B, "acc-1", "acc-2", "id-codex"):
         assert secret not in s
-    assert '"account": "claude_all"' in s and "冷却到" in s and "access_left_days" in s   # status values are Chinese by contract
+    assert '"account": "claude_all"' in s and "停用排期" in s and "冷却中" in s and '"account": "codex"' in s and "credentials" not in s   # status values are Chinese by contract
 
 
-def test_cli_status_and_sync(monkeypatch, capsys):
+def test_cli_status_and_no_credential_sync(monkeypatch, capsys):
+    # Red if: `gideon agent sync` (refetching the local credential copy from the NAS) comes back
     from gideon import cli
     monkeypatch.setattr(AR, "status", lambda: {"chain": list(AR.CHAIN)})
-    monkeypatch.setattr(AR, "sync", lambda: {"ok": False, "note": "NAS query failed"})
     assert cli.main(["agent", "status"]) == 0 and "qwen" in capsys.readouterr().out
-    assert cli.main(["agent", "sync"]) == 1
+    assert not hasattr(AR, "sync")
+    with pytest.raises(SystemExit):
+        cli.main(["agent", "sync"])
 
 
 def test_cli_run_passes_cwd(tmp_path, monkeypatch):
@@ -621,21 +641,8 @@ def test_all_backends_raising_is_not_ok_and_never_raises():
     # Fails if: run_agent itself raises when all three tiers raise (caller never gets ok=False, fallback unreachable)
     bs = {n: RaisingBackend(n, RuntimeError(f"boom {TOK_A}")) for n in AR.CHAIN}
     r = AR.run_agent(AR.AgentTask(**TASK), bs)
-    assert not r.ok and [a.status for a in r.attempts] == ["failed"] * 3
+    assert not r.ok and [a.status for a in r.attempts] == ["failed"] * len(AR.CHAIN)
     assert all(TOK_A not in a.detail for a in r.attempts)               # tokens in exception text are redacted
-
-
-@pytest.mark.parametrize("stdout", ["[]", '{"claude": ["not-a-row"]}', '{"codex": "oops"}', "{}" + "x",
-                                    '{"codex": [{"access_token": "a", "account_id": "b", "access_exp": 1}]}'])
-def test_malformed_store_output_is_creds_error_not_crash(tmp_path, stdout):
-    # Fails if: a malformed source structure makes parse raise AttributeError / KeyError / TypeError past Creds.get's fallback
-    with pytest.raises(CR.CredsError):
-        CR.parse(stdout)
-
-    def run(argv, **kw):
-        return subprocess.CompletedProcess(argv, 0, stdout + "\n", "")
-    c = CR.Creds(run=run, path=tmp_path / "c.json", now=lambda: NOW, host="mac")
-    assert c.get() == {"claude": {}, "codex": {}, "fetched_at": 0} and "NAS query failed" in c.note
 
 
 def test_stale_codex_homes_of_killed_runs_are_swept(tmp_path, monkeypatch):
@@ -654,21 +661,18 @@ def test_stale_codex_homes_of_killed_runs_are_swept(tmp_path, monkeypatch):
     (root / "orphan-old").mkdir()
     os.utime(root / "orphan-old", (_t.time() - CX.ORPHAN_AGE_S - 60,) * 2)
     (root / "orphan-new").mkdir()
-    creds, _ = _creds(tmp_path)
+    pool = _pool(tmp_path)
     run = CodexRun({"acc-1": codex_ok()})
-    att, _ = _codex(run, creds, tmp_path).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    att, _ = _codex(run, pool).run(AR.AgentTask(**TASK), cwd=tmp_path)
     assert att.status == "ok" and exe.exists()
     assert sorted(x.name for x in root.iterdir()) == ["mine", "orphan-new", "parent"]
     assert (run.calls[0]["home"] / CX.OWNER_FILE).exists() is False      # this call's dir is still deleted
 
 
-def test_claude_model_answer_mentioning_auth_failure_is_not_account_failure(tmp_path, monkeypatch):
-    # Fails if: a long rc=0 answer (the model analysing SSH logs that contain "Failed to authenticate" / "usage limit ... resets")
-    # that merely lacks the required JSON is judged as auth failure / rate limit -> forced refetch, 6h fingerprint cooldown, next account burned, all accounts cooled in one task
+def test_claude_model_answer_mentioning_auth_failure_is_not_account_failure(tmp_path, monkeypatch, fakepool):
+    # Red if: a long rc=0 answer (the model analysing SSH logs that contain "Failed to authenticate" / "usage limit ... resets")
+    # that merely lacks the required JSON is judged as auth failure / rate limit -> reported to the pool for cooling, next account burned, all accounts cooled in one task
     _claude_exe(tmp_path, monkeypatch)
-    creds, store = _creds(tmp_path)
-    creds.get()
-    cool = _cool(tmp_path)
     answer = ("Analysis: sshd log shows 1.2.3.4 repeatedly Failed to authenticate, and a line usage limit reached, resets 3am "
               "appears in the app log. " + "Evidence notes. " * 120)
     seen = []
@@ -676,15 +680,14 @@ def test_claude_model_answer_mentioning_auth_failure_is_not_account_failure(tmp_
     def run(argv, **kw):
         seen.append(kw["env"]["CLAUDE_CODE_OAUTH_TOKEN"])
         return subprocess.CompletedProcess(argv, 0, answer, "")
-    att = _claude(run, creds, tmp_path, cool).run(AR.AgentTask(**TASK), cwd=tmp_path)
-    assert att.status == "failed" and seen == [TOK_A] and len(store.calls) == 1
-    assert cool.all() == {}
+    att = _claude(run, fakepool).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    assert att.status == "failed" and seen == [TOK_A]
+    assert fakepool.limits == [] and not [c for c in fakepool.calls if c[0] == "classify_text"]   # long answers: only stderr (empty) = pool not asked to judge account state
 
 
-def test_claude_short_banner_still_rotates_even_with_rc0(tmp_path, monkeypatch):
-    # Fails if: while fixing the false positive, the real short rate-limit banner is no longer recognized -> no account switch
+def test_claude_short_banner_still_rotates_even_with_rc0(tmp_path, monkeypatch, fakepool):
+    # Red if: while fixing the false positive, the real short rate-limit banner is no longer recognized -> no account switch
     _claude_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
     seen = []
 
     def run(argv, **kw):
@@ -692,28 +695,15 @@ def test_claude_short_banner_still_rotates_even_with_rc0(tmp_path, monkeypatch):
         if len(seen) == 1:
             return subprocess.CompletedProcess(argv, 0, "You've hit your session limit · resets 4pm", "")
         return subprocess.CompletedProcess(argv, 0, '{"verdict":"x"}', "")
-    att, _ = _claude(run, creds, tmp_path).run(AR.AgentTask(**TASK), cwd=tmp_path)
+    att, _ = _claude(run, fakepool).run(AR.AgentTask(**TASK), cwd=tmp_path)
     assert att.status == "ok" and seen == [TOK_A, TOK_B]
 
 
-def test_cooldown_set_holds_file_lock_against_concurrent_writers(tmp_path):
-    # Fails if: set() read-modify-write is unlocked so concurrent writes clobber each other; or codex was not removed from cooldown.py
-    import fcntl
-    import threading
-    cool = _cool(tmp_path)
-    with pytest.raises(ValueError, match="model_accounts"):
-        cool.set("codex", "codex", NOW + 60, "rate limited")
-    cool.set("agy", "rusty", NOW + 60, "rate limited")
-    lock = open(cool.lock_path, "a")
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    t = threading.Thread(target=cool.set, args=("agy", "friday", NOW + 60, "rate limited"))
-    t.start()
-    t.join(0.3)
-    assert t.is_alive() and "agy:friday" not in cool.all()       # waits for the lock, never writes behind its back
-    fcntl.flock(lock, fcntl.LOCK_UN)
-    lock.close()
-    t.join(5)
-    assert set(cool.all()) == {"agy:rusty", "agy:friday"}
+def test_local_cooldown_module_is_gone():
+    # Red if: the local cooldown file cooldown.py comes back (the pool is the source of truth for cooldowns, bl-b59399de; agy's DEFAULT_LIMIT_S / AUTH_COOLDOWN_S went with it)
+    import importlib.util
+    assert importlib.util.find_spec("gideon.agents.cooldown") is None
+    assert not (Path(__file__).resolve().parents[1] / "src" / "gideon" / "agents" / "cooldown.py").exists()
 
 
 # ---------------------------------------------------------------- Qwen tier: shared-service key file / rate-limit fallback
@@ -811,15 +801,15 @@ def test_priority_only_interactive_or_background():
 
 
 def test_thinking_effort_comes_from_server_caps():
-    # Server rejects medium -> thinking off (not sent); accepts -> sent. Fails if: the level is hard-coded without checking caps
+    # Server rejects medium -> look upward for a level it accepts (bl-aaa15792: ⛔ turn thinking off, send None); accepts -> sent as is. Red if: the level is hard-coded without checking caps / None again
     llm, cl = _llm(None, _res(ok=True, text="x"), _res(ok=True, text="y"), efforts=("xhigh",))
     llm.chat([], [], effort="medium")
     llm.chat([], [], effort="xhigh")
-    assert [c["thinking"] for c in cl.calls] == [None, "xhigh"]
+    assert [c["thinking"] for c in cl.calls] == ["xhigh", "xhigh"]
     llm2, cl2 = _llm(None, _res(ok=True, text="x"), _res(ok=True, text="y"), efforts=("low", "medium", "xhigh"))
     llm2.chat([], [], effort="medium")
-    llm2.chat([], [])
-    assert [c["thinking"] for c in cl2.calls] == ["medium", None]
+    llm2.chat([], [])                         # no effort passed = medium, not None (thinking off)
+    assert [c["thinking"] for c in cl2.calls] == ["medium", "medium"]
 
 
 def test_tool_calls_pass_through():
@@ -924,9 +914,9 @@ def test_images_fall_to_codex_via_staged_copy_and_are_cleaned(tmp_path):
 def test_codex_argv_has_image_flag_before_json_and_stdin_prompt_last(tmp_path, monkeypatch):
     # Fails if: `-i` is a multi-value flag, so with no flag after it the trailing "-" (stdin prompt) is swallowed as an image
     _codex_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
+    pool = _pool(tmp_path)
     run = CodexRun({"acc-1": codex_ok()})
-    _codex(run, creds, tmp_path).run(AR.AgentTask(**TASK, images=("/x/a.png", "/x/b.png")), cwd=tmp_path)
+    _codex(run, pool).run(AR.AgentTask(**TASK, images=("/x/a.png", "/x/b.png")), cwd=tmp_path)
     argv = run.calls[0]["argv"]
     assert argv[-1] == "-" and argv[argv.index("-i") + 1] == "/x/a.png" and argv[-2] == "--json"
     assert argv.count("-i") == 2
@@ -946,15 +936,15 @@ def test_codex_always_passes_model_from_gideon_tier_table(tmp_path, monkeypatch)
     """runner always passes -m <value from Gideon's tier table> to codex; explicit values override the table; the review tier reads codex.review.
     Fails if: the -m splice is removed / back to "omit when empty" -> the normal-task assertion fails."""
     _codex_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
+    pool = _pool(tmp_path)
     run = CodexRun({"acc-1": codex_ok()})
-    b = _codex(run, creds, tmp_path)
+    b = _codex(run, pool)
     b.run(AR.AgentTask(**TASK, tools="read", codex_model="gpt-x", codex_effort="low"), cwd=tmp_path)
     a = run.calls[0]["argv"]
     assert a[a.index("-m") + 1] == "gpt-x" and 'model_reasoning_effort="low"' in a and a[-1] == "-"
     b.run(AR.AgentTask(**TASK, tools="read"), cwd=tmp_path)
     a = run.calls[1]["argv"]
-    assert a[a.index("-m") + 1] == "gpt-6-luna" and 'model_reasoning_effort="high"' in a
+    assert a[a.index("-m") + 1] == "gpt-6.2-sol" and 'model_reasoning_effort="high"' in a
     b.run(AR.AgentTask(**TASK, tools="read", tier="review"), cwd=tmp_path)
     assert run.calls[2]["argv"][run.calls[2]["argv"].index("-m") + 1] == "gpt-6.2-sol"
 
@@ -974,16 +964,15 @@ def test_claude_argv_carries_effort_from_tier_and_explicit_overrides(monkeypatch
     assert "--effort" not in CL.argv_for("claude", AR.AgentTask(**TASK))
 
 
-def test_claude_backend_run_passes_effort_to_cli(tmp_path, monkeypatch):
-    # Fails if: ClaudeBackend.run drops --effort, or does not clamp max back to high
+def test_claude_backend_run_passes_effort_to_cli(tmp_path, monkeypatch, fakepool):
+    # Red if: ClaudeBackend.run drops --effort, or does not clamp max back to high (bl-cf1a57c7)
     _claude_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
     seen = []
 
     def run(argv, **kw):
         seen.append(argv)
         return subprocess.CompletedProcess(argv, 0, '{"verdict":"real"}', "")
-    att, _ = _claude(run, creds, tmp_path).run(
+    att, _ = _claude(run, fakepool).run(
         AR.AgentTask(**TASK, tier="review", claude_model="claude-opus-5-5", claude_effort="max"), cwd=tmp_path
     )
     assert att.status == "ok"

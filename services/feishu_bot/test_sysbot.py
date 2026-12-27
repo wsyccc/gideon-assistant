@@ -259,11 +259,11 @@ def run_hi(e, reg, dirs, rf, llm=None, bl=None, fs=None):
 
 
 def test_approved_plan_is_replied_with_review_conclusion_and_asks_for_do(reg, dirs):
-    # reply without the review verdict / without the "do it" hint → fails
+    # reply lacks the reviewed plan / does not point at the confirm button → fails
     calls = []
     tag, fs, bl = run_hi(ev("怎么处理"), reg, dirs, refiner("approved", calls=calls))
     out = fs.replies[0][1]
-    assert tag == "replied" and "审过的方案" in out and "审稿" not in out and "回「做」" in out
+    assert tag == "replied" and "审过的方案" in out and "审稿" not in out and SB.PLAN_CONFIRM in out and "回「做」" not in out
     assert calls[0][1].startswith("初稿") and calls[0][0].level == "high" and bl.items() == []   # may end with the "inferred from the thread" mark
 
 
@@ -271,14 +271,14 @@ def test_unapproved_plan_is_not_replied_as_plan_and_do_refused(reg, dirs):
     # a plan that failed review still offered / still executable → fails
     tag, fs, bl = run_hi(ev("怎么处理"), reg, dirs, refiner("unconverged", plan="草案", review="还有硬伤", reviewer="claude"))
     out = fs.replies[0][1]
-    assert "草案" in out and "没把握" in out and "审稿" not in out and "还有硬伤" not in out and "回「做」" not in out   # plan still shown, just not executable directly
+    assert "草案" in out and "没把握" in out and "审稿" not in out and "还有硬伤" not in out and SB.PLAN_CONFIRM not in out   # plan still shown, just not executable directly
     tag, fs, bl = run_hi(ev("做", mid="om_2"), reg, dirs, refiner("approved"), bl=bl)
     assert tag == "do-scheduled" and bl.items() == [] and "没通过审稿" in fs.replies[0][1]
 
 
 def test_reviewer_unavailable_is_not_passed(reg, dirs):
     tag, fs, _ = run_hi(ev("怎么处理"), reg, dirs, refiner("reviewer_unavailable", plan="草案", review="codex:unavailable"))
-    assert "草案" in fs.replies[0][1] and "没核对过" in fs.replies[0][1] and "审稿" not in fs.replies[0][1] and "回「做」我才动手" not in fs.replies[0][1]
+    assert "草案" in fs.replies[0][1] and "没核对过" in fs.replies[0][1] and "审稿" not in fs.replies[0][1] and SB.PLAN_CONFIRM not in fs.replies[0][1]
 
 
 @pytest.mark.parametrize("q", ["这些软件都是团队仓库的吧,有哪些漏洞", "哪些是 dev-harness 或团队仓那边的"])
@@ -294,7 +294,7 @@ def test_plan_with_only_minor_comments_passes_and_adds_one_line(reg, dirs):
     from gideon.agents.high import HighResult
     rf = lambda task, draft: HighResult("approved", plan="方案", review="ok", reviewer="codex", rounds=[{"round": 1}], minor=3)
     _, fs, _ = run_hi(ev("怎么处理"), reg, dirs, rf)
-    assert "小建议" not in fs.replies[0][1] and "回「做」" in fs.replies[0][1]   # minor review comments are not exposed
+    assert "小建议" not in fs.replies[0][1] and SB.PLAN_CONFIRM in fs.replies[0][1]   # minor review comments are not exposed
 
 
 def test_review_prompt_blocks_only_on_three_cases_and_one_revise_round():
@@ -332,6 +332,26 @@ def test_model_plan_requires_reviewed_text_and_delivery(reg, dirs, monkeypatch, 
     if expected == "approved":
         assert SB.plain.problem(fs.replies[-1][1]) is None and "可执行方案" in fs.replies[-1][1]
     assert bl.items() == []
+
+
+def test_system_plan_confirmation_targets_the_verified_text_recovery(reg, dirs, monkeypatch):
+    # Recovering the full plan while still bound to the card id missing a section gets the re-send confirm rejected.
+    from gideon.agents.runner import AgentResult
+
+    monkeypatch.setattr(B, "TURN_RUNNER", lambda task: AgentResult(ok=True, data={"actions": ["propose"]}))
+
+    class RecoveredReply(FakeFs):
+        def reply_text(self, mid, text, *, key, in_thread=True):
+            return {**super().reply_text(mid, text, key=key, in_thread=in_thread),
+                    "body_message_ids": ["om_recovered"], "readback": ["ok"]}
+
+    review = refiner("approved", plan="可执行方案")
+    _, _, bl = run_hi(ev("怎么处理"), reg, dirs, review, fs=RecoveredReply())
+    plan = B._load(dirs[1] / SB.PLANS_FILE, {})[ROOT]
+    assert plan["reply_mids"] == ["om_recovered"]
+    monkeypatch.setattr(B, "TURN_RUNNER", lambda task: AgentResult(ok=True, data={"actions": ["sys_do"]}))
+    tag, _, _ = run_hi({**ev("做", mid="om_2"), "parent_id": "om_recovered"}, reg, dirs, review, bl=bl)
+    assert tag == "do-scheduled" and len(bl.items()) == 1
 
 
 def test_model_cannot_treat_reply_to_coordinator_as_notification_repair(reg, dirs, monkeypatch):
@@ -476,7 +496,7 @@ def test_gap_without_trying_is_bounced_once_then_model_reads(env):
     # removing the "read before judging" rejection → the first "can't do that yet" becomes a gap → fails
     tmp, fleet, _ = env
     llm = FakeLlm({"content": "这个我还不会,没有 fleet.json"},
-                  call("read_evidence_file", {"path": str(fleet)}), {"content": "按环境:团队仓库 backacme-backend"})
+                  call("read_evidence_file", {"path": str(fleet)}), {"content": "按环境:团队仓库 acme-backend"})
     tag, fs = drun(env, "哪些是团队仓库", llm)
     assert "团队仓库" in fs.replies[0][1] and not (tmp / "gaps.json").exists()
 
@@ -519,7 +539,7 @@ def test_followup_in_thread_escalates_to_xhigh(env):
     assert efforts == ["medium"]          # thinking on by default
     efforts.clear()
     drun(env, "现在几点", L2({"content": "好"}), fs=FakeFs([thread[0]]), mid="om_3")
-    assert efforts == [None]              # instant read-only questions: thinking off (no effort)
+    assert efforts == ["medium"]          # instant read-only questions use medium too (thinking is never off; fails if decide goes back to off)
 
 
 def test_notify_deliver_records_evidence_paths():

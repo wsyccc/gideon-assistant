@@ -58,10 +58,10 @@ def pick(reg: Registry, text: str, domains: tuple[Domain, ...] | None = None, to
     return sorted(score, key=lambda c: (-score[c], order[c]))[:top_n]
 
 
-def list_all(reg: Registry) -> str:
+def list_all(reg: Registry, hidden: tuple[str, ...] = ()) -> str:
     out = []
     for c in reg.capabilities:
-        if c.status != "enabled":
+        if c.status != "enabled" or c.id in hidden:
             continue
         ps = ", ".join(f"{p.name}{'' if p.required else '?'}:{p.type}" for p in c.params) or "none"
         out.append(f"{c.id}[{c.kind}] {c.title.split('(')[0][:40]}; params: {ps}")

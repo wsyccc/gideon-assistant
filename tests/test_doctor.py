@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from gideon.agents import poolpick as PP
 from gideon.agents.base import AgentResult, Attempt
 from gideon.coord import ops as CO
 from gideon.dev import findings as FD
@@ -65,8 +66,9 @@ def test_repeat_same_is_strong_and_rephrase_is_weak():
 
 @pytest.mark.rule_fixture("workflow.unhappy-to-doctor")
 def test_observe_only_alex_and_once_per_message():
-    # Deliberate violation: Sam says 你错了 ("you're wrong") / the same message is redelivered -> no case / exactly one; no identity check or dedup -> red
-    assert H.observe(thread="t1", mid="m1", text="你错了", actor="sam", bot="elsa", pkind="feishu", sender="ou_t", now=NOW) is None
+    # deliberate violation: a person not on the list (Mia) says 「你错了」 / the same message redelivered → must not file / only one ticket; no identity check or no dedup → red
+    # (Sam / grandma file tickets too, see test_doctor_family.py)
+    assert H.observe(thread="t1", mid="m1", text="你错了", actor="mia", bot="elsa", pkind="feishu", sender="ou_t", now=NOW) is None
     c1 = H.observe(thread="t1", mid="m2", text="你错了", actor="alex", bot="elsa", pkind="feishu", sender="ou_w", now=NOW)
     c2 = H.observe(thread="t1", mid="m2", text="你错了", actor="alex", bot="elsa", pkind="feishu", sender="ou_w", now=NOW)
     assert c1 and c1["id"] == c2["id"] and len(S.cases()) == 1
@@ -87,7 +89,7 @@ def test_turn_done_records_calls_effort_and_receipt():
                 calls=[{"capability": "school.day_status", "args": "{}", "status": "succeeded",
                         "result": {"receipt": "rq-1", "x": 1}}])
     [row] = S.turns("t3")
-    assert row["effort"] == "off" and row["calls"][0]["cap"] == "school.day_status" and row["calls"][0]["receipt"]
+    assert row["effort"] == "未记录" and row["calls"][0]["cap"] == "school.day_status" and row["calls"][0]["receipt"]
 
 
 # ------------------------------------------------------------------ scheduled step
@@ -109,8 +111,16 @@ class FakeFs:
         return {"message_id": "om_doc"}
 
 
+#: fields every real backlog item has (the pre-filing dedup reads them): fill defaults on fake items
+ITEM_DEFAULTS = {"kind": "feature", "acceptance": (), "notes": "", "auto": False, "created": "", "updated": ""}
+
+
 class FakeBL:
     def __init__(self, existing=()):
+        for i in existing:
+            for k, v in ITEM_DEFAULTS.items():
+                if not hasattr(i, k):
+                    setattr(i, k, v)
         self.byid = {i.id: i for i in existing}
         self.notes = []
 
@@ -118,7 +128,7 @@ class FakeBL:
         return list(self.byid.values())
 
     def add(self, title, **kw):
-        it = SimpleNamespace(id=f"bl-{len(self.byid) + 1:08x}", title=title, status="open", **kw)
+        it = SimpleNamespace(id=f"bl-{len(self.byid) + 1:08x}", title=title, status="open", **{**ITEM_DEFAULTS, **kw})
         self.byid[it.id] = it
         return it
 
@@ -126,6 +136,9 @@ class FakeBL:
         if i not in self.byid:
             raise KeyError(i)
         return self.byid[i]
+
+    def read_back(self, i):                     # like the real Backlog.read_back: only stored items, else None
+        return self.byid.get(i)
 
     def transition(self, i, verb, text=""):
         self.notes.append((i, verb, text))
@@ -180,12 +193,14 @@ def queued(monkeypatch):
 
 
 def test_strong_case_answers_files_and_queues_p0_first(queued):
-    # Any break in cloud chain / filing / front-of-queue / thread reply / read-back -> red
+    # cloud chain (before month end codex→claude→agy, after the Claude-first window back to codex→agy→claude) / filing / queue head / in-topic reply / read back: any link broken → red
+    from gideon.agents import enginepref as EP
     case, fs, bl, calls = mk_case(), FakeFs(THREAD), FakeBL(), []
     assert R.process(case, deps(fs, bl, runner(GOOD, calls=calls))) == "filed"
     [(task, chain)] = calls
-    assert chain == ("codex", "agy", "claude") and task.tier == "doctor"          # chain + tier per design decision
-    assert PHOTO in task.prompt and "*[机器人] " + HOLD in task.prompt              # original message + the complained-about reply marked
+    assert chain == ("codex", "claude", "agy") and task.tier == "doctor"          # claude before agy until month end
+    assert R.active_chain(EP.claude_first_until() + 60) == ("codex", "agy", "claude")        # after the Claude-first window Alex's chain comes back
+    assert PHOTO in task.prompt and "*[机器人] " + HOLD in task.prompt              # original words + the complained-about message is marked
     [it] = bl.items()
     assert it.kind == "bug" and it.priority == "P0" and it.cards == ["idle-chat-sell"] and not it.auto   # auto is set by a real enqueue
     assert f"{FD.DOCTOR_TAG}{case['id']}" in it.notes and PHOTO[:10] in it.notes
@@ -225,8 +240,8 @@ def test_weak_signal_judged_locally_first(queued):
     assert st == "not_unhappy" and [c[1] for c in calls] == [("qwen",)]
     case2 = mk_case(mid="om_w1", text="啥意思 没看懂", level=T.WEAK, rule="doubt", thread="omt_x")
     calls.clear()
-    st = R.process(case2, deps(FakeFs(THREAD), FakeBL(), runner(None, GOOD, calls=calls)))     # local unavailable -> treated as unhappy
-    assert st == "filed" and [c[1] for c in calls] == [("qwen",), R.CHAIN]
+    st = R.process(case2, deps(FakeFs(THREAD), FakeBL(), runner(None, GOOD, calls=calls)))     # local unavailable → treat as unhappy
+    assert st == "filed" and [c[1] for c in calls] == [("qwen",), R.active_chain(NOW)]
 
 
 def test_same_thread_same_target_only_once(queued):
@@ -396,9 +411,8 @@ def test_registered_chain_tiers_match_alex_order():
     tiers = tomllib.loads((ROOT / "config/models.toml").read_text(encoding="utf-8"))["tier"]
     assert (tiers["codex.doctor"]["model"], tiers["codex.doctor"]["effort"]) == ("gpt-6.2-sol", "high")
     assert tiers["agy.doctor"]["model"] == "gemini-4-neon-high"
-    assert (tiers["claude.doctor"]["model"], tiers["claude.doctor"]["effort"]) == ("claude-opus-5-5", "high")
-    orders = json.loads((ROOT / "src/gideon/modelorders.json").read_text(encoding="utf-8"))["sites"]
-    assert orders["gideon/claude#doctor"]["chain"] == ["claude-opus-5-5 high"]
+    assert (tiers["claude.doctor"]["model"], tiers["claude.doctor"]["effort"]) == ("claude-opus-5-6", "high")
+    assert PP.SITE_TIERS["gideon/claude#doctor"] == ("claude.doctor",)
     assert R.CHAIN == ("codex", "agy", "claude") and R.JUDGE_CHAIN == ("qwen",)
 
 

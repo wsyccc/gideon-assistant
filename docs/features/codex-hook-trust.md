@@ -14,6 +14,6 @@ tests = ["tests/test_codexhooks.py"]
   ⛔ callers must not treat that as "fine".
 - `problems()` / `remedy_toml()`: for every untrusted hook (`untrusted` / `modified`, not `trusted` / `managed`), emits a
   `[hooks.state."<key>"]` snippet (with the real `currentHash`) ready to paste into `~/.codex/config.toml`.
-- ⛔ This module **only detects; it never writes** `~/.codex/config.toml`. Writing a trust hash is itself blocked by Claude
-  Code's own tool-call guardrail as a "security weakening" (unrelated to Gideon's gates; see the design doc for evidence),
-  so the write is left to the owner or to a process outside that guardrail.
+- ⛔ This module **only detects; it never writes** `~/.codex/config.toml` (the default home belongs to the owner / dev harness; writing needs the owner's interactive approval).
+- Dispatch sessions: trust follows CODEX_HOME, so `codexdev.trust_hooks` writes trusted_hash (the currentHash from `query(env=…)`) into the **session's own** dir and reads it back; criterion `session_status` (all trusted|managed and a PreToolUse exists).
+  `codex-hooks status|oneline --session` probes once the same way (fleet `codex_session_hooks`).

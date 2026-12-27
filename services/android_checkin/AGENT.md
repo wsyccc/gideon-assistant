@@ -55,3 +55,6 @@ supervisor agent with a model fallback chain; scheduled runs; results pushed to 
 5. **After writing, record new coordinates / pitfalls / features in the right doc** (sub AGENT.md / this index /
    docs/) so the next run is easier (see REVIEW_GUIDE).
 6. Touch only the apps relevant to the task; all operations go through adb; portrait orientation is locked by the scripts -- don't change it.
+- The SIM is receive-only: `adb shell` passes a code gate (`autocheckin/phoneguard.py`; dialling / sending SMS / the answer key / reading SMS are all blocked,
+  and logged to `state/phone/violations.jsonl`); before touching the UI it waits out an incoming call. Bare `adb` goes through the `guardbin/adb` shell. Spec: `docs/design/phone-guard.md`.
+- **The only way to the MI 6** = `auto_checkin/guardbin/adb` (server): bare `adb` (absolute paths included) in a session / over ssh is refused by the door, ⛔ never call `adb.real` directly.

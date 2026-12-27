@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from .. import config as C
 from ..coord import ops
-from ..core.executor import BeforeEffectError
+from ..core.executor import BeforeEffectError, ReadbackError
 
 
 def _bl(ctx):
@@ -52,35 +52,56 @@ def backlog_show(params, ctx):
     return _guard(lambda: ops.show(_bl(ctx), str(params["id"])))
 
 
+def backlog_search(params, ctx):
+    _owner(ctx)
+    return _guard(lambda: ops.search(_bl(ctx), str(params["q"]), with_done=bool(params.get("with_done"))))
+
+
+def _topic(ctx) -> str:
+    """Which topic this call came from (the origin the Feishu bot carries; decided by code, ⛔ not filled by the model)."""
+    o = getattr(ctx, "origin", None) or {}
+    return str(o.get("root_id") or o.get("message_id") or "")
+
+
 def backlog_add(params, ctx):
     _owner(ctx)
     exp, hint = C.registry().resolve_expert(str(params.get("expert") or "gideon-dev"))   # alias normalization; unknown -> return the registry so the model can pick
     if exp is None:
         raise BeforeEffectError(hint)
     bl = _bl(ctx)
-    it = _guard(lambda: ops.add(
+    got = _guard(lambda: ops.add(
         bl, title=str(params["title"]), kind=str(params.get("kind") or "feature"), priority=str(params.get("priority") or "P1"),
         expert=exp.id, acceptance=str(params.get("acceptance") or ""),
-        notes=str(params.get("notes") or ""), auto=bool(params.get("auto", False))))
-    return {"id": it.id, "title": it.title, "auto": it.auto, "uid": getattr(bl, "last_uid", "")}
+        notes=str(params.get("notes") or ""), auto=bool(params.get("auto", False)), topic=_topic(ctx),
+        distinct_from=str(params.get("distinct_from") or "")))
+    it = got.item
+    say = got.reused() or f"建了排期 {it.id}「{it.title}」。{got.also()}"
+    return {"id": it.id, "title": it.title, "auto": it.auto, "uid": got.uid, "created": got.created,
+            "entry": got.entry, "message": say}
 
 
 def _read_back(ctx, result):
-    """Read back from the source of truth only: DB disconnected / unknown outcome propagates -> executor records unknown;
-    only in the outbox and not yet in the DB -> None.
+    """Read back from the source of truth only: DB disconnected / unknown outcome propagates; only in the outbox and not yet
+    in the DB -> ReadbackError (both mean "the read-back itself failed"; the executor write graph re-reads with backoff).
     ⛔ Do not use `get()`: offline it falls back to an optimistic "cache + outbox" view and would report an unlanded write
-    as read back. -> (item or None, whether this op's uid landed). Empty uid (file mode) counts as True."""
+    as read back. -> (item, True). Empty uid (file mode) only checks that the item exists."""
     bl = _bl(ctx)
     it = bl.read_back(result["id"])
     uid = result.get("uid") or ""
-    return it, (bl.op_landed(uid) if uid else True)
+    landed = bl.op_landed(uid) if uid else True
+    if it is None or not landed:     # only in the outbox: in the DB only after resubmit -> read-back error, re-read with backoff, ⛔ not "no effect"
+        raise ReadbackError(f"{result['id']} 这次操作还在 outbox,库里没有(补交后再读)")
+    return it, landed
 
 
 def verify_add(params, result, ctx):
     it, landed = _read_back(ctx, result)
-    if it is None:
-        return False, {"status": "not_in_store"}
-    return landed and it.title == result["title"] and it.status == "open", {"status": it.status, "op_landed": landed}
+    created = result.get("created", True)
+    if created:
+        ok = it.title == result["title"] and it.status == "open"
+    else:                       # deduplicated reuse: that item exists and the appended note (if any) is really in the DB
+        ok = (not result.get("entry") or result["entry"] in it.log) and (not result.get("auto") or it.auto)
+    return landed and ok, {"status": it.status, "op_landed": landed, "created": created}
 
 
 def _note_like(verb):
@@ -97,8 +118,6 @@ backlog_note, backlog_reopen, backlog_drop = _note_like("note"), _note_like("reo
 
 def verify_transition(params, result, ctx):
     it, landed = _read_back(ctx, result)
-    if it is None:
-        return False, {"status": "not_in_store"}
     want = {"reopen": "open", "drop": "dropped"}.get(result["verb"])
     # Require *this* log entry (timestamp + verb: reason) in the DB plus the uid landed; ⛔ checking only that the last entry
     # starts with the verb would let an older note stand in for one that never landed
@@ -113,7 +132,7 @@ def queue_status(params, ctx):
 
 def queue_add(params, ctx):
     _owner(ctx)
-    r = _guard(lambda: ops.queue_add(_bl(ctx), _ids(params["ids"])))
+    r = _guard(lambda: ops.queue_add(_bl(ctx), _ids(params["ids"]), only_open=bool(params.get("only_open"))))
     return {"queued": r.queued, "skipped": r.skipped}
 
 
@@ -128,8 +147,7 @@ def queue_insert_after(params, ctx):
 
 
 def verify_queue(params, result, ctx):
-    from ..dev import dispatch as D
-    now = D.order_ids()
+    now = ops.order_ids()          # read back on the dispatch machine (others go via ssh)
     ok = all(i in now for i in result["queued"])
     if ok and result.get("after") == ops.FRONT and result["queued"]:
         ok = now.index(result["queued"][0]) == 0
@@ -149,8 +167,8 @@ def queue_resume(params, ctx):
 
 
 def verify_pause(params, result, ctx):
-    from ..dev import dispatch as D
-    return D.drained() == result["paused"], {"paused": D.drained()}
+    now = ops.paused()
+    return now == result["paused"], {"paused": now}
 
 
 def dispatch_status(params, ctx):

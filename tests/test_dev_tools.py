@@ -49,6 +49,17 @@ def test_gen_removes_stale_expert_files(tmp_path):
     assert not stale.exists()
 
 
+def test_gen_generate_restores_root(tmp_path):
+    # Red if: after generate(tmp repo root) gen._ROOT still points at the temp dir → later expert_md in the same process finds no feature cards
+    # and the capability table's card column becomes all —, so tests/test_experts.py fails at random by order (hit under full xdist)
+    (tmp_path / "config").mkdir()
+    for f in (ROOT / "config").glob("*.toml"):
+        (tmp_path / "config" / f.name).write_text(f.read_text())
+    before = gen._ROOT[0]
+    gen.generate(tmp_path)
+    assert gen._ROOT[0] == before
+
+
 @pytest.mark.parametrize("cmd", [
     "git commit --no-verify -m x",
     "git push --no-verify origin main",
@@ -89,6 +100,8 @@ def test_repo_git_hooks_are_installed():
     p = subprocess.run(["git", "-C", str(ROOT), "config", "core.hooksPath"], capture_output=True, text=True)
     if p.returncode not in (0, 1):
         pytest.skip("not in a git repo")
+    if not p.stdout.strip() and not (Path.home() / ".config" / "gideon" / "host.toml").exists():
+        pytest.skip("standalone checkout (bin/bootstrap --standalone): no host identity, so no git hooks either")
     assert p.stdout.strip() == "githooks", "run bin/bootstrap"
     assert (ROOT / "githooks" / "pre-push").stat().st_mode & 0o111
     assert (ROOT / "githooks" / "pre-commit").stat().st_mode & 0o111   # backstop of the non-dev-machine write gate
@@ -97,7 +110,7 @@ def test_repo_git_hooks_are_installed():
 def test_session_context_states_unified_agent_order():
     # Red when: the session-start injection loses the unified order, and new sessions start claude themselves / configure separate accounts
     text = hooks.session_context()
-    assert "Qwen -> Codex (auto account switch)" in text and "Claude (auto switch on rate limit)" in text and "no separate accounts" in text
+    assert "Qwen -> Codex (auto account switch) -> agy" in text and "Claude (auto switch on rate limit" in text and "no separate accounts" in text
 
 
 def test_closeout_discipline_reaches_gideon_dev_and_review_guide():
@@ -117,7 +130,9 @@ def test_closeout_discipline_reaches_gideon_dev_and_review_guide():
 
 def test_review_guide_states_unified_agent_order():
     rg = (ROOT / "REVIEW_GUIDE.md").read_text()
-    assert "Qwen → Codex → Claude" in rg      # red when: iron rule 8 no longer states the unified call order
+    rule = (ROOT / "rules/safety/safety.agent-via-runner.md").read_text()
+    assert "safety.agent-via-runner" in rg          # Red if: rule 8 no longer points at the rule, or the rule no longer states the unified call order (incl. agy)
+    assert "Qwen → Codex → agy → Claude" in rule
 
 
 def test_session_context_tells_dispatch_session_not_to_start_relay(monkeypatch):

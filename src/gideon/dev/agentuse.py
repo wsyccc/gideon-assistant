@@ -20,6 +20,7 @@ Docs: `docs/design/agent-use-registry.md`.
 from __future__ import annotations
 
 import ast
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,10 +33,10 @@ MIN_FIELD_CHARS = 10
 #: Definition file of the unified call entry — `run_agent` is defined here; not a "call site".
 DEFINITION_FILES = {
     "src/gideon/agents/runner.py",
+    "src/gideon/agents/structured.py",
     "src/gideon/agents/base.py",
     "src/gideon/agents/claude.py",
     "src/gideon/agents/codex.py",
-    "src/gideon/agents/cooldown.py",
     "src/gideon/agents/creds.py",
     "src/gideon/agents/__init__.py",
     "src/gideon/dev/agentuse.py",
@@ -46,6 +47,10 @@ DEFINITION_FILES = {
 DIRECT_BYPASS_FILES = {
     "services/android_checkin/auto_checkin/autocheckin/alex_agent.py",
 }
+
+
+#: a call name containing one of these = uses an agent (`run_structured` = wants a structured result; still run_agent inside)
+CALL_MARKS = ("run_agent", "run_structured")
 
 
 class AgentUseError(ValueError):
@@ -61,6 +66,10 @@ class Use:
     why_not_code: str
     output_check: str
     fallback: str
+    label: str = ""                    # Chinese by design: feature name on the model panel
+    level: str = ""                    # which level's model order (agents/modelprefs.LEVELS)
+    tier: str = ""                     # which model group (defaults to level)
+    order: tuple[str, ...] = ()        # order hard-coded in code (panel marks it as an exception)
 
 
 def _runtime_files(root: Path):
@@ -90,9 +99,9 @@ def call_sites_in_text(text: str) -> bool:
     except (SyntaxError, ValueError):
         return False
     for n in ast.walk(tree):
-        if isinstance(n, ast.Name) and "run_agent" in n.id:
+        if isinstance(n, ast.Name) and any(m in n.id for m in CALL_MARKS):
             return True
-        if isinstance(n, ast.Attribute) and "run_agent" in n.attr:
+        if isinstance(n, ast.Attribute) and any(m in n.attr for m in CALL_MARKS):
             return True
     return False
 
@@ -128,6 +137,10 @@ def load_uses(root: Path) -> list[Use]:
             why_not_code=str(row.get("why_not_code", "")),
             output_check=str(row.get("output_check", "")),
             fallback=str(row.get("fallback", "")),
+            label=str(row.get("label", "")),
+            level=str(row.get("level", "")),
+            tier=str(row.get("tier", "")),
+            order=tuple(str(x) for x in row.get("order") or ()),
         ))
     return out
 
@@ -139,6 +152,21 @@ def field_problems(use: Use) -> list[str]:
         v = getattr(use, f).strip()
         if len(v) < MIN_FIELD_CHARS:
             bad.append(f"{use.id or '(no id)'}.{f} is empty or too short (<{MIN_FIELD_CHARS} chars, looks like boilerplate): {v!r}")
+    return bad
+
+
+def panel_problems(use: Use) -> list[str]:
+    """Fields the model panel needs: Chinese name + level (else the feature is invisible / shows an internal id); tier / order must be registered values."""
+    from ..agents.modelprefs import ENGINE_LABELS, LEVELS
+    who, bad = use.id or "(no id)", []
+    if not re.search(r"[\u4e00-\u9fff]", use.label):
+        bad.append(f"{who}.label must be a Chinese feature name (shown on the model panel, ⛔ internal ids): {use.label!r}")
+    if use.level not in LEVELS:
+        bad.append(f"{who}.level must be one of {' / '.join(LEVELS)}: {use.level!r}")
+    if use.tier and use.tier not in {x.tier for x in LEVELS.values()}:
+        bad.append(f"{who}.tier unknown: {use.tier!r}")
+    if set(use.order) - set(ENGINE_LABELS):
+        bad.append(f"{who}.order has unknown engines: {list(use.order)}")
     return bad
 
 
@@ -170,7 +198,10 @@ def problems(root: Path) -> list[str]:
             seen_files[u.file] = u.id
         if not u.file or not (root / u.file).is_file():
             out.append(f"{u.id} registers file={u.file!r}, which doesn't exist; delete or fix it")
-        out += field_problems(u)
+        out += field_problems(u) + panel_problems(u)
+    labels = [u.label for u in uses if u.label]
+    if dup_labels := sorted({x for x in labels if labels.count(x) > 1}):
+        out.append(f"duplicate Chinese feature names in {USES_FILE} (indistinguishable on the panel): " + ", ".join(dup_labels))
     found = call_sites(root)
     unregistered = sorted(found - set(seen_files))
     if unregistered:

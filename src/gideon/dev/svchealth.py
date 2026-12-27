@@ -2,7 +2,8 @@
 """Watchdog for "time since last success" of resident / scheduled services.
 
 Motivation: the photo backup once failed every run for a month without anyone noticing. cron / launchd commands `stamp` after every run
-(deploy.cron_line / launchd_plist append `bin/gideon-dev health stamp <id> $?` automatically; ⛔ services need no changes);
+(cron: deploy.cron_line via cronrun.py records it in the same process; launchd: launchd_plist appends
+`bin/gideon-dev health stamp <id> $?` to the command; ⛔ services need no changes);
 each runner's `service-health-<host>` runs `health check` on a timer: no success within max_silence → one Bark push to the owner
 via executor notify.owner_push (one push per silent period; cleared after recovery, pushed again on the next silence).
 
@@ -51,11 +52,16 @@ def parse_duration(s: str) -> int:
 
 
 def cron_period_sec(schedule: str) -> int | None:
-    """Recognizes only the common forms (`*/N * * * *`, `M * * * *`, `M H * * *`); otherwise None (no lower-bound check)."""
+    """Recognizes only the common forms (`H/N * * * *`, `H * * * *`, `H 4 * * *`, `* * * * *`, and the old `*/N`, `M`, `M H`),
+    otherwise None (no lower-bound check). H = the staggered minute deploy hashes from the id (stagger.py)."""
     f = schedule.split()
     if len(f) != 5 or f[2:] != ["*", "*", "*"]:
         return None
     mi, hr = f[0], f[1]
+    if mi == "*" and hr == "*":
+        return 60
+    if mi.startswith("H"):
+        mi = "*/" + mi[2:] if mi.startswith("H/") else "0"
     if hr == "*" and mi.startswith("*/") and mi[2:].isdigit():
         return int(mi[2:]) * 60
     if hr == "*" and mi.isdigit():
@@ -339,7 +345,7 @@ def executor_push(title: str, body: str, request_id: str, category: str = "servi
 def main_check(host: str, *, dry_run: bool = False) -> int:
     from .. import config as C
     from . import deploy as D
-    mine = [s for s in D.load_services(C.REPO_ROOT) if s.host == host]
+    mine = D.installed_here(D.load_services(C.REPO_ROOT), host)
     jl: list | None = None
 
     def pm2_ok(sv) -> bool:

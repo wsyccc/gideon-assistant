@@ -372,7 +372,7 @@ def handle_pre(
             return {
                 "decision": "deny",
                 "reason": (
-                    "⛔ Gideon background-work gate: headless agy sessions may not use `run_command(IsDaemon=true)` (the process exits when the turn ends, leaving an unattended orphan).\n"
+                    "⛔ Gideon background work gate: headless agy sessions may not use `run_command(IsDaemon=true)` (the process exits when the turn ends, leaving an unattended orphan).\n"
                     f"Correct path: drop IsDaemon and run it synchronously in the foreground, or manage its lifecycle explicitly before wrapping up; if a launcher really needs it → set {BG.WAIVER_ENV}=1."
                 ),
             }
@@ -430,7 +430,7 @@ def handle_stop(
         return {
             "decision": "continue",
             "reason": (
-                "⛔ Gideon background-work gate: headless agy session still has background tasks or subagents running (`fullyIdle: false`); it cannot end like this.\n"
+                "⛔ Gideon background work gate: headless agy session still has background tasks or subagents running (`fullyIdle: false`); it cannot end like this.\n"
                 "Correct path: wait for all background tasks and subagents to finish (`manage_task` / `manage_subagents`) before wrapping up."
             ),
         }

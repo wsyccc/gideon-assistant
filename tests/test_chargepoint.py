@@ -85,6 +85,19 @@ def test_real_price_parsed():
     assert CP.describe(p) == "充电 2 CAD/小时,每次 0.25 服务费,停车前 3 小时免费、之后 3 CAD/小时"
 
 
+def test_price_set_by_is_informational_not_unknown():
+    # Red if: the station pricing having the extra priceSetBy marks it all incomplete → the unplug reminder falls back to a fixed 3h and the free period is lost
+    p = CP.parse_price({**REAL_PRICE, "priceSetBy": "OWNER"})
+    assert p["ok"] and p["unknown"] == [] and p["free_s"] == 10800 and p["park_rate"] == 3.0
+
+
+def test_only_metadata_price_is_not_free():
+    # Red if: stationPrice with only currency / priceSetBy counts as ok=True (taken as no idle fee → no unplug nudge, no fixed-3h fallback)
+    p = CP.parse_price({"currencyCode": "CAD", "priceSetBy": "OWNER"})
+    assert not p["ok"] and p["unknown"] and CP.free_until(p, NOW) is None
+    assert not CP.parse_price({"currencyCode": "CAD", "priceSetBy": "OWNER", "taxes": []})["ok"]
+
+
 def test_estimate_matches_32_real_sessions():
     # Fails if: the estimate formula changes (parking fee not by session time / service fee dropped / energy fee by session time) and no longer matches the 32 real payments
     p = CP.parse_price(REAL_PRICE)

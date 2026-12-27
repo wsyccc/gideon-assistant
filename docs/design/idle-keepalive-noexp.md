@@ -28,6 +28,19 @@ Design decision: never write copy asking the owner to patrol listings themselves
 - Only questions asked **after** the renewal count (`status.asked`; old questions fetched late by peek don't).
 - `RENEW` counts only as an exact `YES` / `NO`; "NO, could not verify" and similar = unstated, never an explicit NO.
 
+## Lessons from live runs (moved from `idle-keepalive.md`)
+
+- When the prompt said "do not call any tools", Muse answered that it had no tool to check: reading "Your listings"
+  needs its read-only tools, so forbid only the write tools (renew / reprice / ask_owner / record_sale) and ask for the
+  reply format afterwards (`gideon.muse_turn`, rq `idle-ka-<timestamp>`).
+
+## Price changes on the platform (split from `idle-keepalive.md`)
+
+The owner may change a price on Marketplace directly: current price in the listings read ≠ recorded `draft.price_cad` ->
+the record follows (`_price_step`, logs `keepalive.price_sync`, ⛔ no question; below the floor price it tells once). The
+current price is accepted only if the whole cell is a price (old reads without the `exact_price` flag write nothing);
+`price_at` counts as activity, and price-drop suggestions recount from it.
+
 ## Known leftovers
 
 peek may pick up a reply from before the renewal; a block with RENEW first NO then YES takes the first; edge cases in resending / withdrawing expiry cards; the streak doesn't break while status checks fail; old noexp cards queued before the upgrade.

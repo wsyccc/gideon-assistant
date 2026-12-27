@@ -15,6 +15,9 @@ for _p in (ROOT, ROOT / "src"):
 from services.mycity import otpmail as O
 
 T0 = datetime(2026, 12, 6, 13, 24, 0, tzinfo=timezone.utc).timestamp()     # moment the password was submitted
+# The authentication result Outlook stamps on a city OTP email (IP replaced)
+AUTH_OK = ("mx.microsoft.com 1; spf=pass (sender IP is\r\n 192.0.2.1) smtp.mailfrom=city.example; dkim=pass (signature was verified)\r\n"
+           " header.d=city.example;dmarc=pass action=none\r\n header.from=city.example;compauth=pass reason=100")
 OTP_SUBJ = "Verification code for MyCity login"
 
 
@@ -22,8 +25,8 @@ def idate(ts):
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%d-%b-%Y %H:%M:%S +0000")
 
 
-def msg(frm, subj, mid, body, at):
-    return {"from": frm, "subject": subj, "mid": mid, "body": body, "at": at}
+def msg(frm, subj, mid, body, at, auth=(AUTH_OK,)):
+    return {"from": frm, "subject": subj, "mid": mid, "body": body, "at": at, "auth": tuple(auth)}
 
 
 class FakeImap:
@@ -47,7 +50,8 @@ class FakeImap:
         return key, [str(self.uidvalidity).encode()]
 
     def _raw(self, m, header_only):
-        h = (f"From: City of Example City <{m['from']}>\r\nSubject: {m['subject']}\r\nMessage-ID: {m['mid']}\r\n"
+        auth = "".join(f"Authentication-Results: {a}\r\n" for a in m.get("auth") or ())
+        h = (auth + f"From: City of Example City <{m['from']}>\r\nSubject: {m['subject']}\r\nMessage-ID: {m['mid']}\r\n"
              f"Content-Type: text/plain; charset=utf-8\r\n\r\n")
         return (h if header_only else h + m["body"] + "\r\n").encode()
 
@@ -252,11 +256,11 @@ def test_fetch_only_peek():
 
 
 def test_sender_rules():
-    # Regression: domain matched by "contains" (city.example.evil.com / evilexamplecity.ca would pass)
+    # Regression: domain matched by "contains" (city.example.evil.com / evilcity.example would pass)
     assert O.from_examplecity("City <donotreply@city.example>")
     assert O.from_examplecity("x@mail.city.example")
     assert not O.from_examplecity("x@city.example.evil.com")
-    assert not O.from_examplecity("x@evilexamplecity.ca")
+    assert not O.from_examplecity("x@evilcity.example")
     assert O.is_otp("donotreply@city.example", OTP_SUBJ)
     assert not O.is_otp("donotreply@city.example", "MyCity Password Changed")
 
@@ -289,3 +293,74 @@ def test_connect_reads_token_only_on_server_and_never_writes_back():
     assert isinstance(box, O.Mailbox)
     assert posts[0] == ("post", "refresh_token") and posts[1][1] == "XOAUTH2"
     assert b"auth=Bearer acc-token" in posts[1][2]
+
+
+def test_forged_or_unsigned_otp_mail_is_not_used():
+    # Red if: only the forgeable From + subject are checked (a newer forged email takes the only submission), or a fake auth header inside the email counts
+    bad = ("mx.microsoft.com 1; spf=fail smtp.mailfrom=evil.example; dkim=none header.d=none;dmarc=fail header.from=city.example")
+    other = "mx.microsoft.com 1; dkim=pass (signature was verified) header.d=email.evil.example;dmarc=fail"
+    lookalike = "mx.microsoft.com 1; dkim=pass header.d=city.example.evil.example"
+    inbox = {1: otp_mail(T0 + 5, "111111", "<real@city.example>")}
+    for uid, auth in ((2, (bad,)), (3, (other,)), (4, (lookalike,)), (5, ()), (6, (bad, AUTH_OK))):
+        inbox[uid] = dict(otp_mail(T0 + 10 + uid, "999999", f"<fake{uid}@x>"), auth=auth)
+    box = O.Mailbox(FakeImap(inbox))
+    assert [r.uid for r in box.scan(T0)] == [1] and box.unsigned == 5
+    only_fake = O.Mailbox(FakeImap({2: inbox[2]}))
+    with pytest.raises(O.OtpError) as e:
+        O.wait_code(only_fake, T0, wait_s=0)
+    assert e.value.kind == "unsigned"
+    assert O.signed(f"Authentication-Results: {AUTH_OK}\r\n\r\n".encode())
+
+
+def test_mail_already_there_before_password_is_not_this_login_s_code():
+    # Red if: the previous login's code (receive time within clock skew) uses up the only submission while the new one has not arrived
+    fake = FakeImap({7: otp_mail(T0 - 30, "111111", "<prev@city.example>")})
+    box = O.Mailbox(fake)
+    stale = box.existing(T0)
+    assert stale == [O.sha16("<prev@city.example>")]
+    t = [T0]
+
+    def sleep(s):
+        t[0] += s
+        fake.boxes["INBOX"][8] = otp_mail(T0 + 12, "222222", "<now@city.example>")
+    code, ref = O.wait_code(box, T0, used=stale, clock=lambda: t[0], sleep=sleep, wait_s=60)
+    assert (code, ref.uid) == ("222222", 8)
+
+
+def test_old_codes_in_a_junk_folder_we_could_not_read_are_not_used():
+    # Red if: junk cannot be opened while recording old mail but opens while waiting, and the previous code (within skew) is submitted
+    fake = FakeImap(junk={7: otp_mail(T0 - 30, "111111", "<prev@city.example>")})
+    junk = fake.boxes.pop("JUNK")
+    box = O.Mailbox(fake)
+    assert box.existing(T0) == []
+    fake.boxes["JUNK"] = junk
+    assert box.scan(T0) == []
+    fake.boxes["INBOX"][8] = otp_mail(T0 + 12, "222222", "<now@city.example>")
+    assert [r.uid for r in box.scan(T0)] == [8]
+
+
+def test_junk_folder_is_resolved_once_per_login():
+    # Red if: LIST fails while recording (default name used), another junk folder is detected while waiting, and an old code comes from it
+    fake = FakeImap()
+    fake.LIST = [b'(\\HasNoChildren \\Junk) "/" Spam']
+    fake.boxes["SPAM"] = {7: otp_mail(T0 - 30, "111111", "<prev@city.example>")}
+    box, real_list = O.Mailbox(fake), fake.list
+    fake.list = lambda: (_ for _ in ()).throw(OSError("x"))
+    stale = box.existing(T0)
+    fake.list = real_list
+    assert box.scan(T0, used=stale) == []
+
+
+def test_trash_readback_rechecks_uidvalidity():
+    # Red if: the mailbox is rebuilt during the move and "not found under that UID" is reported as moved to trash
+    fake = FakeImap({30: otp_mail(T0, mid="<take@city.example>")})
+    real_uid = fake.uid
+
+    def uid(cmd, *args):
+        out = real_uid(cmd, *args)
+        if cmd == "MOVE":
+            fake.uidvalidity = 9
+        return out
+    fake.uid = uid
+    ref = O.Ref("INBOX", 7, 30, "<take@city.example>", OTP_SUBJ, T0)
+    assert O.Mailbox(fake).trash(ref).startswith("unknown:")

@@ -439,6 +439,20 @@ def test_state_fields_interval_small():
         assert f[k]["interval_seconds"] <= 10, k
 
 
+def test_charge_state_and_port_report_on_change_1221_replay():
+    """Replay: after Stopped (unplugged) the car reports Disconnected at 40 s and Starting (plugged back) at 150 s;
+    with DetailedChargeState throttled to 300 s both are held 5 minutes and the unplug is invisible. Red if: interval back to 300 → Disconnected lost."""
+    f = _ft_fields()
+    assert f["DetailedChargeState"]["interval_seconds"] <= 10 and f["ChargePortDoorOpen"]["interval_seconds"] <= 10
+    changes = [(0, "Stopped"), (40, "Disconnected"), (150, "Starting"), (300, "Charging")]
+    sent, _ = _deliver(changes, f["DetailedChargeState"]["interval_seconds"])
+    assert [v for _, v in sent] == ["Stopped", "Disconnected", "Starting", "Charging"]
+    sent300, _ = _deliver(changes, 300)    # old config = the bug: only Stopped, Charging, no Disconnected between
+    assert [v for _, v in sent300] == ["Stopped", "Charging"]
+    # the energy counter is a continuous increment, interval not lowered (1 s would report every 0.1 kWh): still 300 s + the 0.1 kWh change threshold
+    assert f["ACChargingEnergyIn"] == {"interval_seconds": 300, "minimum_delta": 0.1}
+
+
 def test_door_entity_unavailable_when_disconnected_and_connectivity_sensor():
     # Red: door availability_topic removed, the Connectivity entity gone, or the connectivity record not wired to mqtt (the latest-connection automation
     # subscribes to it; doors / Connectivity follow the automation's connectivity_latest; behavior replays in test_connectivity_latest_replay_1121_*)

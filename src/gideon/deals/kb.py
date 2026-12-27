@@ -816,7 +816,7 @@ class KB:
                             "inactive": sum(o["node"] == n.id for o in inactive)})
         return out
 
-    def search(self, *, node: str = "", query: str = "", offer: str = "", now: datetime | None = None) -> dict:
+    def search(self, *, node: str = "", query: str = "", offer: str = "", now: datetime | None = None, content: bool = False) -> dict:
         """Catalog first to locate nodes -> node summary -> entries; offer = drill into one entry (steps / field sources /
         sources). Never a full-table search."""
         now = _now(now)
@@ -851,9 +851,15 @@ class KB:
         terms = query_terms(query, self.cat)
         srcs = self.sources([o["id"] for o in valid + inactive[:INACTIVE_SHOW * 4]])
         views = [self.view(o, srcs, terms=terms, today=_today(now)) for o in valid]
+        if content:                          # asking about opened cards: matching a card needs the body text; the caller filters before handing it out
+            for v, o in zip(views, valid):
+                v["content"] = o.get("content", "")
         if terms and any(v["match"] for v in views):
             views.sort(key=lambda v: not v["match"])
         iviews = [self.view(o, srcs, terms=terms, today=_today(now)) for o in inactive]
+        if content:
+            for v, o in zip(iviews, inactive):
+                v["content"] = o.get("content", "")
         if terms and any(v["match"] for v in iviews):
             iviews = [v for v in iviews if v["match"]]
         # Node summaries follow read-time status (a stored code summary may predate the sweep and call expired offers valid).

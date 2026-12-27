@@ -20,3 +20,5 @@ tests = ["tests/test_fleet.py"]
   `fleet probe` probes it; distinct from `probe_ports` (TCP reachability used by `hosts.reachability`).
 - `codex_hooks` (schema 2): probed only with codex installed, via `codex-hooks oneline` (see card `codex-hook-trust`);
   anything but `trusted`/`none`/empty → `render()` appends a fix pointer — that is how "deploy check finds untrusted machines".
+- `codex_session_hooks` (schema 3): state read back after trusting the hooks in the dispatch session dir (its own
+  CODEX_HOME) (`codex-hooks oneline --session`); old snapshots without the key get an empty string (`ADDED_KEYS`), not dropped.

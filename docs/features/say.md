@@ -4,7 +4,7 @@ title = "Assistant one-sentence routing (bin/gideon say)"
 summary = "Candidate experts come from a capability-catalog search; run_agent picks one of them and dispatches a real session (same as bin/gideon-dev ask); if none fits, reply semantically and give a suggestion."
 expert = "gideon"
 paths = ["src/gideon/gateway/say.py"]
-design = ["docs/design/say.md"]
+design = ["docs/design/say.md", "docs/design/say-graph.md"]
 tests = ["tests/test_say.py"]
 +++
 - Candidate experts (`candidate_experts`) come from `catalog.CatalogDb.search()`; search terms = `catalog_aliases.expand` plus

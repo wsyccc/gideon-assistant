@@ -127,7 +127,21 @@ def migrate_legacy_keys(alerts, incidents):
             incidents[key]['migrated_from'] = legacy
 
 
-def gideon_sender(settings):
+def push_status(request_id):
+    """Read the executor receipt back by request_id → succeeded / failed / unknown / running; None = the executor never received the request.
+    One that never reached the handler (phase empty = just registered, no capability lock yet / prepare; running, or changed to unknown by recover) sent nothing: failed."""
+    if str(REPO_SRC) not in sys.path:
+        sys.path.insert(0, str(REPO_SRC))
+    from gideon.core.store import Store
+    rec = Store().get(request_id)
+    if rec is None:
+        return None
+    if rec.status in ('running', 'unknown') and rec.phase in (None, 'prepare'):
+        return 'failed'
+    return rec.status
+
+
+def gideon_sender(settings, request_id=None):
     """-> send(title, body, level) -> {"ok": ...}, delivered via the executor notify.owner_push (request_id, receipt).
     level only says "real risk" (active) vs "recovered / uncertain" (passive); tier and destination come from the
     category in config/notify.toml. This service has its own 6h reminder cadence, so it passes force (bypasses the
@@ -138,7 +152,7 @@ def gideon_sender(settings):
     def send(title, body, level):
         category = 'netsec.risk' if level == 'active' else 'netsec.minor'
         try:
-            status = notifyclient.push(title, body, category, force=True)
+            status = notifyclient.push(title, body, category, request_id, force=True)
         except Exception as exc:
             return {'ok': False, 'reason': 'owner_push '+type(exc).__name__}
         ok = status in ('succeeded', 'unknown')
@@ -170,13 +184,14 @@ def dispatch(alerts, state, settings, now, sender=None):
     pattern_new = {}
     shape_new = {}
     for key, alert in visible.items():
-        entry = incidents.setdefault(key, {'consecutive':0,'last_seen':0,'notified':False,'last_sent':0})
+        # first_seen = start of this occurrence: triage records it as since, push records of an earlier occurrence are not reused
+        entry = incidents.setdefault(key, {'consecutive':0,'last_seen':0,'notified':False,'last_sent':0,'first_seen':now})
         details = alert.get('details') or {}
         if MAC_FIELD in details or 'mac' in entry:
             mac = str(details.get(MAC_FIELD) or '').upper() or None
             if 'mac' in entry and entry['mac'] != mac:
                 entry = incidents[key] = {'consecutive':0,'last_seen':0,'notified':False,'last_sent':0,
-                                          'mac_changed_from':entry['mac']}
+                                          'first_seen':now,'mac_changed_from':entry['mac']}
             entry['mac'] = mac
         if entry['last_seen'] and now-entry['last_seen'] > 660:
             entry['consecutive']=0
@@ -221,7 +236,9 @@ def dispatch(alerts, state, settings, now, sender=None):
         # Only enqueue and return here so the 5-minute patrol is not blocked; alerts still present after 6h are re-queued.
         qdir=Path(triage['queue_dir']);qdir.mkdir(mode=0o700,parents=True,exist_ok=True)
         # round_alerts: all visible alerts this round; triage checks "no other alert from the same device" against this (the queue only has due ones)
-        batch={'created_epoch':now,'incidents':[{'key':k,'alert':visible[k]} for k in due],
+        items=[{'key':k,'alert':visible[k],
+                **{f:incidents[k][f] for f in ('first_seen','migrated_from') if f in incidents[k]}} for k in due]
+        batch={'created_epoch':now,'incidents':items,
                'round_alerts':list(visible_all.values())}
         name='%d-%s.json'%(int(now),hashlib.sha256(','.join(due).encode()).hexdigest()[:8])
         tmp=qdir/(name+'.tmp');tmp.write_text(json.dumps(batch,ensure_ascii=False));tmp.replace(qdir/name)
@@ -238,11 +255,16 @@ def dispatch(alerts, state, settings, now, sender=None):
         # Only alerts pushed as real risk (active) get "recovered"; uncertain (passive) or benign ones are dropped silently.
         # Old decisions without a level field -> treated as active (previous behaviour)
         def worth(k):
-            d=decisions.get(k) or {}
+            # only verdicts of this occurrence count; for events whose key was moved at deploy time the old key's verdict counts too
+            e=incidents[k]
+            d=decisions.get(k) or decisions.get(e.get('migrated_from')) or {}
+            if e.get('first_seen') is not None and d.get('since')!=e['first_seen']:     # without since = from before the deploy, an earlier occurrence
+                return False
             return bool(d.get('pushed')) and d.get('level','active')=='active'
-        for key in [k for k in recovered if not worth(k)]:
+        stale=[k for k in recovered if not worth(k)]      # compute fully before popping: worth reads the incident entries
+        for key in stale:
             incidents.pop(key,None)
-        recovered=[k for k in recovered if worth(k)]
+        recovered=[k for k in recovered if k not in stale]
     if due:
         # Push titles / bodies below are read by the family (Chinese by design).
         body=['server-remote 家庭网络巡检','需要复核；这不是已经确认入侵。']

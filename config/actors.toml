@@ -23,7 +23,8 @@ role = "child"
 aliases = ["Mia", "mia", "女儿", "闺女", "宝宝"]
 can_invoke = false
 
-# Mia's grandmother: registered only for face / form-of-address recognition, ⛔ no principal, cannot issue commands; 「妈」 (mom) is reserved for Sam
+# Mia's grandmother (face / form-of-address recognition; read-only lookups about Mia): ⛔ cannot issue commands (can_invoke = false),
+# only the read-only tier named by profile; 「妈」 (mom) is reserved for Sam
 [[actor]]
 id = "grandma"
 # name / aliases are Chinese forms of address ("grandma") used for recognition
@@ -31,6 +32,21 @@ name = "奶奶"
 role = "family"
 aliases = ["Mia的奶奶", "Mia 奶奶", "奶奶"]
 can_invoke = false
+profile = "mia_readonly"
+
+# Read-only family member tier (doc docs/design/family-readonly.md).
+# The executor enforces it: anything not in capabilities, or not kind=read, is refused with 「这个要问 Alex」 ("ask Alex"); a write capability listed here fails config validation.
+# groups = groups where they can @Elsa (the 「EXS」 family group and the 「Mia课程通知」 (course notices) group).
+# Family calendar: only child-related titles: the child's forms of address, course names in config/course_find.toml, plus event_keywords.
+[[profile]]
+id = "mia_readonly"
+child = "mia"
+capabilities = [
+    "school.day_status", "school.calendar_snapshot", "school.routine", "school.cache_search",
+    "school.exs_search", "school.klasso_search", "calendar.events", "calendar.course_find",
+]
+groups = ["oc_example_family_group", "oc_example_course_group"]
+event_keywords = ["EXS", "家长会", "冬令营", "夏令营", "春令营", "Pro-D", "芭蕾课", "钢琴课", "画画课", "滑冰课", "游泳课", "舞蹈课", "街舞课", "K2", "钢琴补课", "祖父母日"]
 
 # Authenticated principal -> actor. kind: cli (local OS user) / ha_user (HA user id, Siri shortcuts arrive via HA)
 [[principal]]
@@ -54,6 +70,12 @@ kind = "feishu"
 id = "ou_example02"
 actor = "sam"
 
+# Mia's grandmother: read-only tier; open_id read from the member list of the 「EXS」 group via Elsa
+[[principal]]
+kind = "feishu"
+id = "ou_example04"
+actor = "grandma"
+
 # Lark bot "Gideon system" (Alex only): the sender is identified by union_id (stable across apps, same value as
 # config/notify.toml [bot.system].alex_union_id). A separate kind from Elsa's feishu: the same person has different
 # open_ids in the two apps, so they must not be mixed.
@@ -73,12 +95,12 @@ kind = "ha_user"
 id = "ha-user-sam-example"
 actor = "sam"
 
-# Public MCP endpoint: principal id = client tier (grok / muse). The executor sees the principal as mcp:<tier>, so
+# Public MCP endpoint: principal id = client tier (owner "yourself" / muse; owner was formerly grok). The executor sees the principal as mcp:<tier>, so
 # receipts are traceable; what each tier may call is enforced by the gateway's per-tier allowlist
 # (config/mcp_gateway.toml), not by the actor here.
 [[principal]]
 kind = "mcp"
-id = "grok"
+id = "owner"
 actor = "alex"
 
 [[principal]]
@@ -102,3 +124,22 @@ kind = "email"
 id = "alex.alt@example.com"
 actor = "alex"
 names = ["Sam Lee"]
+
+# Non-email accounts (the unified message table finds the owner by source account; id is a stable name, ⛔ never a real account number / phone number):
+# the Klasso parent account in friday's ego instance = Alex;
+# the Feishu chats of Elsa / the system bot are run by Gideon for Alex (who said each line is still identified by principal, see docs/design/inbox.md).
+# Each person's person id (authorId) in Klasso chats is registered with kind = "klasso_person" (one each for Alex / Sam); not verified yet, so not registered.
+[[account]]
+kind = "klasso"
+id = "friday-ego"
+actor = "alex"
+
+[[account]]
+kind = "lark_bot"
+id = "elsa"
+actor = "alex"
+
+[[account]]
+kind = "lark_bot"
+id = "system"
+actor = "alex"

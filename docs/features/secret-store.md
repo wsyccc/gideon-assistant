@@ -8,7 +8,7 @@ design = ["docs/design/secret-store.md"]
 tests = ["tests/test_secretstore.py", "tests/test_credgate.py"]
 +++
 - `bin/gideon secret put <name> --from-file <600 file>` (the value never goes through argv; files looser than 600 are refused) -> DB write + sha256 read-back;
-  `get-to-file <name> --out <path>` / `refresh` (rebuilds `~/.config/gideon/qwen.key`): DB -> atomic 600 file write + read-back comparison; `digest <name>` prints only the DB sha256.
+  `SecretStore.create` (writes only if absent, for concurrent init); `get-to-file <name> --out <path>` / `refresh` (rebuilds `~/.config/gideon/qwen.key`): DB -> atomic 600 file write + read-back comparison; `digest <name>` prints only the DB sha256.
 - Reuses the backlog DB connection (transport in `config/backlog.toml`; only gideon_rw can read/write, gideon_ro can't read); table in `backlog_sql/0009_secret.sql`.
 - ⛔ Values never reach argv / logs / exception strings: SQL goes via psql stdin, failures report only the first line, masked. ⛔ dev_harness_secret is never touched (Gideon only reads it).
 - New secrets with a local cache path are added to `secretstore.KNOWN`.
@@ -17,3 +17,4 @@ tests = ["tests/test_secretstore.py", "tests/test_credgate.py"]
 - `KNOWN` includes `bark.env` (Bark base + device key; the central `node/bark_push.py` reads only its cache `~/.config/gideon/bark.env`, with no fallback to the old ai_usage/.env).
 - `icloud-caldav.pw` (Apple app-specific password): not in `KNOWN`, no local cache; `calendar_write.caldav` fetches it with `secretstore.get` each time.
 - `KNOWN` includes `ai-usage.env` (exporter read token + statusline push token; cache `~/.config/gideon/ai-usage.env`, read by the exporter / statusline / svchealth temperature alerts).
+- `KNOWN` includes `model-panel.token` (HA's key to the model panel API, made by `bin/gideon-model-api token`).

@@ -1,6 +1,6 @@
 # Idle-item buyer conversations and sales: Muse replies to buyers, Gideon guards
 
-> Feature card `docs/features/idle-buyers.md`; code `src/gideon/idle/buyers.py`; migration `0021_idle_buyers.sql`;
+> Feature card `docs/features/idle-buyers.md`; code `src/gideon/idle/buyers*.py` (graph: `idle-buyers-graph.md`); migration `0021_idle_buyers.sql`;
 > the first half (registration / drafts) is in `idle-listing.md`, publishing in `idle-publish.md`.
 
 ## Division of labor
@@ -28,8 +28,9 @@ Price concessions, addresses and meeting time/place are decided only by the owne
    (`relay_prompt`: `OWNER DECISION … APPROVED / DECLINED`, no floor). Done only if Muse replies exactly `OK` (`acked`, whole-string match);
    anything else -> `refused` + red card. failed retries with a new request_id; after 4 a card tells the owner
    to tell Muse directly; unknown / last round crashed at `sent` -> never resent, red card to the owner.
+   A price change that runs into an approval dialog: `idle-relay-approval.md`.
    Meetup cards show the proposed `pickup` and the address to be sent privately; approving binds that address snapshot. The relay carries `pickup` and `deal_pickup`.
-   `scrub_outbound` checks the approved request, item, buyer, thread ID and address. 
+   `scrub_outbound` checks the approved request, item, buyer, thread ID and address. Muse picks the Messenger conversation and sends; if unsure it stops.
 4. **Sale**: when the owner approves "mark sold", first claim the request (approved + `relay.state=selling`, racing a concurrent "decline"), then record the sale
    (`_sell`; `_reconcile` completes interrupted ones): `listed -> sold`, `draft.sale` = buyer / price / time (UTC +
    local) / pickup / request id, in the NAS DB; the relay asks Muse to mark it sold on Marketplace and reply `SOLD_MARKED: yes` (or `CANNOT:`); after the relay ends, push
@@ -58,7 +59,7 @@ Cadence constants live only in code: `INBOX_GAP` / `INBOX_HOURS` / `INBOX_WAIT` 
 2. **Connect the Messenger connector** (Muse replied "Messenger isn't connected … Connect it here"); until then a "connect Messenger" card, `last_ok` doesn't advance.
 3. **Elsa connector permission** stays "ask every time" (Gideon never sets always-allow).
 
-## Existing options evaluated
+## Off-the-shelf evaluation
 
 - **Candidates**: (1) FB Marketplace API (none for individual sellers); (2) useapi.net Muse MCP (unofficial, paid); (3) Messenger browser automation (stored login, ToS risk); (4) Muse + Elsa MCP tools + `muse.chat`.
 - Conclusion: build a request table and scheduled relays on `muse.chat` / public MCP tools; nothing existing does "Muse replies to buyers + a human decides".

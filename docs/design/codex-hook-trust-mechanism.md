@@ -67,5 +67,28 @@ Verified on server with cwd = a dispatch linked worktree under `~/.local/state/g
 file, but Codex's project config layer does not use it). So **once the main clone is trusted, every dispatch worktree is
 covered** — no per-worktree trust step. Re-verified on rusty with a temporary linked worktree.
 
-Why there is no automatic trust write during deploy, detailed per-machine evidence and source references: see
-`docs/design/codex-hook-trust-evidence.md`.
+## Dispatch sessions (their own CODEX_HOME)
+
+Trust lives in the `config.toml` of the **CODEX_HOME**; it follows the directory, not the account: each dispatched Codex
+session has its own CODEX_HOME (`codex-dev.md`, "how to start"), so trusting the default `~/.codex` does not cover it (such a
+session directory reports every hook untrusted). Code therefore writes the **session's own** directory (⛔ never
+`~/.codex/config.toml`, which belongs to dev-harness):
+
+- `CodexSession.prepare()` → `trust_hooks()`: write the base file first (project trust) → ask `hooks/list` with that
+  CODEX_HOME → for every hook whose source is the **main clone's** `.codex/hooks.json` (`hook_sources`; ⛔ not the linked
+  worktree's copy, which the session can edit) write `[hooks.state."<key>"] trusted_hash = <currentHash>` → ask again to
+  read back (one retry if unreadable); judged by `codexhooks.session_status` plus a structural check of the matchers of the
+  entries read back (codex-pre catches apply_patch / Bash, codex-post takes Bash): unreadable / no hooks / any entry not
+  trusted|managed / a gate missing → there is a problem.
+- When dispatch picks codex it does this first (`_codex_hook_problem`, event `codex_hook_trust`); with a problem ⛔ codex is
+  not started, the next engine is chosen by cause and recorded in `engine_choice.why`; the leg switch uses the same check
+  (`_codex_hook_probe`). It is redone after the account wait just before the first real start and before every relay resume
+  (a pull of new hooks into the main clone changes the hash): first round fails → auto switches leg, otherwise `HOOKS_RC`;
+  a resume that fails → block.
+- The launcher still passes `--dangerously-bypass-hook-trust` as a second line (hooks run even if the hash changes mid-round).
+  Three comparison runs on friday (0.174) are on the next page.
+- Health check: `bin/gideon-dev codex-hooks status|oneline --session` (creates a throwaway session directory under the state
+  dir, trusts and reads back the same way, deletes it); the fleet `codex_session_hooks` check is exactly this (`fleet.md`).
+
+Why there is no automatic trust write during deploy (this is about the default `~/.codex`), per-machine evidence and source
+references: see `docs/design/codex-hook-trust-evidence.md`.

@@ -1,0 +1,71 @@
+# Local speech synthesis engine (bl-c4cb4505, doc: docs/design/voice-engine.md). Runs only on [engine].host; other machines forward over ssh.
+# How a voice speaks (tone, speed, reference recording) is not here: the source is each voice's profile.json under [profiles].dir on the Synology.
+[engine]
+host = "friday"
+home = "/Volumes/Models/gideon/voice"          # external disk (the main disk only holds software); purge removes the whole directory
+tag = "omni-0.6.13-8fb0b754"                   # one engine set = venv + models, in engines/<tag>/; the current symlink points at the one in use
+default_voice = "elsa"
+
+[profiles]
+host = "nas"
+dir = "/volume1/homes/ai_agent/gideon/voice/profiles"
+
+[clips]
+dir = "/volume1/homes/ai_agent/gideon/voice/clips"      # clip library (on [profiles].host, 700 / 600); text and vectors in the Synology PG
+
+# voice-speak graph (docs/design/voice-speak.md)
+[speak]
+rewrite_timeout_s = 20     # max wait for the local rewrite (warm about 3-6 s, cold 17 s); past it read the original
+embed_timeout_s = 8        # max wait for the embedding service; past it only exact text matching
+min_cos = 0.6              # floor for vector candidates; reuse is decided by samecontent, this only fetches less
+candidates = 10
+
+[limits]
+min_free_pct = 20          # don't load if free is below this before start (the caller falls back to Xiaoxiao)
+kill_free_pct = 12         # below this while running, stop the process we started
+max_swapout_pages = 3200   # cap on Swapouts increase while running (16KB pages, about 50MB)
+max_footprint_gb = 6.0     # memory cap of our own process (peak 3-4GB)
+cache_mb = 512             # mx.set_cache_limit; unset, repeated synthesis grows past ten GB
+timeout_s = 30.0           # one request end to end (queueing and word check included); a request may override, clamped to 1-60
+lock_wait_s = 10.0         # one synthesis at a time; max queueing wait
+
+# Daily upgrade check (bl-2becd81b, doc: docs/design/voice-upgrade.md). [engine].tag above and [models] are the install baseline;
+# upgraded versions are recorded in the engine directory, not written back here.
+[upgrade]
+min_age_days = 3           # install only after an upstream release is this many days old
+max_attempts = 3           # after this many days of failures for transient reasons (network / memory) on one version, give up and tell Alex
+max_peak_gb = 5.0          # peak memory cap of the smoke synthesis / check process (current version about 3.8)
+window = [2, 6]            # local hours between which it runs (a missed day is caught next tick)
+# Chinese by design: smoke-test sentences in the family voice.
+smoke_text = "下午三点二十要出门了，记得带上水壶哦。"
+wrong_text = "明天早上我们吃面包。"      # checked against the sentence above and must fail (catches a new word check that passes anything)
+
+[models.omnivoice]
+repo = "mlx-community/OmniVoice-bf16"
+revision = "8fb0b754cad788aaefec690cd55c207e8a628f85"
+[models.omnivoice.files]
+"config.json" = "e2e13755cca29061b09d0c0c4b945e1a65179de8ec522de18e86794425f86c9f"
+"tokenizer.json" = "408f669b7e2b045fdf54201d815bd364e6667dbd845115da81239c40bc6dcfd1"
+"tokenizer_config.json" = "49f78845596a82bf15c83673794bdf9f76f812b11f60ab6a2239d9be65b00676"
+"chat_template.jinja" = "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8"
+"model.safetensors" = "5768f3f1d11ee8b3ec31fe906e5d6f5934fdc397e3e5b818de85b70b0e1a2e7e"
+"audio_tokenizer/config.json" = "eefb20806f7104e77c9a5277c9df0f9bb8826b08eb1d4e8ab2b9829b6ef9fac1"
+"audio_tokenizer/preprocessor_config.json" = "ae61eea88558608ee2fa86d2aec9fce8d99a5ff75d09cb7651ccce21ae1d9084"
+"audio_tokenizer/model.safetensors" = "8ef745bfbabeb3bd9ebbdc69e7b6a05e43e191d0208dabfcf7adc42ca89c6580"
+
+[models.whisper]
+repo = "mlx-community/whisper-large-v3-turbo-asr-fp16"
+revision = "624c19c9af5603fa73b83bce14d4aeea96156d18"
+[models.whisper.files]
+"added_tokens.json" = "3c51f66c4c21f9e126970078f11ae77a78c74aee8df606ee9daba86e467108e0"
+"config.json" = "47ef28115e4b7e08c604546cc98eb1ead8ff72152cfaeb5d7bcb7ef1640a5bdd"
+"generation_config.json" = "cce11bfe3aaa6ae9e072ea2637caaec8795e68d9b67e655a5af16ee509681a4c"
+"merges.txt" = "2df2990a395e35e8dfbc7511e08c12d56018d8d04691e0133e5d63b21e154dc6"
+"model.safetensors" = "a76ee3af9c01b616ab7caf1eed663dceb7d68e9dc62c990dac48112db6e57e34"
+"model.safetensors.index.json" = "9cf894da1061ccc1657c6dabf1fa19dfcf1f0603df4194ab4fb913a554da789d"
+"normalizer.json" = "bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd"
+"preprocessor_config.json" = "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"
+"special_tokens_map.json" = "baea4ea09372eb4fca86b4e4346139fd73cb807d5087e9de0948e971739c3e74"
+"tokenizer.json" = "297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd"
+"tokenizer_config.json" = "844b642c73a91359722f47b35705f7174686df33d252695d8572cf9ac03a6389"
+"vocab.json" = "e2aa043ef015641d363d8288e7c241c85e36a5c761fb303598e0710233344387"

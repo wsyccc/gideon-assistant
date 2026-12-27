@@ -36,7 +36,8 @@
   ⛔ DB query, ⛔ live search, ⛔ network. The answer itself is the three-part plain-language format + one 「细节:出处」 ("details: source")
   line (conclusion ≤80 chars; the slash in "5/24" becomes full-width, ⛔ otherwise it is taken for a path and the rewrite mangles or cuts
   the source; tests check every seed term). Connectors 和 / 与 / 跟 ("and") without spaces, as in 「DP和NLL」, also split.
-  The output gate requires this shape too (`jargon.problem` runs `plainout.problem` first): rejected once ("copy it verbatim"), then
+  The output gate requires Elsa's answer to be this three-part or a Q&A format (`jargon.problem` rejects only if both
+  `plainout.problem` and `answer_problem` fail; conversation replies leave through the Q&A exit, with no section names): rejected once ("copy it verbatim"), then
   the code answer — ⛔ the plain-language gate's stepwise rewrite.
 - Output gate: `gate.is_deals` accepts jargon questions with at least one term in the table (⛔ dragging 「skibidi 是什么意思」 (what does skibidi mean) into the
   deals gate); when `Ctx.jargon_q` is set it runs before the price-comparison branch and checks only against the jargon result covering
@@ -59,11 +60,10 @@ seed → commits. The seed shadows same-term auto entries; learned.json need not
 
 ## Build vs reuse
 
-- Options: ① let the model look up unknown terms itself during each analysis; ② consult synchronously on the spot (inside Elsa /
-  summary calls); ③ queue to disk and let the extraction pipeline consult in scheduled batches.
-- Maintenance: in-repo + existing `consult.Session`; no new dependencies.
-- Safety: ①② raw text leaves the host and slows time-bounded call sites; ③ sends only term + fixed context.
-- Decision: in-house (③) — reuse consult's lookup / chain / write-back criteria, adding only the queue and scheduling.
+- Options: ① the model looks up unknown terms during each analysis; ② consult on the spot; ③ queue and consult in batches.
+- Maintenance: in-repo `consult.Session`; no new dependencies.
+- Safety: ①② send raw text out and slow time-bounded calls; ③ sends only term + fixed context.
+- Decision: ③ in-house — consult's lookup / chain / write-back criteria plus a queue and scheduling.
 
 ## Sources of truth and polling
 

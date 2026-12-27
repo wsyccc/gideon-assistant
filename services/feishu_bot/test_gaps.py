@@ -172,6 +172,13 @@ class SendFs(FakeFs):
         self.sent.append((open_id, text, key))
         return {"message_id": self.mid, "thread_id": ""}
 
+    def send_card(self, open_id, card, *, key, id_type="open_id"):
+        # the proposal is now a card with buttons: record what is on the card; assertions still look at the body
+        text = "\n".join(e.get("content", "") for e in card["elements"] if e.get("tag") == "markdown")
+        self.sent.append((open_id, text, key))
+        self.cards = [*getattr(self, "cards", []), card]
+        return {"message_id": self.mid, "thread_id": ""}
+
 
 def runner(data=PLAN, ok=True, calls=None):
     def run(task, chain=None, **kw):
@@ -189,7 +196,7 @@ def test_propose_dms_only_alex_with_question_and_asker_via_qwen_only(reg, tmp_pa
     assert out == [f"{gid}:proposed"]
     (oid, text, _), = fs.sent
     assert oid == W.alex_target(reg)[0] != SAM and "你看我头像可爱吗" in text and "Sam" in text and "contact.read_avatar" in text
-    assert "头像图片" in text and "回复「可以」" in text
+    assert "头像图片" in text and "点「确认执行」" in text and "回复「" not in text
     assert calls[0][1] is None            # no chain override = runner default Qwen → Codex → Claude (family content not treated differently)
     g = G.load(tmp_path)["gaps"][gid]
     assert g["status"] == "proposed" and g["proposal_mid"] == "om_plan"
@@ -517,3 +524,9 @@ def test_group_unaddressed_ok_does_not_approve_gap(reg, tmp_path):
                               llm_factory=lambda: FakeLlm({"content": "x"}), state=tmp_path, backlog_factory=lambda: bl, now=lambda: NOW)
     assert say("om_g1", []) != "gap-reply" and bl.added == [] and G.load(tmp_path)["gaps"][gid]["status"] == "proposed"
     assert say("om_g2", [ELSA_OPEN_ID]) == "gap-reply" and len(bl.added) == 1
+
+
+def test_yes_with_note_mentioning_undo_is_not_a_decline():
+    # dev-review: the single character 「撤」 in the refusal substrings made 「可以,修复时撤掉旧规则」 void the whole proposal
+    assert G.classify_reply("可以，修复时撤掉旧规则", False)[0] == "confirm"
+    assert G.classify_reply("撤", False)[0] == "decline"

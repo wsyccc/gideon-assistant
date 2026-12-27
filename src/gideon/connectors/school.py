@@ -14,6 +14,7 @@ import json
 import re
 from datetime import date, timedelta
 
+from .. import readonly
 from . import calendar_fallback as CF
 from . import ha
 from ..timeutil import home_tz
@@ -252,7 +253,7 @@ def day_status(params: dict, ctx) -> dict:
     # The situation strings feed a Chinese LLM prompt / owner Bark push (Chinese by design).
     run_today = ctx.now().astimezone(home_tz()).date()
     fallback = school.get("fallback")
-    if fallback is None:
+    if fallback is None and not readonly.restricted(ctx):
         unknown_markers = sorted({m for e in on_date for m in [unrecognized_campus_marker(e)] if m})
         if unknown_markers:
             fallback = CF.judge(

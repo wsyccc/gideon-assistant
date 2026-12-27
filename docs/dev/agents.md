@@ -16,7 +16,7 @@ Rules and entry points exist once; each agent only differs in wiring. Unified ho
 
 agy (Antigravity): `.agents/hooks.json` wires `hook agy-session-start|agy-pre|agy-post|agy-stop` (`agyhooks.py` only translates the protocol; the rules are the same); expert cards `.agents/agents/gideon-*.md` (generated, with the agy tool list); gate-by-gate comparison in `docs/design/agent-gate-parity.md`.
 
-The required reading list includes the matched feature cards (`docs/features/`) and the open backlog items attached to them; mechanism, budget and commit-gate receipts in `docs/dev/features.md`, backlog linkage in `docs/design/backlog-db.md`.
+The required reading list includes the matched feature cards (`docs/features/`); open backlog items on those cards are only hinted, not required reading; mechanism, budget and commit-gate receipts in `docs/dev/features.md`, backlog linkage in `docs/design/backlog-db.md`.
 
 Forbidden-command gate (`hooks.bash_violation`, one copy for all three): `--no-verify` / `commit -n` / force-push to main / **stash-creating `git stash`**
 (bare / push / save / `-u`; `list` / `show` / `pop` / `apply` are read-only or restore paths and allowed). Recognizes the shapes `git -C <dir>`,

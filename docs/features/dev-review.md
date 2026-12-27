@@ -7,7 +7,7 @@ paths = ["src/gideon/dev/review.py"]
 design = ["docs/design/dev-review.md", "docs/design/dev-review-coverage.md", "docs/design/dev-review-rounds.md"]
 tests = ["tests/test_review.py"]
 +++
-- `bin/gideon-dev review [--base REF]`: reviews the staging area (if anything is staged) or `REF..HEAD` (default REF = merge-base with
+- `bin/gideon-dev review [--base REF] [--all-batches]`: reviews the staging area (if anything is staged) or `REF..HEAD` (default REF = merge-base with
   origin/main) with one adversarial run via `gideon.agents.runner.run_agent`; the diff body is limited to code files with
   `git diff -- <code paths>` (⛔ never an unfiltered diff, so mixed non-code content isn't sent to external models). Results are saved to
   `.rules-gate/review/<digest of file+mode:sha>.json` (gitignored). Keys include mode (not just sha): a pure chmod changes no
@@ -25,4 +25,4 @@ tests = ["tests/test_review.py"]
   the real commit blocking is the two machine gates in the `agent-use-registry` card.
 - Graded allowance: findings must carry severity; `review.gate_problem` with unfixed high/medium -> done / verify refused; details in the design.
   Coverage criteria for clearing blockers: see the design.
-- Strong-model review: `REVIEW_CHAIN`=codex->claude (models from the *.review tier table), skipping Qwen; records include `model`.
+- Strong-model review: order from `engine_prefs.toml [dev_review]`, standing codex->claude->agy, skipping Qwen; records include `model` / `fallbacks`.

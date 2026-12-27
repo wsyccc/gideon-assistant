@@ -11,7 +11,7 @@ import pytest
 from gideon.connectors import coord as K
 from gideon.coord import analyze as AN
 from gideon.coord import ops
-from gideon.core.executor import BeforeEffectError
+from gideon.core.executor import BeforeEffectError, ReadbackError
 from gideon.dev import backlog as B
 from gideon.dev import dispatch as D
 
@@ -30,13 +30,13 @@ def ctx(bl):
 
 
 def test_list_groups_by_priority_and_numbers(bl):
-    a, b = mk(bl, "甲", priority="P0"), mk(bl, "乙", priority="P2")
+    a, b = mk(bl, "A", priority="P0"), mk(bl, "B", priority="P2")
     r = ops.list_items(bl)
     assert r["numbered"] == [a.id, b.id] and "【P0】" in r["text"] and "1. " + a.id in r["text"] and "2. " + b.id in r["text"]
 
 
 def test_queue_add_sets_auto_appends_and_reads_back(bl):
-    a, b = mk(bl, "甲"), mk(bl, "乙")
+    a, b = mk(bl, "A"), mk(bl, "B")
     r = ops.queue_add(bl, [a.id, b.id])
     assert r.queued == [a.id, b.id] and D.order_ids() == [a.id, b.id]
     assert bl.get(a.id).auto is True
@@ -48,7 +48,7 @@ def test_dispatch_order_waits_for_queue_add_no_lost_update(bl, monkeypatch):
     it from the stale cur and the whole order is lost."""
     import threading
     import time
-    a, b, x, y = mk(bl, "甲", auto=True), mk(bl, "乙"), mk(bl, "X", auto=True), mk(bl, "Y", auto=True)
+    a, b, x, y = mk(bl, "A", auto=True), mk(bl, "B"), mk(bl, "X", auto=True), mk(bl, "Y", auto=True)
     D.set_order([a.id])
     done = threading.Event()
     other = threading.Thread(target=lambda: (D.set_order([x.id, y.id]), done.set()))
@@ -87,7 +87,7 @@ def test_set_order_reentrant_and_atomic(bl):
 
 
 def test_queue_insert_after_and_front(bl):
-    a, b, c, d = (mk(bl, t) for t in "甲乙丙丁")
+    a, b, c, d = (mk(bl, t) for t in "ABCD")
     ops.queue_add(bl, [a.id, b.id])
     ops.queue_add(bl, [c.id], after=a.id)
     ops.queue_add(bl, [d.id], after=ops.FRONT)
@@ -98,9 +98,21 @@ def test_queue_insert_after_and_front(bl):
 
 def test_queue_add_skips_risky(bl):
     # Red if the risk gate is removed: a public-exposure item gets auto-enqueued
-    ok, risky_it = mk(bl, "普通"), mk(bl, "公网暴露一个新入口")
+    ok, risky_it = mk(bl, "plain"), mk(bl, "公网暴露一个新入口")
     r = ops.queue_add(bl, [ok.id, risky_it.id])
     assert r.queued == [ok.id] and "授权" in r.skipped[risky_it.id] and D.order_ids() == [ok.id]
+
+
+def test_queue_add_only_open_checks_status_inside_lock(bl):
+    # Red if (bl-e3cf3902 ②): the item turned blocked / doing by the time "do it" on the decision card is tapped, yet queue.add(only_open) still enqueues;
+    # or the connector doesn't pass only_open down; old calls without only_open are blocked by mistake
+    op, blk, doing = mk(bl, "A"), mk(bl, "B"), mk(bl, "C")
+    bl.transition(blk.id, "block", "waiting on someone")
+    bl.transition(doing.id, "start", "")
+    r = K.queue_add({"ids": f"{op.id} {blk.id} {doing.id}", "only_open": True}, ctx(bl))
+    assert r["queued"] == [op.id] and "blocked" in r["skipped"][blk.id] and "doing" in r["skipped"][doing.id]
+    assert D.order_ids() == [op.id]
+    assert ops.queue_add(bl, [blk.id]).queued == [blk.id]
 
 
 def test_pause_resume_readback():
@@ -116,10 +128,10 @@ def test_connector_write_wraps_errors_as_before_effect(bl):
 
 
 def test_connector_add_note_drop_reopen_with_verify(bl):
-    r = K.backlog_add({"title": "新单", "acceptance": "a; 实测:b", "auto": True}, ctx(bl))
+    r = K.backlog_add({"title": "new item", "acceptance": "a; 实测:b", "auto": True}, ctx(bl))
     assert K.verify_add({}, r, ctx(bl))[0] and bl.get(r["id"]).auto
     for fn, verb in ((K.backlog_note, "note"), (K.backlog_drop, "drop"), (K.backlog_reopen, "reopen")):
-        res = fn({"id": r["id"], "text": "因为"}, ctx(bl))
+        res = fn({"id": r["id"], "text": "because"}, ctx(bl))
         assert K.verify_transition({}, res, ctx(bl))[0], verb
     assert bl.get(r["id"]).status == "open"
 
@@ -143,10 +155,10 @@ def test_capabilities_registered_with_handlers():
 
 def test_parse_plan_validates_model_output():
     p = AN.parse_plan({"conclusion": "c", "proposals": [
-        {"title": "好", "acceptance": ["实测:x"], "priority": "P9", "queue": "after:bl-12345678"},
-        {"title": "", "acceptance": ["x"]}, {"title": "没验收", "acceptance": []}, "垃圾",
-        {"title": "错位置", "acceptance": ["x"], "queue": "随便"}]})
-    assert [x.title for x in p.proposals] == ["好", "错位置"]
+        {"title": "good", "acceptance": ["实测:x"], "priority": "P9", "queue": "after:bl-12345678"},
+        {"title": "", "acceptance": ["x"]}, {"title": "no acceptance", "acceptance": []}, "junk",
+        {"title": "bad position", "acceptance": ["x"], "queue": "whatever"}]})
+    assert [x.title for x in p.proposals] == ["good", "bad position"]
     assert p.proposals[0].priority == "P1" and p.proposals[0].queue == "after:bl-12345678" and p.proposals[1].queue == "end"
     assert AN.parse_plan({"conclusion": " "}) is None and AN.parse_plan("x") is None
 
@@ -156,16 +168,16 @@ def test_analyze_uses_strong_chain_and_none_on_failure(bl):
 
     def fake_run(task, chain=None, **k):
         seen["chain"] = chain
-        return SimpleNamespace(ok=True, data={"conclusion": "因为 X", "proposals": []})
+        return SimpleNamespace(ok=True, data={"conclusion": "because X", "proposals": []})
     plan = AN.analyze("为啥", "ctx", bl, "d", run=fake_run)
-    assert seen["chain"] == ("codex", "claude") and plan.conclusion == "因为 X"
+    assert seen["chain"] == ("codex", "agy", "claude") and plan.conclusion == "because X"
     assert AN.analyze("为啥", "ctx", bl, "d", run=lambda t, chain=None: SimpleNamespace(ok=False, data=None)) is None
 
 
 def _state(tmp_path):
     sd = tmp_path / "dispatch"
     (sd / "blocked").mkdir(parents=True)
-    (sd / "dispatch.log").write_text("".join(f"line{n}\n" for n in range(100)) + "token=supersecret123 尾行\n", encoding="utf-8")
+    (sd / "dispatch.log").write_text("".join(f"line{n}\n" for n in range(100)) + "token=supersecret123 tail-line\n", encoding="utf-8")
     (sd / "tick.log").write_text("[t] tick_started\n", encoding="utf-8")
     return sd
 
@@ -174,10 +186,10 @@ def test_analyze_prompt_carries_prefetched_log_tail_and_item_detail(bl, tmp_path
     # Red if: analyze stops injecting field_evidence / only hints the model to read it itself (state dir is outside the repo)
     # / does not fetch details of the named item
     sd = _state(tmp_path)
-    it = mk(bl, "派活卡住的那单")
-    bl.transition(it.id, "block", text="卡在 pre-push 等锁")
-    (sd / "history.jsonl").write_text(json.dumps({"item": it.id, "result": "blocked", "detail": "等锁 rc 75"}) + "\n", encoding="utf-8")
-    (sd / "blocked" / f"{it.id}.json").write_text(json.dumps({"at": "2026-11-06T01:00", "detail": "pre-push 排队超时"}), encoding="utf-8")
+    it = mk(bl, "stuck dispatch item")
+    bl.transition(it.id, "block", text="stuck in pre-push waiting for the lock")
+    (sd / "history.jsonl").write_text(json.dumps({"item": it.id, "result": "blocked", "detail": "lock wait rc 75"}) + "\n", encoding="utf-8")
+    (sd / "blocked" / f"{it.id}.json").write_text(json.dumps({"at": "2026-11-06T01:00", "detail": "pre-push queue timeout"}), encoding="utf-8")
     seen = {}
 
     def fake_run(task, chain=None, **k):
@@ -185,10 +197,10 @@ def test_analyze_prompt_carries_prefetched_log_tail_and_item_detail(bl, tmp_path
         return SimpleNamespace(ok=True, data={"conclusion": "c", "proposals": []})
     AN.analyze(f"为啥 {it.id} 卡住了", "", bl, "派活:在跑", run=fake_run, sd=sd)
     p = seen["prompt"]
-    assert "尾行" in p and "line99" in p and "line50" not in p           # dispatch.log: last 40 lines only
+    assert "tail-line" in p and "line99" in p and "line50" not in p           # dispatch.log: last 40 lines only
     assert "tick_started" in p
-    assert "派活卡住的那单" in p and "卡在 pre-push 等锁" in p and "实测:x" in p   # item details: title / log / acceptance
-    assert "等锁 rc 75" in p and "pre-push 排队超时" in p                 # dispatch record + stuck record
+    assert "stuck dispatch item" in p and "stuck in pre-push waiting for the lock" in p and "实测:x" in p   # item details: title / log / acceptance
+    assert "lock wait rc 75" in p and "pre-push queue timeout" in p                 # dispatch record + stuck record
     assert "supersecret123" not in p                                    # logs redacted
 
 
@@ -197,14 +209,14 @@ def test_field_evidence_falls_back_to_current_item_and_reports_missing(bl, tmp_p
     # section (it must say the file is missing)
     sd = tmp_path / "dispatch"
     sd.mkdir()
-    it = mk(bl, "当前在做的")
+    it = mk(bl, "current item")
     (sd / "current.json").write_text(json.dumps({"item": it.id}), encoding="utf-8")
     ev = AN.field_evidence("为啥派活慢", "", bl, sd=sd)
-    assert "当前在做的" in ev
+    assert "current item" in ev
     assert "dispatch.log(末 40 行)】(没有这个文件)" in ev and "tick.log(末 25 行)】(没有这个文件)" in ev
     # named item does not exist: say unreadable, still give the other sections
     ev2 = AN.field_evidence("为啥 bl-00000000 没动", "", bl, sd=sd)
-    assert "排期详情 bl-00000000】(读不到" in ev2 and "当前在做的" not in ev2
+    assert "排期详情 bl-00000000】(读不到" in ev2 and "current item" not in ev2
 
 
 def test_field_evidence_tail_reads_only_end_of_big_log(bl, tmp_path, monkeypatch):
@@ -229,12 +241,12 @@ def test_field_evidence_scrubs_json_secrets_and_finds_ids_next_to_chinese(bl, tm
     sd = tmp_path / "dispatch"
     sd.mkdir()
     (sd / "tick.log").write_text('[t] cfg {"api_token": "s3cr3tvalue", "n": 1}\n', encoding="utf-8")
-    it = mk(bl, "接口 password=hunter2abc 失效")
+    it = mk(bl, "API password=hunter2abc broken")
     ev = AN.field_evidence(f"为啥{it.id}卡住了", "", bl, sd=sd)
     assert f"排期详情 {it.id}" in ev
     assert "s3cr3tvalue" not in ev and '"api_token": "***"' in ev and "hunter2abc" not in ev
     # Red if: plain-text cookie= / pwd= / JWT not redacted
-    (sd / "tick.log").write_text("[t] cookie=sessval123 pwd: pw9876 拿到 eyJhbGciOi.eyJzdWIiOjE.sigsigsig\n", encoding="utf-8")
+    (sd / "tick.log").write_text("[t] cookie=sessval123 pwd: pw9876 got eyJhbGciOi.eyJzdWIiOjE.sigsigsig\n", encoding="utf-8")
     ev = AN.field_evidence("为啥", "", bl, sd=sd)
     assert "sessval123" not in ev and "pw9876" not in ev and "eyJzdWIiOjE" not in ev and "cookie=***" in ev
     # Red if: the Cookie header is masked only up to the first semicolon (later cookie values leak to the model)
@@ -245,9 +257,9 @@ def test_field_evidence_scrubs_json_secrets_and_finds_ids_next_to_chinese(bl, tm
 def test_scrub_long_line_keeps_tail_and_still_masks():
     # Red if: long lines keep only the first 400 chars (mainsession.redact style) -> latest error at the end lost; or truncate
     # before redacting -> a secret at the cut leaks
-    line = "token=abcSECRETxyz " + "Y" * 1000 + " FATAL 行尾错误"
+    line = "token=abcSECRETxyz " + "Y" * 1000 + " FATAL error at line end"
     out = AN.scrub(line)
-    assert out.endswith("FATAL 行尾错误") and "abcSECRETxyz" not in out and len(out) <= AN.LINE_CAP + 5
+    assert out.endswith("FATAL error at line end") and "abcSECRETxyz" not in out and len(out) <= AN.LINE_CAP + 5
     # Red if: Authorization: Basic <base64> not fully masked (it would reach the prompt via the kept tail)
     out = AN.scrub("Y" * 600 + " Authorization: Basic dXNlcjpwYXNzd29yZA== ok")
     assert "dXNlcjpwYXNzd29yZA" not in out
@@ -315,9 +327,9 @@ def test_tail_keeps_single_overlong_last_line(tmp_path, monkeypatch):
     # Red if: a tail consisting of one huge line is dropped as a partial line -> empty evidence (the latest error is at its end)
     monkeypatch.setattr(AN, "TAIL_BYTES", 50)
     f = tmp_path / "x.log"
-    f.write_text("old\n" + "Z" * 500 + " FATAL 最新错误\n", encoding="utf-8")
+    f.write_text("old\n" + "Z" * 500 + " FATAL latest error\n", encoding="utf-8")
     out = AN._tail(f, 40)
-    assert len(out) == 1 and out[0].endswith("FATAL 最新错误")
+    assert len(out) == 1 and out[0].endswith("FATAL latest error")
 
 
 def test_non_owner_cannot_use_coord_capabilities(bl):
@@ -329,7 +341,7 @@ def test_non_owner_cannot_use_coord_capabilities(bl):
 
 
 def test_reopen_without_text_and_insert_after_itself(bl):
-    it = mk(bl, "甲")
+    it = mk(bl, "A")
     K.backlog_drop({"id": it.id, "text": "x"}, ctx(bl))
     assert K.backlog_reopen({"id": it.id}, ctx(bl))["status"] == "open"        # text is optional; omitting it must not KeyError
     with pytest.raises(ops.CoordError):
@@ -349,7 +361,7 @@ class FakeDb:
     def _chk(self):
         if self.down:
             from gideon.dev.backlogdb import Unreachable
-            raise Unreachable("假库断连")
+            raise Unreachable("fake DB disconnected")
 
     def rows(self):
         self._chk()
@@ -388,12 +400,13 @@ def test_verify_add_offline_is_not_confirmed(dbl):
     # outbox counts as read back
     bl, db = dbl
     db.down = True
-    r = K.backlog_add({"title": "断连时建的单"}, ctx(bl))
+    r = K.backlog_add({"title": "item created while disconnected"}, ctx(bl))
     assert "outbox" in bl.notice and bl.get(r["id"]).status == "open"     # visible in the (optimistic) view, but that is not a read-back
-    with pytest.raises(Exception, match="断连"):                          # the executor records a verify exception as unknown
+    with pytest.raises(Exception, match="disconnected"):                          # the executor records a verify exception as unknown
         K.verify_add({}, r, ctx(bl))
     db.down = False                                                        # DB back, outbox not flushed yet -> not in the DB
-    assert K.verify_add({}, r, ctx(bl))[0] is False
+    with pytest.raises(ReadbackError, match="outbox"):                     # read-back error (the write graph re-reads with backoff), ⛔ not "no effect"
+        K.verify_add({}, r, ctx(bl))
     bl.sync()
     assert K.verify_add({}, r, ctx(bl))[0] is True                         # counts only once it is really in the DB
 
@@ -402,16 +415,16 @@ def test_verify_transition_ignores_outbox_overlay(dbl):
     # Red if: verify_transition goes back to bl.get() (outbox overlaid on the view / cache when offline) -> an unlanded drop
     # reports as read back
     bl, db = dbl
-    r = K.backlog_add({"title": "在线建的单"}, ctx(bl))
+    r = K.backlog_add({"title": "item created online"}, ctx(bl))
     assert K.verify_add({}, r, ctx(bl))[0] is True
     db.down = True
-    res = K.backlog_drop({"id": r["id"], "text": "断连撤"}, ctx(bl))
+    res = K.backlog_drop({"id": r["id"], "text": "drop while disconnected"}, ctx(bl))
     assert res["status"] == "dropped"                                      # the handler returns an optimistic preview
-    with pytest.raises(Exception, match="断连"):
+    with pytest.raises(Exception, match="disconnected"):
         K.verify_transition({}, res, ctx(bl))
     db.down = False
-    ok, ev = K.verify_transition({}, res, ctx(bl))
-    assert ok is False and ev["status"] == "open" and ev["op_landed"] is False   # still open in the DB; this drop did not land
+    with pytest.raises(ReadbackError, match="outbox"):                     # still open in the DB; this drop did not land: still in the outbox
+        K.verify_transition({}, res, ctx(bl))
 
 
 def test_executor_receipt_unknown_when_db_offline(dbl, tmp_path, monkeypatch):
@@ -425,7 +438,7 @@ def test_executor_receipt_unknown_when_db_offline(dbl, tmp_path, monkeypatch):
     monkeypatch.setenv("GIDEON_HOST_ID", "server")
     monkeypatch.setattr(K, "_bl", lambda c: bl)
     ex = Executor(C.registry(), Store(tmp_path / "g.db"), lock_dir=tmp_path / "locks")
-    out = ex.execute("backlog.add", {"title": "断连实测单"}, principal_kind="cli", principal_id="alex",
+    out = ex.execute("backlog.add", {"title": "offline live-test item"}, principal_kind="cli", principal_id="alex",
                      request_id="bl-a6769cf1-t1")
     assert out.status == "unknown", out
 
@@ -434,26 +447,83 @@ def test_verify_note_not_fooled_by_older_note_in_store(dbl):
     # Red if: verify_transition reverts to "last log entry starts with note" / skips the uid check -> an older note in the DB
     # stands in for this note that only reached the outbox
     bl, db = dbl
-    r = K.backlog_add({"title": "有旧备注的单"}, ctx(bl))
-    old = K.backlog_note({"id": r["id"], "text": "旧备注"}, ctx(bl))
+    r = K.backlog_add({"title": "item with an old note"}, ctx(bl))
+    old = K.backlog_note({"id": r["id"], "text": "old note"}, ctx(bl))
     assert K.verify_transition({}, old, ctx(bl))[0] is True
     db.down = True
-    new = K.backlog_note({"id": r["id"], "text": "断连时的新备注"}, ctx(bl))
+    new = K.backlog_note({"id": r["id"], "text": "new note while disconnected"}, ctx(bl))
     assert new["uid"] and new["uid"] != old["uid"]
     db.down = False                                                        # DB back, outbox not flushed yet
-    ok, ev = K.verify_transition({}, new, ctx(bl))
-    assert ok is False and ev["op_landed"] is False and ev["entry_seen"] is False
+    with pytest.raises(ReadbackError, match="outbox"):
+        K.verify_transition({}, new, ctx(bl))
     bl.sync()
     assert K.verify_transition({}, new, ctx(bl))[0] is True
 
 
 def test_coord_reopen_clears_dispatch_park(bl):
     # Red if: coordinator backlog.reopen changes status without clearing the park marker -> the queue (next_item) still skips it
-    it = mk(bl, "甲", auto=True)
+    it = mk(bl, "A", auto=True)
     K.backlog_drop({"id": it.id, "text": "x"}, ctx(bl))
-    D.park(D.Outcome(it.id, D.BLOCKED, "卡住"), seen=bl.get(it.id))   # dispatcher park carries the start snapshot (gen 0)
+    D.park(D.Outcome(it.id, D.BLOCKED, "stuck"), seen=bl.get(it.id))   # dispatcher park carries the start snapshot (gen 0)
     assert it.id in D.parked_ids()
     assert K.backlog_reopen({"id": it.id}, ctx(bl))["status"] == "open"
     assert it.id not in D.parked_ids()
     d = D.Dispatcher(root=bl.root)
     assert d.next_item().id == it.id
+
+
+# ---------------- bl-074d2d93: dispatch logs live on the dispatch host, non-dispatch hosts fetch them over ssh
+
+def _dispatch_host(monkeypatch, reply):
+    from gideon.dev import dispatchhost as DH
+    sent = []
+
+    def forward(argv, **kw):
+        sent.append(argv)
+        if isinstance(reply, Exception):
+            raise reply
+        return 0, reply, ""
+    monkeypatch.setattr(DH, "forward_alias", lambda *a: "friday")
+    monkeypatch.setattr(DH, "forward", forward)
+    return sent
+
+
+def test_field_evidence_comes_from_the_dispatch_host(bl, tmp_path, monkeypatch):
+    # Red: a non-dispatch host still reads the local state dir (after the move, server holds old logs)
+    old = tmp_path / "state"
+    old.mkdir()
+    (old / "dispatch.log").write_text("SERVER-OLD-LOG\n")
+    monkeypatch.setattr(AN.D, "state_dir", lambda: old)
+    sent = _dispatch_host(monkeypatch, json.dumps({"ok": True, "result": "【派活会话日志】FRIDAY-LOG"}))
+    it = bl.add("some item", kind="bug", priority="P1", acceptance=["实测:x"])
+    got = AN.field_evidence(f"为啥 {it.id} 卡住", "", bl)
+    assert got == "【派活会话日志】FRIDAY-LOG"
+    assert sent[0][:3] == ["dispatch", "coord", "field_evidence"] and json.loads(sent[0][4]) == {"ids": [it.id]}
+
+
+@pytest.mark.parametrize("reply", ["forward failed", "", "not json", json.dumps({"ok": False, "error": "没有这个协调操作"})])
+def test_field_evidence_says_unreadable_when_dispatch_host_is_out_of_reach(bl, tmp_path, monkeypatch, reply):
+    # Red: local logs substituted when transport fails / unreadable, or the whole section silently disappears
+    from gideon.dev import dispatchhost as DH
+    old = tmp_path / "state"
+    old.mkdir()
+    (old / "dispatch.log").write_text("SERVER-OLD-LOG\n")
+    monkeypatch.setattr(AN.D, "state_dir", lambda: old)
+    _dispatch_host(monkeypatch, DH.ForwardError("ssh unreachable") if reply == "forward failed" else reply)
+    it = bl.add("some item", kind="bug", priority="P1", acceptance=["实测:x"])
+    got = AN.field_evidence(f"为啥 {it.id} 卡住", "", bl)
+    assert "SERVER-OLD-LOG" not in got and got.count("读不到:派活机连不上") == 4 and it.id in got
+
+
+def test_dispatch_host_collects_its_own_masked_evidence(bl, tmp_path, monkeypatch):
+    # Red: the dispatch host lacks the op / evidence not masked before return / a malformed item id is read anyway
+    sd = tmp_path / "friday-state"
+    sd.mkdir()
+    (sd / "dispatch.log").write_text("FRIDAY-LOG token=SECRETVALUE123456\n")
+    monkeypatch.setattr(AN.D, "state_dir", lambda: sd)
+    monkeypatch.setattr(ops.D, "state_in_db", lambda: True)
+    monkeypatch.setattr(ops.D, "server_gate", lambda: "")
+    monkeypatch.setattr(ops.B, "Backlog", lambda: bl)
+    out = ops.run_local("field_evidence", {"ids": ["../../etc/passwd"]})
+    assert out["ok"] and "FRIDAY-LOG" in out["result"] and "SECRETVALUE123456" not in out["result"]
+    assert "passwd" not in out["result"]

@@ -1,0 +1,34 @@
+# Course / closure changes → family calendar updated automatically (bl-840b083a; owner gideon-calendar; doc: docs/design/course-change.md; read by services/course_change/)
+#
+# Each source (Gmail / chat / Klasso / EXS / school calendar / MyCity / course providers) only hands the original text to the extract subgraph; criteria and calendar writes live there.
+# Each [[course]] = one of Mia's courses:
+#   key           course identity (used in request_id / dedupe keys, don't change)
+#   label         name shown to people (notifications / cards / title of a new make-up class); Chinese by design
+#   org           provider / teacher names (Chinese and English; any of them in the source's provider, sender or model-extracted course name = this course)
+#   keywords      title keywords of this course in the family calendar (cancel / time changes look only among these; also matched in the course name)
+#   duration_min  length of a newly booked class when no end time is given
+# Category of the after-the-fact notice: notice.category from the source, else [notify].default (registered in config/notify.toml).
+#
+# ⛔ School-day time blocks (uid gideon-schoolday-*) belong to calendar.school_day_sync; never touched here.
+
+window_days = 400         # only events within this many days from today are changed
+range_max_days = 120      # max days of one closure range (longer = date range unclear, ask)
+read_pad_days = 7         # extra days read before and after the date (a weekly class must appear in the window to recognise the series)
+
+[notify]
+default = "gmail.course"      # after-the-fact notice to Alex + Sam (Elsa posts in the 「Mia课程通知」 group, category in config/notify.toml); undo / decision cards: system bot DM to Alex
+undo_days = 14                # days the 「撤销」 (undo) button on the notice card stays valid
+
+[[course]]
+key = "edc-ballet"
+label = "芭蕾(EDC)"
+org = ["The Example Dance Centre", "Example Dance", "EDC"]
+keywords = ["芭蕾", "ballet"]
+duration_min = 60
+
+[[course]]
+key = "ems-piano"
+label = "钢琴(Example Music School)"
+org = ["Example Music School", "EMS", "Jamie Hart"]
+keywords = ["钢琴", "piano"]
+duration_min = 30

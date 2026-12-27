@@ -29,6 +29,10 @@ evidence dir and into the review prompt. Review verdicts for sweeping devices mu
 resembles, confidence, basis); benign must also cite a found URL, otherwise it is rejected (sweep_gate).
 **Merging**: same device + same alert kind + same verdict pushed within MERGE_SEC (6 h) -> not pushed again, logged "merged".
 
+Each queued batch runs once through the LangGraph graph `netsec-triage` (`_Batch`; diagram in the README). A push first
+writes the request_id and text into the queue file (claim), marks it sent once out, and deletes the queue file only
+after the verdicts are recorded; if interrupted, the next round reads back by request_id and never pushes again.
+
 An alert the model skipped counts as uncertain. Verdicts go to `state/triage-decisions.json` (monitor uses it to decide
 whether to send "recovered") and `state/triage-log.jsonl` (one line per batch: model, each verdict, pushed or not).
 """
@@ -36,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -43,6 +48,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from typing import TypedDict
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -1226,7 +1232,34 @@ IDENTITY_KEYS = ("source", "client_ip", "ip", "destination", "service", "name", 
                  "target_ip", "cidr", "fingerprint", "rule_id")
 
 
-def merge_signature(inc_alert: dict, verdict: str, subnet: str, table: dict) -> str:
+def scan_facets(inc_alert: dict, dest_row: dict | None) -> list[str]:
+    """What a scan / outbound anomaly actually is: remote ports of unanswered targets, trigger reasons, target owners
+    (event identity only goes down to the device, so a new port / target / reason on the same device would be swallowed
+    as an old alert). DROP alerts have none of these -> empty."""
+    d = inc_alert.get("details") or {}
+    out = {f"port:{t.get('port')}" for t in d.get("syn_sent_targets") or [] if isinstance(t, dict)}
+    out |= {f"reason:{x}" for x in d.get("reasons") or []}
+    if out:
+        out |= {f"owner:{row.get('owner')}" for row in (dest_row or {}).get("at_alert_syn_sent") or []}
+    return sorted(out)
+
+
+def already_pushed(sig: str, pushed_at: dict, now: float) -> bool:
+    """Same pattern pushed within MERGE_SEC: identical signature, or for scans the first three parts match and every
+    port / reason / owner this time was already in a pushed one (nothing new)."""
+    if sig in pushed_at and now - float(pushed_at[sig]) < MERGE_SEC:
+        return True
+    new = json.loads(sig)
+    if len(new) < 4:
+        return False
+    for old_sig, at in pushed_at.items():
+        old = json.loads(old_sig)
+        if len(old) == 4 and old[:3] == new[:3] and set(new[3]) <= set(old[3]) and now - float(at) < MERGE_SEC:
+            return True
+    return False
+
+
+def merge_signature(inc_alert: dict, verdict: str, subnet: str, table: dict, dest_row: dict | None = None) -> str:
     """Same pattern = same device + alert kind + verdict + service / port / destination (failures of different services must
     not suppress each other). Device by MAC (IPs change), by IP if there is no MAC."""
     d = inc_alert.get("details") or {}
@@ -1242,18 +1275,22 @@ def merge_signature(inc_alert: dict, verdict: str, subnet: str, table: dict) -> 
         if k in d:
             v = d[k]
             dims[k] = ((table.get(v) or {}).get("mac") or v) if isinstance(v, str) and v in lan else v
-    return json.dumps([inc_alert.get("kind") or "", verdict, dims], sort_keys=True, ensure_ascii=False, default=str)
+    facets = scan_facets(inc_alert, dest_row)
+    return json.dumps([inc_alert.get("kind") or "", verdict, dims] + ([facets] if facets else []),
+                      sort_keys=True, ensure_ascii=False, default=str)
 
 
 def split_merged(batch: dict, decisions: list[dict], pushed_at: dict, now: float, subnet: str,
-                 table: dict) -> tuple[list[dict], list[dict]]:
+                 table: dict, dest: dict | None = None) -> tuple[list[dict], list[dict]]:
     """-> (verdicts to push now, verdicts merged away). Only real / uncertain merge (benign is never pushed)."""
     alerts = {i["key"]: i["alert"] for i in batch["incidents"]}
     keep, merged = [], []
     for d in decisions:
         if d["verdict"] in ("real", "uncertain") and d.get("kind") in MERGE_KINDS:
-            sig = merge_signature(alerts.get(d["key"]) or {}, d["verdict"], subnet, table)
-            if sig in pushed_at and now - float(pushed_at[sig]) < MERGE_SEC:
+            alert = alerts.get(d["key"]) or {}
+            client = (alert.get("details") or {}).get("client_ip") or (alert.get("details") or {}).get("source")
+            sig = merge_signature(alert, d["verdict"], subnet, table, (dest or {}).get(client))
+            if already_pushed(sig, pushed_at, now):
                 merged.append(dict(d, merged=sig))
                 continue
             d = dict(d, sig=sig)
@@ -1445,54 +1482,146 @@ def _atomic(path: Path, value) -> None:
     tmp.replace(path)
 
 
-def process(home: Path, *, agent=run_agent, sender=None, now=None, run=None, reviewer=None, search=None) -> list[dict]:
-    state = home / "state"
-    qdir = state / "triage-queue"
-    ev_root = state / "triage-evidence"
-    cfg = json.loads((home / "config.json").read_text())
-    run = run or monitor.command
-    if reviewer is None:                                # fake agents injected by tests take no chain: the review uses them too
-        reviewer = run_agent if agent is run_agent else (lambda t, chain=None: agent(t))
-    subnet = (cfg.get("router") or {}).get("lan_subnet") or "10.0.1.0/24"
-    reports = []
-    table = None
-    for qf in sorted(qdir.glob("*.json")) if qdir.is_dir() else []:
-        batch = json.loads(qf.read_text())
-        batch, healed = recheck_probes(batch, cfg)
-        if healed and not batch["incidents"]:
-            reports.append(record_healed(state, qf, healed, now or time.time()))
-            continue
-        at = now or time.time()
-        if table is None:
-            dev = devices.load(home, cfg, run, at)
-            table = dev["by_ip"]
-            dev_status = dev["status"]
-        ips = []
-        for inc in batch["incidents"]:
-            ips += [ip for ip in devices.lan_ips(inc["alert"].get("details") or {}, subnet) if ip not in ips]
-        names = devices.labels(ips, table, run)
-        batch, known = split_known(batch, table, (cfg.get("triage") or {}).get("known_device_patterns") or [],
-                                   names, subnet)
-        if known and not batch["incidents"]:            # whole batch is registered known patterns: no model, no push
-            reports.append(record_known(state, qf, known, at, names, dev_status))
-            continue
+#: Graph name (the `<!-- flowgraph:netsec-triage -->` block of the README flow diagram)
+FLOW_NAME = "netsec-triage"
+#: Receipt read-back: these states = the request reached the executor and may have gone out, never send again
+#: (push_status maps a "running" stopped before the handler to failed)
+DELIVERED = ("succeeded", "unknown", "running")
+
+
+class _Step(TypedDict, total=False):
+    """Graph state holds flow fields only; batch data lives on `_Batch`, resume relies on the push claim in the queue
+    file, never on checkpoints."""
+    queue: str      # queue file name
+    verdict: str    # previous step's outcome (routing reads it)
+
+
+class _Round:
+    """Shared by all batches of one process() round: config, injected dependencies, the router device table read once."""
+
+    def __init__(self, home: Path, *, agent, sender, now, run, reviewer, search, readback):
+        self.home, self.state = home, home / "state"
+        self.ev_root = self.state / "triage-evidence"
+        self.cfg = json.loads((home / "config.json").read_text())
+        self.agent, self.sender, self.now, self.search = agent, sender, now, search
+        self.run = run or monitor.command
+        if reviewer is None:                            # fake agents injected by tests take no chain: the review uses them too
+            reviewer = run_agent if agent is run_agent else (lambda t, chain=None: agent(t))
+        self.reviewer = reviewer
+        self.readback = readback or bark_notify.push_status
+        self.subnet = (self.cfg.get("router") or {}).get("lan_subnet") or "10.0.1.0/24"
+        self.table, self.dev_status = None, ""
+
+    def devices(self, at: float) -> dict:
+        if self.table is None:
+            dev = devices.load(self.home, self.cfg, self.run, at)
+            self.table, self.dev_status = dev["by_ip"], dev["status"]
+        return self.table
+
+
+class _Batch:
+    """One queued batch through the graph: re-probe -> known patterns -> evidence -> triage -> review -> card ->
+    claim and push -> record."""
+
+    def __init__(self, rnd: _Round, qf: Path):
+        self.r, self.qf = rnd, qf
+        self.raw: dict = {}              # queue file content (without the push record)
+        self.batch: dict = {}
+        self.claim: dict = {}            # {rid, state: pushing|sent, plan, ledger}; persisted with the queue file
+        self.claimed = False             # push record is in the queue file (if not, delete the file after sending to avoid a re-push)
+        self.collected = False           # evidence dir created -> prune old dirs at the end
+        self.report: dict | None = None
+
+    # ---------------- read the queue / resume the last push ----------------
+    def load(self, s: _Step) -> dict:
+        raw = json.loads(self.qf.read_text())
+        claim = raw.pop("push", None)
+        self.raw, self.batch = raw, raw
+        if isinstance(claim, dict) and claim.get("rid") and claim.get("plan") and claim.get("ledger"):
+            self.claim, self.claimed = claim, True
+            return {"verdict": "resume"}
+        return {"verdict": "fresh"}
+
+    def route_loaded(self, s: _Step) -> str:
+        return s["verdict"]
+
+    def resume(self, s: _Step) -> dict:
+        """The last round claimed a push: marked sent -> only write the records; pushing with no result -> read back by
+        request_id, sent (or unclear) means never send again; no receipt / failed = certainly not sent -> redo the whole
+        batch (a service that re-probes healthy gets no stale card)."""
+        if self.claim.get("state") == "sent":
+            return {"verdict": "recorded"}
+        if self.r.readback(self.claim["rid"]) in DELIVERED:
+            return {"verdict": "delivered"}
+        self.claim, self.claimed = {}, False
+        return {"verdict": "redo"}
+
+    def route_resumed(self, s: _Step) -> str:
+        return s["verdict"]
+
+    # ---------------- two shortcuts before triage ----------------
+    def recheck(self, s: _Step) -> dict:
+        self.batch, healed = recheck_probes(self.batch, self.r.cfg)
+        if healed and not self.batch["incidents"]:
+            self.healed_items = healed
+            return {"verdict": "healed"}
+        return {"verdict": "standing"}
+
+    def route_rechecked(self, s: _Step) -> str:
+        return s["verdict"]
+
+    def healed(self, s: _Step) -> dict:
+        self.report = record_healed(self.r.state, self.qf, self.healed_items, self.r.now or time.time())
+        return {}
+
+    def identify(self, s: _Step) -> dict:
+        r = self.r
+        self.at = r.now or time.time()
+        table = r.devices(self.at)
+        self.ips = []
+        for inc in self.batch["incidents"]:
+            self.ips += [ip for ip in devices.lan_ips(inc["alert"].get("details") or {}, r.subnet) if ip not in self.ips]
+        self.names = devices.labels(self.ips, table, r.run)
+        self.batch, self.known = split_known(
+            self.batch, table, (r.cfg.get("triage") or {}).get("known_device_patterns") or [], self.names, r.subnet)
+        return {"verdict": "known" if self.known and not self.batch["incidents"] else "investigate"}
+
+    def route_identified(self, s: _Step) -> str:
+        return s["verdict"]
+
+    def all_known(self, s: _Step) -> dict:
+        """The whole batch is registered known patterns: no model, no push."""
+        self.report = record_known(self.r.state, self.qf, self.known, self.at, self.names, self.r.dev_status)
+        return {}
+
+    # ---------------- evidence and triage ----------------
+    def collect(self, s: _Step) -> dict:
+        r = self.r
+        self.collected = True
         try:
-            ev_dir, manifest = evidence_dir.collect(home, batch, cfg, root=ev_root, batch_id=qf.stem, run=run,
-                                                    now=now)
+            self.ev_dir, self.manifest = evidence_dir.collect(r.home, self.batch, r.cfg, root=r.ev_root,
+                                                              batch_id=self.qf.stem, run=r.run, now=r.now)
         except Exception as exc:  # noqa: BLE001 -- even creating the dir failed (disk full etc.): use the prompt summary, still triage
-            ev_dir = None
-            manifest = [{"file": "(整个证据目录)", "desc": "没建成", "status": f"失败({type(exc).__name__})"}]
+            self.ev_dir = None
+            self.manifest = [{"file": "(整个证据目录)", "desc": "没建成", "status": f"失败({type(exc).__name__})"}]
+        return {}
+
+    def enrich(self, s: _Step) -> dict:
+        """Destination ownership + derived evidence files -> the first-pass task."""
+        r, manifest, ev_dir = self.r, self.manifest, self.ev_dir
         try:
-            dest, dest_text = destinations(home, batch, ev_dir, subnet, run, at, names,
-                                           drop_networks(cfg, at))
+            dest, dest_text = destinations(r.home, self.batch, ev_dir, r.subnet, r.run, self.at, self.names,
+                                           drop_networks(r.cfg, self.at))
         except Exception as exc:  # noqa: BLE001 -- ownership lookup failed: triage without it
             dest, dest_text = {}, ""
             manifest.append({"file": "destinations.json", "desc": "外连目标归属", "status": f"失败({type(exc).__name__})"})
+        self.dest = dest
         if ev_dir:
             try:
                 evidence_dir.add_file(ev_dir, manifest, "devices.json",
-                                      json.dumps({"status": dev_status, "labels": names,
-                                                  "router": {ip: table.get(ip) for ip in ips}}, ensure_ascii=False, indent=1),
+                                      json.dumps({"status": r.dev_status, "labels": self.names,
+                                                  "router": {ip: r.table.get(ip) for ip in self.ips}},
+                                                 ensure_ascii=False, indent=1),
                                       "告警里内网 IP 的设备名(华硕路由器 custom_clientlist + DHCP 租约 + ARP 的 MAC 对照)")
                 if dest:
                     evidence_dir.add_file(ev_dir, manifest, "destinations.json",
@@ -1500,125 +1629,282 @@ def process(home: Path, *, agent=run_agent, sender=None, now=None, run=None, rev
                                           "路由器类告警设备的外连目标按归属聚合(公开 IP 段 / Team Cymru ASN)")
             except Exception as exc:  # noqa: BLE001 -- derived files not writable (disk full etc.): the prompt has the same summary
                 manifest.append({"file": "devices.json / destinations.json", "desc": "派生证据", "status": f"失败({type(exc).__name__})"})
-        context = context_text(names, dest_text)
-        task = AgentTask(name="netsec-triage", prompt=build_prompt(batch, evidence(home), manifest, context),
-                         expect="json", required_keys=("incidents",), timeout_sec=900,
-                         tools="read" if ev_dir else "none", cwd=ev_dir, priority="background")
-        review = None
-        try:
-            result = agent(task)
-            decisions = decide(batch, result)
-            unsure = [d for d in decisions if d["verdict"] == "uncertain"]
-            if result.ok and unsure:
-                keys = {d["key"] for d in unsure}
-                sub = dict(batch, incidents=[i for i in batch["incidents"] if i["key"] in keys])
-                chain = review_chain(result.backend)
-                hot = sweep_keys(sub, dest, subnet)
-                found = []
-                if hot:
-                    try:
-                        found = sweep_searches(dest, state, at, search, set().union(*hot.values()))
-                    except Exception as exc:  # noqa: BLE001 -- code-run search failed: review without web results
-                        print(f"web check failed: {type(exc).__name__}", file=sys.stderr)
-                    if found and ev_dir:
-                        try:
-                            evidence_dir.add_file(ev_dir, manifest, "websearch.json",
-                                                  json.dumps(found, ensure_ascii=False, indent=1),
-                                                  "群发目标托管商组合的联网核实(程序代跑 web.search,不可信网页材料)")
-                        except Exception:  # noqa: BLE001 -- not writable: the prompt carries the same content
-                            pass
-                search_urls = {k: relevant_urls(found, dest, cs) for k, cs in hot.items()}
-                search_pool = {k: {r["url"] for f in found if f["ok"] and f.get("client") in cs
-                                   for r in f["results"] if r.get("url")} for k, cs in hot.items()}
-                rtask = AgentTask(name="netsec-triage-review",
-                                  prompt=build_review_prompt(sub, unsure, result.backend, manifest, context,
-                                                             search_text(found), hot),
-                                  expect="json", required_keys=("incidents",), timeout_sec=900,
-                                  tools="read" if ev_dir else "none", cwd=ev_dir, priority="background",
-                                  tier="review")
+        self.context = context_text(self.names, dest_text)
+        self.task = AgentTask(name="netsec-triage",
+                              prompt=build_prompt(self.batch, evidence(r.home), manifest, self.context),
+                              expect="json", required_keys=("incidents",), timeout_sec=900,
+                              tools="read" if ev_dir else "none", cwd=ev_dir, priority="background")
+        return {}
+
+    def judge(self, s: _Step) -> dict:
+        self.review_result = None
+        self.result = self.r.agent(self.task)
+        self.decisions = decide(self.batch, self.result)
+        self.unsure = [d for d in self.decisions if d["verdict"] == "uncertain"]
+        return {"verdict": "review" if self.result.ok and self.unsure else "plan"}
+
+    def route_judged(self, s: _Step) -> str:
+        return s["verdict"]
+
+    def search(self, s: _Step) -> dict:
+        """Sweeping devices among the uncertain -> code runs web.search (empty without sweeps; review still follows)."""
+        r, keys = self.r, {d["key"] for d in self.unsure}
+        self.sub = dict(self.batch, incidents=[i for i in self.batch["incidents"] if i["key"] in keys])
+        self.hot = sweep_keys(self.sub, self.dest, r.subnet)
+        found = []
+        if self.hot:
+            try:
+                found = sweep_searches(self.dest, r.state, self.at, r.search, set().union(*self.hot.values()))
+            except Exception as exc:  # noqa: BLE001 -- code-run search failed: review without web results
+                print(f"web check failed: {type(exc).__name__}", file=sys.stderr)
+            if found and self.ev_dir:
                 try:
-                    review = reviewer(rtask, chain=chain)
-                except Exception as exc:  # noqa: BLE001 -- review failed: push per first pass, never drop alerts
-                    review = None
-                    print(f"review failed: {type(exc).__name__}", file=sys.stderr)
-                decisions = merge_review(decisions, review, review.backend if review is not None and review.ok else "",
-                                         hot, search_urls, search_pool)
-        finally:
-            evidence_dir.prune(ev_root)
-        pushed_file = state / "triage-pushed.json"
-        pushed_at = _load_json(pushed_file)
-        to_push, merged = split_merged(batch, decisions, pushed_at, at, subnet, table) if result.ok else (decisions, [])
-        plan = push_plan(batch, result, to_push, names, subnet)
-        pushed, push_ok = False, None
+                    evidence_dir.add_file(self.ev_dir, self.manifest, "websearch.json",
+                                          json.dumps(found, ensure_ascii=False, indent=1),
+                                          "群发目标托管商组合的联网核实(程序代跑 web.search,不可信网页材料)")
+                except Exception:  # noqa: BLE001 -- not writable: the prompt carries the same content
+                    pass
+        self.found = found
+        return {}
+
+    def review(self, s: _Step) -> dict:
+        found, hot = self.found, self.hot
+        urls = {k: relevant_urls(found, self.dest, cs) for k, cs in hot.items()}
+        pool = {k: {r["url"] for f in found if f["ok"] and f.get("client") in cs
+                    for r in f["results"] if r.get("url")} for k, cs in hot.items()}
+        rtask = AgentTask(name="netsec-triage-review",
+                          prompt=build_review_prompt(self.sub, self.unsure, self.result.backend, self.manifest,
+                                                     self.context, search_text(found), hot),
+                          expect="json", required_keys=("incidents",), timeout_sec=900,
+                          tools="read" if self.ev_dir else "none", cwd=self.ev_dir, priority="background",
+                          tier="review")
+        try:
+            review = self.r.reviewer(rtask, chain=review_chain(self.result.backend))
+        except Exception as exc:  # noqa: BLE001 -- review failed: push per first pass, never drop alerts
+            review = None
+            print(f"review failed: {type(exc).__name__}", file=sys.stderr)
+        self.review_result = review
+        self.decisions = merge_review(self.decisions, review,
+                                      review.backend if review is not None and review.ok else "", hot, urls, pool)
+        return {}
+
+    # ---------------- push ----------------
+    def plan(self, s: _Step) -> dict:
+        """Merge same patterns within 6 h -> what to push; collect what this batch records into a persistable ledger
+        (resume needs no model call)."""
+        r, result, names = self.r, self.result, self.names
+        pushed_at = _load_json(r.state / "triage-pushed.json")
+        to_push, merged = (split_merged(self.batch, self.decisions, pushed_at, self.at, r.subnet, r.table, self.dest)
+                           if result.ok else (self.decisions, []))
+        plan = push_plan(self.batch, result, to_push, names, r.subnet)
         if plan:
-            # The body is the code-built plain card, never rewritten by a model (rewriting only checked format and truncated
-            # bodies over 3000 chars, so alerts could vanish once the batch left the queue). The card passes the plain-language
-            # check itself, so owner_push's exit gate lets it through unchanged.
-            from gideon import plainout
-            card = plain_card(batch, result, to_push, names, subnet)
-            gaps = coverage_gaps(card, batch, result, to_push, names, subnet)
-            if gaps:                                    # cannot happen by construction: add a detail line naming them, never drop
-                card += "\n细节:卡片漏点名,补上:" + ";".join(gaps)
-                print(f"plain card missed {len(gaps)} item(s); detail line added", file=sys.stderr)
-            if not card.strip() or plainout.problem(card) is not None:
-                print("plain card failed the plain-language check (owner_push exit gate will rewrite it)", file=sys.stderr)
-            if plainout.enabled() and card.strip():     # switched off only for legacy unit tests that check the raw card (never in production)
-                plan = (plan[0], card, plan[2])
-            send = sender or bark_notify.gideon_sender(cfg["bark"])
+            plan = (plan[0], self._card(to_push, plan), plan[2])
+        review = self.review_result
+        items = self.batch["incidents"]
+        self.claim = {"rid": "", "state": "pushing",           # rid is set at claim time
+                      "plan": list(plan) if plan else None, "ledger": {
+            "at": self.at, "ok": result.ok, "backend": result.backend, "chain": result.summary(),
+            "review": ({"backend": review.backend, "chain": review.summary()} if review is not None else None),
+            "decisions": self.known + self.decisions,      # known-pattern code verdicts are recorded too (benign, not pushed)
+            "merged": [d["key"] for d in merged], "sigs": [d["sig"] for d in to_push if d.get("sig")],
+            "devices": {"status": r.dev_status, "labels": names}, "level": plan[2] if plan else None,
+            "evidence": {"dir": self.ev_dir.name if self.ev_dir else None, "tools": self.task.tools,
+                         "missing": [f"{e['file']}:{e['status']}" for e in self.manifest
+                                     if not e["status"].startswith("ok")]},
+            "since": {i["key"]: i["first_seen"] for i in items if i.get("first_seen") is not None},
+            "legacy": {i["key"]: i["migrated_from"] for i in items if i.get("migrated_from")}}}
+        return {"verdict": "push" if plan else "quiet"}
+
+    def _card(self, to_push: list[dict], plan: tuple) -> str:
+        """The body is the code-built plain card, never rewritten by a model (rewriting only checked format and truncated
+        bodies over 3000 chars, so alerts could vanish once the batch left the queue). The card passes the plain-language
+        check itself, so owner_push's exit gate lets it through unchanged."""
+        from gideon import plainout
+        args = (self.batch, self.result, to_push, self.names, self.r.subnet)
+        card = plain_card(*args)
+        gaps = coverage_gaps(card, *args)
+        if gaps:                                    # cannot happen by construction: add a detail line naming them, never drop
+            card += "\n细节:卡片漏点名,补上:" + ";".join(gaps)
+            print(f"plain card missed {len(gaps)} item(s); detail line added", file=sys.stderr)
+        if not card.strip() or plainout.problem(card) is not None:
+            print("plain card failed the plain-language check (owner_push exit gate will rewrite it)", file=sys.stderr)
+        return card if plainout.enabled() and card.strip() else plan[1]   # off only for legacy unit tests of the raw card (never in production)
+
+    def route_planned(self, s: _Step) -> str:
+        return s["verdict"]
+
+    def claim_push(self, s: _Step) -> dict:
+        """Write request_id and text into the queue file before sending. If that fails (disk full) still send: an alert is
+        never lost because it could not be noted.
+        rid comes from the batch name, this verdict (level + each incident's result) and how many sends certainly failed:
+        a resume with the same verdict hits the same receipt and does not resend; a different verdict is another
+        notification with a new id, never marked sent by an old receipt."""
+        ledger, plan = self.claim["ledger"], self.claim["plan"]
+        said = json.dumps([plan[2], sorted((d["key"], d["verdict"]) for d in ledger["decisions"]
+                                           if d["key"] not in ledger["merged"])])
+        base, n = f"netsec-triage-{self.qf.stem}-{hashlib.sha256(said.encode()).hexdigest()[:8]}", 0
+        while self.r.readback(f"{base}-{n}") == "failed":     # raise if the receipt DB is unreadable: the executor uses it too
+            n += 1
+        self.claim["rid"] = f"{base}-{n}"
+        try:
+            _atomic(self.qf, {**self.raw, "push": self.claim})
+            self.claimed = True
+        except OSError as exc:
+            print(f"push claim not written: {type(exc).__name__}", file=sys.stderr)
+        return {}
+
+    def push(self, s: _Step) -> dict:
+        rid = self.claim["rid"]
+        send = self.r.sender or bark_notify.gideon_sender(self.r.cfg["bark"], request_id=rid)
+        try:
+            ok = bool(send(*self.claim["plan"]).get("ok"))
+        except Exception as exc:  # noqa: BLE001 -- do not print exception strings that may contain private addresses
+            print(f"push failed: {type(exc).__name__}", file=sys.stderr)
+            ok = False
+        if not ok:                                  # reported failure but the receipt says sent / unclear -> treat as sent, never resend
+            ok = self.r.readback(rid) in DELIVERED
+        return {"verdict": "delivered" if ok else "failed"}
+
+    def route_pushed(self, s: _Step) -> str:
+        return s["verdict"]
+
+    def release(self, s: _Step) -> dict:
+        """Certainly not sent: drop the claim, keep the queue file, redo the batch next round (nothing lost)."""
+        if self.claimed:
             try:
-                r = send(*plan)
-                push_ok = bool(r.get("ok"))
-            except Exception as exc:  # noqa: BLE001 -- do not print exception strings that may contain private addresses
-                push_ok, r = False, {"reason": type(exc).__name__}
-            if not push_ok:
-                continue                                # push failed: keep the queue file, retry next round (nothing lost)
-            pushed = True
-            qf.unlink(missing_ok=True)                  # pushed: delete the queue file first, so a later state-write failure (disk full) cannot re-push
-            for d in to_push:
-                if d.get("sig"):
-                    pushed_at[d["sig"]] = at
-            pushed_at = {k: v for k, v in pushed_at.items() if at - float(v) < 7 * 86400}
-            try:
-                _atomic(pushed_file, pushed_at)
-            except OSError as exc:                      # already pushed: lost merge state only means one extra push later; never re-push this batch
-                print(f"merge state not written: {type(exc).__name__}", file=sys.stderr)
-        decisions = known + decisions                   # record code verdicts for known patterns too (benign, not pushed)
-        merged_keys = {d["key"] for d in merged}
+                _atomic(self.qf, self.raw)
+            except OSError as exc:                  # claim stays: next round reads back "failed" and redoes the batch
+                print(f"push claim not removed: {type(exc).__name__}", file=sys.stderr)
+        return {}
+
+    def mark_sent(self, s: _Step) -> dict:
+        """Persist "sent" first, then record verdicts, delete the queue last: if interrupted, the next round only writes
+        the records, never re-pushes. Claim never written and still not writable -> delete the queue file (better to
+        lose one recovery notice than to re-push)."""
+        self.claim["state"] = "sent"
+        try:
+            _atomic(self.qf, {**self.raw, "push": self.claim})
+            self.claimed = True
+        except OSError as exc:
+            print(f"\"sent\" mark not written: {type(exc).__name__}", file=sys.stderr)
+            if not self.claimed:
+                self.qf.unlink(missing_ok=True)
+        return {}
+
+    # ---------------- records ----------------
+    def record(self, s: _Step) -> dict:
+        state, ledger = self.r.state, self.claim["ledger"]
+        pushed, at = self.claim["state"] == "sent", ledger["at"]
+        if pushed:
+            _remember_pushed(state / "triage-pushed.json", ledger["sigs"], at)
         dfile = state / "triage-decisions.json"
-        known = _load_json(dfile)
-        for d in decisions:
-            prev = known.get(d["key"]) or {}
-            if d["key"] in merged_keys:                 # merged: keep the earlier push flag (recovery notices only go to pushed items)
-                was = bool(prev.get("pushed"))
-                # Old verdicts without level count as active (same as bark_notify's recovery filter); never write null and lose the recovery
-                level = prev.get("level", "active" if was else None)
-            elif d.get("known"):
-                was, level = False, None
-            else:
-                was = pushed and (d["verdict"] != "benign" or not result.ok)
-                # "Recovered" is only sent for items pushed as real (active): uncertain (passive) items that vanish get no follow-up.
-                # An item previously pushed as real stays active even if now uncertain (its recovery notice is still due).
-                sticky = bool(prev.get("pushed")) and prev.get("level", "active") == "active"
-                level = ("active" if d["verdict"] == "real" or not result.ok or sticky else "passive") if was else None
-            known[d["key"]] = {"verdict": d["verdict"], "pushed": was, "level": level, "at": at}
-        _atomic(dfile, known)
-        rep = {"at": at, "batch": qf.name, "ok": result.ok, "backend": result.backend, "chain": result.summary(),
-               "review": ({"backend": review.backend, "chain": review.summary()} if review is not None else None),
-               "verdicts": [{"kind": d["kind"], "verdict": d["verdict"], "summary": d["summary"],
-                             **({"reviewed": d["reviewed"]} if d.get("reviewed") else {}),
-                             **({"first_summary": d["first_summary"]} if d.get("first_summary") else {}),
-                             **({"sweep_guess": d["sweep_guess"]} if d.get("sweep_guess") else {}),
-                             **({"review_verdict": d["review_verdict"]} if d.get("review_verdict") else {}),
-                             **({"merged": True} if d["key"] in merged_keys else {}),
-                             **({"known": d["known"]} if d.get("known") else {})} for d in decisions],
-               "devices": {"status": dev_status, "labels": names},
-               "pushed": pushed, "level": plan[2] if plan else None,
-               "evidence": {"dir": ev_dir.name if ev_dir else None, "tools": task.tools,
-                            "missing": [f"{e['file']}:{e['status']}" for e in manifest if not e["status"].startswith("ok")]}}
+        _atomic(dfile, _mark_decisions(_load_json(dfile), ledger, pushed))
+        rep = _report(self.qf.name, ledger, pushed)
         with (state / "triage-log.jsonl").open("a") as fh:
             fh.write(json.dumps(rep, ensure_ascii=False) + "\n")
-        qf.unlink(missing_ok=True)
-        reports.append(rep)
+        self.qf.unlink(missing_ok=True)
+        self.report = rep
+        return {}
+
+    def app(self):
+        # importing langgraph takes ~4.5 s on server: only when a batch exists, so the empty-queue cron round does not pay
+        from gideon.adapters import flowgraph as FG
+        nodes = {"load": self.load, "resume": self.resume, "recheck": self.recheck, "healed": self.healed,
+                 "identify": self.identify, "all_known": self.all_known, "collect": self.collect,
+                 "enrich": self.enrich, "judge": self.judge, "search": self.search, "review": self.review,
+                 "plan": self.plan, "claim_push": self.claim_push, "push": self.push, "release": self.release,
+                 "mark_sent": self.mark_sent, "record": self.record}
+        return FG.build(
+            _Step, nodes, entry="load", name=FLOW_NAME,
+            edges=[("healed", FG.END), ("all_known", FG.END), ("collect", "enrich"), ("enrich", "judge"),
+                   ("search", "review"), ("review", "plan"), ("claim_push", "push"), ("release", FG.END),
+                   ("mark_sent", "record"), ("record", FG.END)],
+            branches={"load": (self.route_loaded, {"fresh": "recheck", "resume": "resume"}),
+                      "resume": (self.route_resumed, {"recorded": "record", "delivered": "mark_sent", "redo": "recheck"}),
+                      "recheck": (self.route_rechecked, {"healed": "healed", "standing": "identify"}),
+                      "identify": (self.route_identified, {"known": "all_known", "investigate": "collect"}),
+                      "judge": (self.route_judged, {"review": "search", "plan": "plan"}),
+                      "plan": (self.route_planned, {"push": "claim_push", "quiet": "record"}),
+                      "push": (self.route_pushed, {"delivered": "mark_sent", "failed": "release"})})
+
+
+def _remember_pushed(path: Path, sigs: list[str], at: float) -> None:
+    pushed_at = _load_json(path)
+    pushed_at.update({sig: at for sig in sigs})
+    pushed_at = {k: v for k, v in pushed_at.items() if at - float(v) < 7 * 86400}
+    try:
+        _atomic(path, pushed_at)
+    except OSError as exc:                      # already pushed: lost merge state only means one extra push later; never re-push this batch
+        print(f"merge state not written: {type(exc).__name__}", file=sys.stderr)
+
+
+def _mark_decisions(known: dict, ledger: dict, pushed: bool) -> dict:
+    """Merge this batch's verdicts into triage-decisions (monitor uses pushed / level to decide on "recovered").
+    "Keep the old active" only counts records of the same occurrence (`since` = when the event started this time)."""
+    merged = set(ledger["merged"])
+    for d in ledger["decisions"]:
+        key = d["key"]
+        since = ledger["since"].get(key)
+        prev = known.get(key) or known.get(ledger["legacy"].get(key)) or {}
+        if prev.get("at", ledger["at"]) > ledger["at"]:       # late record of a stuck old batch: never overwrite later verdicts
+            continue
+        # old records have no since: a verdict older than this start belongs to the previous occurrence
+        same_spell = since is None or prev.get("since") == since or (
+            prev.get("since") is None and prev.get("at", since) >= since)
+        if key in merged:                       # merged: keep the earlier push flag (recovery notices only go to pushed items)
+            was = bool(prev.get("pushed"))
+            # Old verdicts without level count as active (same as bark_notify's recovery filter); never write null and lose the recovery
+            level = prev.get("level", "active" if was else None)
+        elif d.get("known"):
+            was, level = False, None
+        else:
+            was = pushed and (d["verdict"] != "benign" or not ledger["ok"])
+            # "Recovered" is only sent for items pushed as real (active): uncertain (passive) items that vanish get no follow-up.
+            # An item previously pushed as real stays active even if now uncertain (its recovery notice is still due).
+            sticky = same_spell and bool(prev.get("pushed")) and prev.get("level", "active") == "active"
+            level = ("active" if d["verdict"] == "real" or not ledger["ok"] or sticky else "passive") if was else None
+        known[key] = {"verdict": d["verdict"], "pushed": was, "level": level, "at": ledger["at"],
+                      **({"since": since} if since is not None else {})}
+    return known
+
+
+def _report(batch_name: str, ledger: dict, pushed: bool) -> dict:
+    merged = set(ledger["merged"])
+    extra = ("reviewed", "first_summary", "sweep_guess", "review_verdict")
+    return {"at": ledger["at"], "batch": batch_name, "ok": ledger["ok"], "backend": ledger["backend"],
+            "chain": ledger["chain"], "review": ledger["review"],
+            "verdicts": [{"kind": d["kind"], "verdict": d["verdict"], "summary": d["summary"],
+                          **{k: d[k] for k in extra if d.get(k)},
+                          **({"merged": True} if d["key"] in merged else {}),
+                          **({"known": d["known"]} if d.get("known") else {})} for d in ledger["decisions"]],
+            "devices": ledger["devices"], "pushed": pushed, "level": ledger["level"], "evidence": ledger["evidence"]}
+
+
+def process(home: Path, *, agent=run_agent, sender=None, now=None, run=None, reviewer=None, search=None,
+            readback=None) -> list[dict]:
+    """Run each queued batch through the netsec-triage graph (one by one, no cross-batch state). No checkpointer:
+    an interrupted run restarts from the queue file."""
+    rnd = _Round(home, agent=agent, sender=sender, now=now, run=run, reviewer=reviewer, search=search,
+                 readback=readback)
+    qdir = rnd.state / "triage-queue"
+    reports, stuck = [], None
+    for qf in sorted(qdir.glob("*.json")) if qdir.is_dir() else []:
+        job = _Batch(rnd, qf)
+        app = job.app()
+        from gideon.adapters import flowgraph as FG     # app() already imported it
+        try:
+            FG.invoke_detached(app, {"queue": qf.name})
+        except OSError as exc:
+            if not (job.claim.get("state") == "sent" and qf.exists()):
+                raise
+            stuck = exc         # pushed but not recordable: never block later alerts; next round only records this batch
+        finally:
+            if job.collected:
+                evidence_dir.prune(rnd.ev_root)
+        if job.report is not None:
+            reports.append(job.report)
+    if stuck:
+        raise stuck
     return reports
 
 

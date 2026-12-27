@@ -17,6 +17,8 @@ from __future__ import annotations
 import base64
 import json
 import re
+import socket
+import ssl
 import sys
 import urllib.error
 import urllib.parse
@@ -47,6 +49,18 @@ def check(p):
     return url
 
 
+class Unsent(Exception):
+    """The request surely never left (name not resolved / connection refused / TLS handshake incomplete): main prints not_sent and the caller may safely retry."""
+
+
+def never_sent(e):
+    """Failures only possible before a connection exists. ⛔ A bare "timed out" cannot tell connect from response timeout, so it does not count (a write may have reached iCloud)."""
+    r = e.reason if isinstance(e, urllib.error.URLError) else e
+    if isinstance(r, (socket.gaierror, ConnectionRefusedError)):
+        return True
+    return isinstance(r, OSError) and "handshake" in str(r).lower()      # ssl.SSLError is an OSError; a handshake timeout is TimeoutError("…handshake operation timed out")
+
+
 def request(p, method, url, body=None, headers=None):
     auth = base64.b64encode((p["username"] + ":" + secret()).encode()).decode()
     h = {"Authorization": "Basic " + auth, "User-Agent": "gideon-caldav/1"}
@@ -58,6 +72,10 @@ def request(p, method, url, body=None, headers=None):
             return r.status, r.headers, r.read().decode("utf-8", "replace")      # HTTPMessage: case-insensitive keys
     except urllib.error.HTTPError as e:
         return e.code, e.headers, e.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, ssl.SSLError, socket.timeout, TimeoutError) as e:
+        if never_sent(e):
+            raise Unsent(str(e))
+        raise
 
 
 def absolute(url, href):
@@ -124,6 +142,8 @@ def main():
 if __name__ == "__main__":
     try:
         res = main()
+    except Unsent as e:
+        res = {"error": "Unsent: " + str(e)[:200], "not_sent": True}
     except Exception as e:  # noqa: BLE001
         res = {"error": type(e).__name__ + ": " + str(e)[:200]}
     print(json.dumps(res, ensure_ascii=False))

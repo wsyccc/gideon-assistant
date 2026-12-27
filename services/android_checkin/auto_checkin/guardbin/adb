@@ -1,0 +1,11 @@
+#!/bin/sh
+# Sole entry to the MI 6: passes the code gate first (autocheckin/guardadb.py); alex/_env.sh puts this directory first in PATH.
+APPDIR="$(cd "$(dirname "$0")/.." && pwd)"
+# Direct calls inside a session also log violations to the check-in run directory (not into the code tree); mDNS off (the network scan would report a new port)
+if [ -z "${AUTOCHECKIN_HOME:-}" ] && [ -d "$HOME/services/android-checkin" ]; then
+  export AUTOCHECKIN_HOME="$HOME/services/android-checkin"
+fi
+export ADB_MDNS=0
+GIDEON_PY="$APPDIR/../../../bin/gideon-python"
+[ -x "$GIDEON_PY" ] || GIDEON_PY="${PY:-/usr/bin/python3}"
+PYTHONPATH="$APPDIR${PYTHONPATH:+:$PYTHONPATH}" exec "$GIDEON_PY" -m autocheckin.guardadb "$@"

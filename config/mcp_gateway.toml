@@ -15,6 +15,7 @@ token_per_min = 30                   # /mcp calls per token per minute
 login_fail_per_10min = 5             # wrong passphrases on the auth page per IP per 10 min; over -> lock out (and alert)
 register_per_hour = 5                # dynamic client registrations, global, per hour
 max_clients = 8                      # max registered clients
+confirm_per_hour = 12                # all clients together: max confirm cards per hour (beyond it refused, anti-spam)
 unauth_alert_per_5min = 20           # total 401/403 within 5 min above this -> alert
 
 [probe]
@@ -25,9 +26,18 @@ access = 3600
 refresh = 2592000                    # 30 days, rotated on every use; replay revokes the whole token family
 code = 60
 
-[profile.grok]
-title = "Grok (in-car)"
-tools = ["ac_set_temperature", "curtain", "announce"]
+# Owner tier (formerly grok; old grants are recognised under the new name, see RENAMED_PROFILES in mcpgw/state.py): shared by Alex's own clients (in-car Grok, ChatGPT).
+# Identity comes only from the tier picked on the auth page, ⛔ never from a self-claim in the request ("the owner / an automated task"). Important writes (send email, calendar add / change / delete, backlog add / drop) only send a confirm card.
+[profile.owner]
+# title is matched by tests and shown on the auth page: Chinese by design ("the owner himself")
+title = "本人"
+tools = [
+    "ac_set_temperature", "curtain", "announce",
+    "calendar_events", "school_day_status", "school_search", "home_overview", "whos_home", "deals_search", "deals_tracks",
+    "backlog_list", "backlog_show", "backlog_search", "dispatch_progress", "queue_status", "task_result",
+    "send_email", "calendar_create", "calendar_create_recurring", "calendar_update", "calendar_delete", "calendar_delete_series",
+    "calendar_cancel_occurrence", "calendar_move_occurrence", "backlog_add", "backlog_drop",
+]
 
 [profile.muse]
 title = "Muse (Marketplace agent)"

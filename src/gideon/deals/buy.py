@@ -480,7 +480,9 @@ def decide(recs: list[dict], key: str, now: datetime, *, redo: bool = False) -> 
         if st == "pushing":
             if L._age_s(r, "claimed_at", now) < L.RUNNING_MAX_S:
                 return "running", r
-            if L._age_s(r, "started_at", now) < L.UNSURE_TTL_S:
+            # UNSURE_TTL_S counts after RUNNING_MAX_S has elapsed, from claim time (the shared RUNNING_MAX_S was raised to 30 minutes, and
+            # counting UNSURE_TTL_S from start would leave no "unconfirmed" window: a pushed-but-unrecorded one would be restarted and pushed again)
+            if L._age_s(r, "claimed_at", now) < L.RUNNING_MAX_S + L.UNSURE_TTL_S:
                 return "unsure", r
             continue
         if st in ("done", "failed") and r.get("push") == "unknown" and L._age_s(r, "finished_at", now) < L.UNSURE_TTL_S:

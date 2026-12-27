@@ -147,6 +147,74 @@ def test_target_of_shapes():
     assert len(DL.target_of({"tool_input": {"command": "x" * 500}})) <= 161
 
 
+def test_long_command_keeps_full_copy_for_replay(root, monkeypatch, capsys):
+    # Red if: the ledger keeps only the 160-char cut command (replay can't judge), or a short command also gets a full copy; full doesn't keep newlines
+    tmp, _ = root
+    long_cmd = "echo " + "x" * 300 + "\npkill -f pytest"
+    for cmd in (long_cmd, "pkill -f pytest"):
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
+            {"session_id": "f1", "tool_name": "Bash", "tool_input": {"command": cmd}})))
+        assert hooks.main("pre-bash") == 2
+    capsys.readouterr()
+    long_rec, short_rec = DL.entries(tmp, "f1")
+    assert long_rec["target"].endswith("…") and long_rec["full"] == long_cmd
+    assert "full" not in short_rec
+    assert len(DL.target_of({"tool_input": {"command": "y" * 5000}}, limit=DL.FULL_MAX)) == DL.FULL_MAX + 1
+
+
+def test_ledger_redacts_secrets_keeps_line_breaks_and_cwd(root, monkeypatch, capsys):
+    # Red if (dev-review round 1): the ledger (synced to the NAS) records tokens / passwords of commands as is; U+2028 etc. split a json line so it can't be read back;
+    # cwd not recorded (replay computes relative paths from the repo root)
+    tmp, _ = root
+    cmd = "curl -H 'Authorization: Bearer abcdefgh12345' --token=s3cr3tvalue x; echo \u2028" + "y" * 200 + "\npkill -f pytest"
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
+        {"session_id": "r1", "tool_name": "Bash", "cwd": "/tmp/wt", "tool_input": {"command": cmd}})))
+    assert hooks.main("pre-bash") == 2
+    capsys.readouterr()
+    raw = DL._ledger_file(tmp, "r1").read_text(encoding="utf-8")
+    assert "abcdefgh12345" not in raw and "s3cr3tvalue" not in raw and "\u2028" not in raw
+    (rec,) = DL.entries(tmp, "r1")
+    assert rec["cwd"] == "/tmp/wt" and "\u2028" in rec["full"] and rec["full"].endswith("pkill -f pytest")
+
+
+def test_ledger_redacts_pem_and_url_password_marks_cut_and_kind(root, monkeypatch, capsys):
+    # Red if (dev-review round 2): private keys in heredocs / DB URLs with passwords go into the ledger as is; cuts beyond FULL_MAX lack "…"
+    # (replay would report as allowed what only the later half gets blocked); "is a command" not recorded (file names with spaces taken as commands); Codex workdir not recorded as cwd
+    tmp, _ = root
+    key = "PRIVATE" + " KEY-----"            # split: the whole string would count as a private key for test_no_secrets
+    pem = f"-----BEGIN OPENSSH {key}\nAAAAsecretKEYbody\n-----END OPENSSH {key}"
+    cmd = f"cat > /tmp/k <<'X'\n{pem}\nX\npsql postgres://u:hunter2pw@db/x\n" + "y" * 2100 + "\npkill -f pytest"
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
+        {"session_id": "r2", "tool_name": "Bash", "tool_input": {"command": cmd, "workdir": "/tmp/wd"}})))
+    assert hooks.main("pre-bash") == 2
+    capsys.readouterr()
+    raw = DL._ledger_file(tmp, "r2").read_text(encoding="utf-8")
+    assert "AAAAsecretKEYbody" not in raw and "hunter2pw" not in raw
+    (rec,) = DL.entries(tmp, "r2")
+    assert rec["full"].endswith("…") and rec["cmd"] is True and rec["cwd"] == "/tmp/wd"
+
+
+def test_ledger_redacts_before_cutting(root, monkeypatch, capsys):
+    # Red if (dev-review round 3): cut before redacting: the cut lands between the URL password and @ (target 160 chars / full 2000),
+    # the plaintext password goes into the ledger; redacting a private key block across the cut swallows the "…" too and replay takes it as complete
+    tmp, _ = root
+    for n, pad in (("c1", 130), ("c2", 1965)):
+        cmd = "y" * pad + " psql postgres://u:hunter2pw" + "z" * 30 + "@db/x\npkill -f pytest"
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
+            {"session_id": n, "tool_name": "Bash", "tool_input": {"command": cmd}})))
+        assert hooks.main("pre-bash") == 2
+        capsys.readouterr()
+        assert "hunter2pw" not in DL._ledger_file(tmp, n).read_text(encoding="utf-8"), n
+    key = "PRIVATE" + " KEY-----"            # split: the whole string would count as a private key for test_no_secrets
+    pem = f"-----BEGIN RSA {key}\n" + "k" * 2500 + f"\n-----END RSA {key}"
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
+        {"session_id": "c3", "tool_name": "Bash", "tool_input": {"command": "pkill -f x; cat <<X\n" + pem + "\nX\n" + "q" * 2100}})))
+    assert hooks.main("pre-bash") == 2
+    capsys.readouterr()
+    (rec,) = DL.entries(tmp, "c3")
+    assert "kkkk" not in rec["full"] and rec["full"].endswith("…")
+
+
 # ---- end to end via the real entry hooks.main (three CLIs) ----
 
 @pytest.fixture

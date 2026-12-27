@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Thread investigation chain for the "Gideon System" bot: Qwen → Codex → Claude, escalating tier by tier.
 
-Design decision: Qwen first, then Codex, then Claude; every tier must use all its tools (including web search) and
+Design decision: Qwen first, then the cloud chain (Codex, agy, Claude); every tier must use all its tools (including web search) and
 may not answer "I don't know". A tier "fails" when it finds no answer or cannot pin the root cause. No order exceptions.
 
 - Tier 1 Qwen = the Qwen tool loop in bot.py (Gideon capabilities + read-only evidence tools + network-scan data +
@@ -10,7 +10,8 @@ may not answer "I don't know". A tier "fails" when it finds no answer or cannot 
   succeeded with content; gap reports / empty searches do not count) = no verifiable evidence → escalate.
   If it answered, the owner asked for a cause, and the reply says something needs fixing (`qwen_needs_fix`) → also
   escalate to the cloud to decide action=fix (a fix goes to the fixer).
-- Tiers 2-3 `CLOUD` = Codex → Claude, a **read-only investigation agent** started by the runner (`tools="inspect"`):
+- Later tiers `CLOUD` = runner.CLOUD_CHAIN (Codex → agy → Claude; Claude goes before agy until month end), a **read-only
+  investigation agent** started by the runner (`tools="inspect"`):
   on the server it reads repo code / git, logs in the Gideon state dir, evidence dirs registered on the notification,
   network-scan data (`NETSEC_DIRS`) and pm2 logs, and opens screenshots directly; ⛔ never modifies files. Files whose
   names or contents look secret (`SECRET_RE` / `CONTENT_RES`) are denied one by one. For live data from Gideon read
@@ -46,10 +47,10 @@ from pathlib import Path
 from gideon.config import REPO_ROOT
 from gideon.gateway import exhaust as EXH
 from gideon.gateway.readtools import NETSEC_HOME
-from feishu_bot.evcheck import Checker, seen_values
+from feishu_bot.evcheck import PROOF_MARK, Checker, seen_values
 
-#: Tiers 2-3 run by the runner; tier 1 is the Qwen tool loop in bot.py (order: Qwen, then Codex, then Claude)
-CLOUD = ("codex", "claude")
+#: the later tiers run by the runner; tier 1 is the Qwen tool loop in bot.py
+from gideon.agents.runner import CLOUD_CHAIN as CLOUD   # the chain is defined only in runner
 #: Network-scan data (read-only, server): ⛔ never the monitor dir itself (it holds the router private key)
 NETSEC_DIRS = ("state", "reports", "cache")
 #: Capabilities always given to the tier-1 Qwen loop (toolpick might not select them): web search for ports / ranges / software fingerprints
@@ -433,8 +434,8 @@ def _answer(data: dict, backend: str, ev: list[str], extra_keys: tuple[str, ...]
     if action == "fix" and not note:
         note = what or concl
     if action == "fix":                  # the fixer starts from code-verified quotes, not only the model's interpretation
-        # "已核证据" ("verified evidence") marker is matched by elsainv / tests; kept Chinese.
-        note += "\n已核证据(原句代码核过在文件 / 结果里):" + ";".join(ev[:6])
+        # PROOF_MARK ("verified evidence") is matched by elsainv / tests; Chinese by design.
+        note += f"\n{PROOF_MARK}(原句代码核过在文件 / 结果里):" + ";".join(ev[:6])
     unsure = data.get("sure") is False or sys_unsure(concl) or sys_unsure(what)
     return Answer(concl, what or concl, ev, _s(data.get("done"), 200), todo, action, note, backend,
                   _list(data.get("checked"), 80), _s(data.get("best_guess"), 300) if unsure else "",
@@ -647,7 +648,7 @@ def honest(reply: str, calls: list[dict]) -> str:
 
 
 FIXING = "我自己起一个修复程序去修,不用你管,修完在这里回你。"     # ⛔ never say "fix session": the owner reads it as the main session
-OFFER = "要我动手修就回「修」。"
+OFFER = "要我动手修就点下面卡上的「确认」。"
 
 
 def wants_action(question: str) -> bool:
@@ -684,7 +685,7 @@ def render(a: Answer, auto_fix: bool = True) -> str:
 def investigate(ctx: dict | None, ctx_text: str, thread_text: str, question: str, *, reg, read_fn=None,
                 run=None, root_dirs: tuple[str, ...] | None = None, tried: str = "", vocab=None,
                 persona: str = "", extra_keys: tuple[str, ...] = ()) -> Answer | None:
-    """Tiers 2-3: Codex → Claude read-only investigation (tier 1 Qwen lives in bot.py; `tried` = what it checked and answered).
+    """Later tiers: the cloud chain's read-only investigation (tier 1 Qwen lives in bot.py; `tried` = what it checked and answered). Runs as graph `read-loop` (`readflow`).
     Requested capabilities are proxied once and the model is asked again; a tier failing the exit gate (`problems`) is rejected and escalated (with its reasons);
     the last tier gets one retry naming what is missing; all fail = None (caller uses `honest`).
     persona: replaces the first prompt line ("You are the Gideon system bot…", used by Elsa investigations); extra_keys: extra answer keys returned as is."""
@@ -692,15 +693,13 @@ def investigate(ctx: dict | None, ctx_text: str, thread_text: str, question: str
     run = run or run_agent
     caps = read_caps(reg)
     dirs, deny = secret_files(root_dirs if root_dirs is not None else roots(ctx))
-    from gideon.agents.high import scrub_for_cloud     # redact (tokens / passwords / keys) before sending to Codex / Claude; same scrubber as the cloud fallback
     base = PROMPT.format(roots="\n".join(f"- {d}" for d in dirs), repo=REPO_ROOT, max_reads=MAX_READS, netsec=NETSEC_HOME,
                          caps=caps_text(caps),
                          ctx=ctx_text[:8000], thread=thread_text[:8000], question=question[:600], extra=tried[:3000])
     if persona:
         base = persona.rstrip("\n") + "\n" + base.split("\n", 1)[1]
-    task = AgentTask(name="sysbot-agent", prompt=scrub_for_cloud(base), expect="json", required_keys=("conclusion", "evidence"),
+    task = AgentTask(name="sysbot-agent", prompt=scrubbed(base), expect="json", required_keys=("conclusion", "evidence"),
                      tools="inspect", add_dirs=dirs, deny_paths=deny, timeout_sec=TIMEOUT_S, tier="review", max_claude_attempts=3)
-    start, retried, why = 0, False, []
     chk = checker(ctx, dirs, deny)       # evidence check: only the readable dirs / proxied results actually given this time; screenshots must match the notification's evidence / time
     hits: list[int] = []
     rf = None
@@ -710,36 +709,67 @@ def investigate(ctx: dict | None, ctx_text: str, thread_text: str, question: str
             if cap == SEARCH_CAP and isinstance(out, dict) and out.get("results"):
                 hits.append(1)
             return out
-    while start < len(CLOUD):
-        cur = task if not why else replace(task, prompt=scrub_for_cloud(base + RETRY.format(why=";".join(why))))
-        res = run(cur, chain=CLOUD[start:])
-        if not res.ok:
-            return None
-        here = CLOUD.index(res.backend) if res.backend in CLOUD[start:] else len(CLOUD) - 1
-        data = res.data or {}
-        reads = valid_reads(data.get("reads"), caps)
-        hits.clear()
-        chk.reads.clear()                # escalation / rejection rebuilds the prompt from base: earlier proxied results are not shown, so they cannot be evidence
-        if reads and rf is not None:
-            cur = _with_reads(cur, cur.prompt, reads, rf, chk.reads)      # the seeded-search round continues this prompt: earlier proxied results are kept
-            res = run(cur, chain=(CLOUD[here],))
-            data = (res.data or {}) if res.ok else {}
-        searched = bool(hits) if SEARCH_CAP in caps else None
-        why, ev = _gate(data, searched, chk)
-        if searched is False and why and rf is not None and vocab is None:
-            vocab = seed_vocab(reg=reg)  # search allowlist (device table / ASN cache / actors), read once per investigation
-        seeds = seed_searches(data, vocab) if searched is False and why and rf is not None else []
-        if seeds:                        # unsure without searching (models say "needs online verification" but write no reads) → code searches for it and feeds results back to the same tier
-            res = run(_with_reads(cur, cur.prompt, seeds, rf, chk.reads), chain=(CLOUD[here],))
-            data = (res.data or {}) if res.ok else {}
-            why, ev = _gate(data, bool(hits), chk)
-        if not why:
-            return _answer(data, CLOUD[here], ev, extra_keys)
-        if here == len(CLOUD) - 1 and not retried:      # last tier: one retry naming what is missing
-            retried, start = True, here
-            continue
-        start = here + 1                 # this tier answered but failed: reject and escalate (with the reasons)
-    return None
+    from gideon.agents.runner import active_chain
+
+    from feishu_bot import readflow
+    # the order as of now (claude before agy until month end): escalate by it
+    return readflow.run(SysReading(task, base, active_chain(CLOUD), run, caps=caps, reg=reg, rf=rf, hits=hits, chk=chk, vocab=vocab,
+                                   extra_keys=extra_keys))
+
+
+@dataclass
+class SysReading:
+    """Hooks of the system-thread investigation on the "read + escalate" subgraph (`readflow`): each tier proxies one round as the model asks; unsure without searching = code searches once;
+    failing the exit gate is rejected and escalated (with reasons), the last tier is rejected once more."""
+    task: object
+    base: str
+    chain: tuple
+    run: object
+    caps: dict
+    reg: object
+    rf: object                  # proxy runner with bookkeeping; None = cannot proxy
+    hits: list                  # times web.search really returned results in this tier
+    chk: Checker
+    vocab: object = None        # seeded-search allowlist; read once per investigation
+    extra_keys: tuple = ()
+    retry_last = True
+
+    @property
+    def rounds(self) -> int:
+        return 0 if self.rf is None else 1
+
+    def prepare(self, why: list):
+        return self.task if not why else replace(self.task, prompt=scrubbed(self.base + RETRY.format(why=";".join(why))))
+
+    def fresh(self) -> None:
+        self.hits.clear()
+        self.chk.reads.clear()      # escalation / rejection rebuilds the prompt from base: earlier proxied results are not shown, so they cannot be evidence
+
+    def wants(self, data: dict, rnd: int, done: list) -> list:
+        return valid_reads(data.get("reads"), self.caps)
+
+    def attach(self, task, reads: list, rnd: int):
+        return _with_reads(task, task.prompt, reads, self.rf, self.chk.reads), []   # the seeded-search round continues this prompt: earlier proxied results are kept
+
+    def judge(self, s: dict) -> dict:
+        data = s["data"]
+        searched = bool(self.hits) if SEARCH_CAP in self.caps else None
+        why, ev = _gate(data, searched, self.chk)
+        if not s["seeded"] and searched is False and why and self.rf is not None:
+            if self.vocab is None:
+                self.vocab = seed_vocab(reg=self.reg)   # search allowlist (device table / ASN cache / actors)
+            # unsure without searching (models say "needs online verification" but write no reads) → code searches for it and feeds results back to the same tier
+            if seeds := seed_searches(data, self.vocab):
+                return {"verdict": "seed", "reads": seeds}
+        if why:
+            return {"verdict": "rejected", "why": why}
+        return {"verdict": "accepted", "out": _answer(data, self.chain[s["here"]], ev, self.extra_keys)}
+
+
+def scrubbed(prompt: str) -> str:
+    """Redact (tokens / passwords / keys) before sending to Codex / Claude; same scrubber as the cloud fallback."""
+    from gideon.agents.high import scrub_for_cloud
+    return scrub_for_cloud(prompt)
 
 
 #: Max chars of proxied results placed into the prompt

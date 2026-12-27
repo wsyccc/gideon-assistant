@@ -24,11 +24,13 @@ FIELDS = {
     # ① battery and range
     'Soc': _f(300, 0.5), 'EnergyRemaining': _f(300, 0.5), 'NominalFullPackEnergyKwh': _f(3600, 0.5), 'RatedRange': _f(300, 1),
     # ② charging
-    'DetailedChargeState': _f(300), 'ACChargingPower': _f(300, 0.5), 'ChargeAmps': _f(300, 1), 'ChargerVoltage': _f(300, 5),
+    # Charging state / charge port are rarely changing flags: send on change (1 s), else at 300 s an "unplugged then quickly replugged" Disconnected / port-closed gets throttled
+    'DetailedChargeState': _f(1), 'ChargePortDoorOpen': _f(1),
+    'ACChargingPower': _f(300, 0.5), 'ChargeAmps': _f(300, 1), 'ChargerVoltage': _f(300, 5),
     'ChargeLimitSoc': _f(300), 'TimeToFullCharge': _f(300, 0.1), 'ACChargingEnergyIn': _f(300, 0.1),
-    'ChargePortDoorOpen': _f(300), 'ScheduledChargingMode': _f(300),
+    'ScheduledChargingMode': _f(300),
     # ③ doors, windows, locks
-    # Send on change (1 s is Tesla's minimum interval): at 300 s the door-close event was throttled, and once the car slept and disconnected it was never sent (a real incident)
+    # Send on change (1 s is Tesla's minimum interval): at 300 s the door-close event was throttled, and once the car slept and disconnected it was never sent
     'DoorState': _f(1), 'FdWindow': _f(1), 'FpWindow': _f(1), 'RdWindow': _f(1), 'RpWindow': _f(1),
     'Locked': _f(1), 'SentryMode': _f(1),
     # ④ temperature

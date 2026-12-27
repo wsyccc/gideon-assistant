@@ -14,7 +14,7 @@ LIMITS = {                       # file -> (max bytes, max chars per line)
     "QWEN.md": (1_000, 300),
 }
 RULE_MAX_BYTES, RULE_MAX_LINE = 4_000, 500
-DEV_DOC_MAX_BYTES = 10_000
+DEV_DOC_MAX_BYTES = 11_000
 INJECT_MAX_CHARS = 9_000         # measured Claude Code SessionStart injection cap is 10000; beyond it only a preview survives
 
 

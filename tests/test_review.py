@@ -207,13 +207,18 @@ def test_record_debt_swallows_backlogdb_error(repo, monkeypatch):
     assert "not recorded" in msg and "commit unaffected" in msg
 
 
-def test_run_all_backends_failed_does_not_persist(repo):
+def test_run_all_backends_failed_does_not_persist(repo, monkeypatch):
+    # all three tiers failing pushes to Alex; the stub catches it, or a real ssh would send Bark (blocked by the test seal, bl-0123e721).
+    import gideon.dev.relay as RL
+    pushed = []
+    monkeypatch.setattr(RL, "push_passive", lambda title, body, category="dev.session": pushed.append(title) or "")
     (repo / "src" / "x.py").write_text("x = 2\n")
     git(repo, "add", "-A")
     res = fake_result(False, backend="", attempts=[Attempt("claude", "rate_limited", "rate limited")])
     v, p = RV.run(repo, run_agent_fn=lambda task, chain=None: res)
     assert not v.ok and p is None and "all three tiers failed to review" in v.detail
     assert RV.staged_debt(repo) == ["src/x.py"]               # not really reviewed; debt remains
+    assert pushed == ["dev-review: all tiers unavailable"] and "pushed to the owner" in v.detail
 
 
 def test_run_prompt_includes_diff_scope_and_task_reads_repo():
@@ -474,7 +479,7 @@ def test_invalid_verdict_does_not_clear_blockers(repo, monkeypatch):
 
 def test_review_task_chain_has_no_qwen_and_strong_models(repo):
     """The review chain excludes qwen; codex with a model + high reasoning; claude uses opus; the record stores the model name.
-    Red when: chain=REVIEW_CHAIN / codex_model / claude_model are removed, falling back to sonnet."""
+    Red when: chain=review_chain() / codex_model / claude_model are removed, falling back to sonnet."""
     (repo / "src" / "x.py").write_text("x = 2\n")
     git(repo, "add", "-A")
     seen = {}
@@ -483,7 +488,7 @@ def test_review_task_chain_has_no_qwen_and_strong_models(repo):
         seen["task"], seen["chain"] = task, chain
         return fake_result(True, backend="claude", data={"verdict": "pass", "findings": []})
     v, p = RV.run(repo, run_agent_fn=capture)
-    assert seen["chain"] == ("codex", "claude") and "qwen" not in seen["chain"]
+    assert seen["chain"] == ("codex", "claude", "agy") and "qwen" not in seen["chain"]     # bl-55185dbf: code review always codex → claude → agy (engine_prefs [dev_review])
     t = seen["task"]
     assert t.tier == "review" and t.codex_model == "" and t.claude_model == ""       # model names come from the tier table
     assert "opus" in v.model and json.loads(p.read_text())["model"] == v.model
@@ -1473,6 +1478,7 @@ def test_cli_backlog_defer_and_done_through_new_gate(repo, monkeypatch, capsys):
     from gideon import config as C
     from gideon.dev import cli
     _three_rounds_with_high(repo, monkeypatch)
+    C.registry()               # warm the cache from the real registry first (backlog validate checks experts): run alone nothing has, and the temp repo root can't read it
     monkeypatch.setattr(C, "REPO_ROOT", repo)
     monkeypatch.setattr(B, "Backlog", lambda root=None, _B=B.Backlog: _B(repo))
     bl = B.Backlog()
@@ -1483,6 +1489,13 @@ def test_cli_backlog_defer_and_done_through_new_gate(repo, monkeypatch, capsys):
     assert "taking over dev-review leftovers" in bl.get(fu.id).notes or any("taking over dev-review leftovers" in x.get("text", "") for x in bl.get(fu.id).log)
     (repo / "progress.md").write_text(f"## this item ({me.id})\nleftovers -> {fu.id}\n")
     monkeypatch.setattr("gideon.dev.findings.receipt_problem", lambda ev, kind, **kw: "")
+    from gideon.dev import donelanded as DL         # the temp repo has no origin: the "commit landed on main" check is tested in test_donelanded.py
+    monkeypatch.setattr(DL, "check", lambda root, e, **kw: DL.Result(evidence=e))
+    # graph receipt criteria are tested in test_flowcheck.py; here only that the CLI is wired: a reason from it → rejected rc 2 (bl-4a1134ec)
+    monkeypatch.setattr("gideon.dev.flowcheck.done_problem", lambda *a, **kw: "missing graph receipt (test)")
+    assert cli.main(["backlog", "done", me.id, "--evidence", "t;实测: n/a — no real machine in tests"]) == 2
+    assert "missing graph receipt (test)" in capsys.readouterr().err
+    monkeypatch.setattr("gideon.dev.flowcheck.done_problem", lambda *a, **kw: "")
     assert cli.main(["backlog", "done", me.id, "--evidence", "t;实测: n/a — no real machine in tests"]) == 0
     assert fu.id in bl.get(me.id).evidence
 
@@ -2816,3 +2829,163 @@ def test_overlap_check_ignores_non_code_files(repo, monkeypatch):
     (repo / "src" / "x.py").write_text("x = 9\n")
     git(repo, "commit", "-qam", "this segment changes code + progress")
     assert RV.segment_base(repo) == seg and RV.whole_segment_problem(repo, init) == ""
+
+
+# ---------------------------------------------------------------- large items over the batch cap: --all-batches (bl-831a95ca)
+
+def _over_batch_cap(repo, monkeypatch):
+    """Replays a real shape: the whole segment's code diff exceeds MAX_DIFF_CHARS × MAX_BATCHES, blocker base = segment start, 2 rounds so far."""
+    _, open_ = _segment_start_blockers_over_limit(repo, monkeypatch)
+    monkeypatch.setattr(RV, "MAX_BATCHES", 1)
+    return {k: open_[k] for k in ("file", "summary", "severity")}
+
+
+def test_over_batch_cap_default_review_points_to_all_batches(repo, monkeypatch):
+    # Red if: over the batch cap it only says "truncated, no round", done / defer refusals give no way forward and the item is stuck
+    _over_batch_cap(repo, monkeypatch)
+    v, _ = RV.run(repo, run_agent_fn=_concerns([]))
+    assert v.ok and "truncated" in v.detail and "--all-batches" in v.detail and "all 2 batches" in v.detail
+    assert RV._rounds(RV._read_state(repo)) == 2 and len(RV.list_blockers(repo)) == 2
+    fu = B.Backlog(repo).add("follow-up", kind="bug")
+    with pytest.raises(ValueError, match="--all-batches"):
+        RV.defer_blockers(repo, fu.id, "all")
+    assert "--all-batches" in RV.gate_problem(repo)
+
+
+def test_all_batches_reviews_whole_over_cap_segment_and_releases_defer(repo, monkeypatch):
+    # Red if: --all-batches is still limited by MAX_BATCHES (truncated, no round), or later batches aren't given to the model
+    rereport = _over_batch_cap(repo, monkeypatch)
+    prompts = []
+
+    def review(task, chain=None):
+        prompts.append(task.prompt)
+        hit = "+b39 = 39" in task.prompt
+        return fake_result(True, data={"verdict": "concerns" if hit else "pass", "findings": [rereport] if hit else []})
+    v, p = RV.run(repo, run_agent_fn=review, all_batches=True)
+    assert v.ok and "truncated" not in v.detail and len(prompts) == 2
+    assert "+a39 = 39" in "\n".join(prompts) and json.loads(p.read_text())["truncated"] is False
+    assert [b["summary"] for b in RV.list_blockers(repo)] == ["unfixed problem"]
+    assert RV._rounds(RV._read_state(repo)) == 3
+    fu = B.Backlog(repo).add("follow-up", kind="bug")
+    RV.defer_blockers(repo, fu.id, "all")
+    assert RV.gate_problem(repo) == ""
+
+
+def test_all_batches_one_failed_batch_still_voids_review(repo, monkeypatch):
+    # Red if: with --all-batches a failed batch still counts a round / clears blockers (criteria loosened)
+    import gideon.dev.relay as RL
+    monkeypatch.setattr(RL, "push_passive", lambda *a, **k: "")
+    _over_batch_cap(repo, monkeypatch)
+    calls = []
+
+    def review(task, chain=None):
+        calls.append(1)
+        if len(calls) == 2:
+            return fake_result(False, backend="", attempts=[Attempt("claude", "rate_limited", "x")])
+        return fake_result(True, data={"verdict": "pass", "findings": []})
+    v, p = RV.run(repo, run_agent_fn=review, all_batches=True)
+    assert not v.ok and p is None and len(calls) == 2
+    assert RV._rounds(RV._read_state(repo)) == 2 and len(RV.list_blockers(repo)) == 2
+
+
+def _rewrite_one_hunk(repo, lines):
+    """Replacing the whole of x.py = one mixed add / delete hunk."""
+    (repo / "src" / "x.py").write_text("".join(f"old{i} = {i}\n" for i in range(lines)))
+    git(repo, "commit", "-qam", "old content")
+    (repo / "src" / "x.py").write_text("".join(f"new{i} = {i}\n" for i in range(lines)))
+    git(repo, "add", "-A")
+
+
+def test_all_batches_keeps_unsplittable_hunk_whole(repo, monkeypatch):
+    # Red if: a large rewrite (one mixed hunk over the cap) can't be split → truncated and no round even with --all-batches;
+    # or the hunk is split across two batches (none sees both before and after)
+    monkeypatch.setattr(RV, "_record_low_debt", lambda root, low: None)
+    monkeypatch.setattr(RV, "MAX_DIFF_CHARS", 600)
+    _rewrite_one_hunk(repo, 50)                                  # hunk ≈ 1100 bytes: over 600, within the whole-hunk cap
+    prompts = []
+
+    def review(task, chain=None):
+        prompts.append(task.prompt)
+        return fake_result(True, data={"verdict": "pass", "findings": []})
+    v, _ = RV.run(repo, run_agent_fn=review)
+    assert "truncated" in v.detail and "--all-batches" in v.detail       # default criteria unchanged
+    prompts.clear()
+    v, _ = RV.run(repo, run_agent_fn=review, all_batches=True)
+    assert v.ok and "truncated" not in v.detail and len(prompts) == 1
+    assert "-old0 = 0" in prompts[0] and "+new49 = 49" in prompts[0]
+
+
+def test_all_batches_hunk_beyond_oversize_still_truncates(repo, monkeypatch):
+    # Red if: a whole-hunk batch has no cap (a huge hunk goes to the model as is); or the hint still says to add --all-batches
+    monkeypatch.setattr(RV, "_record_low_debt", lambda root, low: None)
+    monkeypatch.setattr(RV, "MAX_DIFF_CHARS", 100)
+    monkeypatch.setattr(RV, "OVERSIZE_BYTES", 400)
+    _rewrite_one_hunk(repo, 50)
+    for all_batches in (False, True):
+        v, _ = RV.run(repo, run_agent_fn=_concerns([]), all_batches=all_batches)
+        assert "truncated" in v.detail and "cannot review everything" in v.detail and "do this" not in v.detail
+    assert RV._rounds(RV._read_state(repo)) == 0
+
+
+def test_cli_review_passes_all_batches(monkeypatch, capsys):
+    # Red if: the CLI lacks --all-batches / doesn't pass it to run
+    from gideon.dev import cli as CLI
+    seen = []
+    monkeypatch.setattr(RV, "run", lambda root, base="", all_batches=False: (
+        seen.append((base, all_batches)), (RV.Verdict(True, detail="no code changes to review"), None))[1])
+    assert CLI.main(["review"]) == 0 and CLI.main(["review", "--base", "abc", "--all-batches"]) == 0
+    assert seen == [("", False), ("abc", True)]
+
+
+def test_whole_hunk_prompt_fits_command_line_backends(repo, monkeypatch):
+    # Red if: the whole-hunk cap counted in characters lets through more than the claude single argument / agy 110k bytes can start when Codex is absent,
+    # so a batch the code judged reviewable fails the whole run; a Chinese character is three bytes, the cap must be in bytes
+    from gideon.agents import agy
+    monkeypatch.setattr(RV, "_record_low_debt", lambda root, low: None)
+    (repo / "src" / "x.py").write_text("".join(f"a = '旧内容旧内容旧内容旧内容'  # {i}\n" for i in range(700)))
+    git(repo, "commit", "-qam", "old content")
+    (repo / "src" / "x.py").write_text("".join(f"a = '新内容新内容新内容新内容'  # {i}\n" for i in range(700)))
+    git(repo, "add", "-A")
+    prompts = []
+
+    def review(task, chain=None):
+        prompts.append(task.prompt + agy.NO_SEARCH_HINT)
+        return fake_result(True, data={"verdict": "pass", "findings": []})
+    v, _ = RV.run(repo, run_agent_fn=review, all_batches=True)
+    size = len(RV._run_git(repo, "diff", "--cached").encode())
+    assert 60_000 < size < RV.OVERSIZE_BYTES and "truncated" not in v.detail
+    assert len(prompts[0].encode()) <= agy.PROMPT_MAX_BYTES
+    assert RV.OVERSIZE_BYTES + len(RV.PROMPT.encode()) + RV.MANIFEST_MAX + 1500 <= agy.PROMPT_MAX_BYTES
+
+
+def test_whole_hunk_limit_is_exact(monkeypatch):
+    # Red if: the cap check counts the continuation marker the first chunk doesn't print, so a hunk exactly at the limit is judged over
+    head = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py"
+    text = head + "\n@@ -1,3 +1,3 @@\n" + "\n".join(["-旧" * 20, "+新" * 20] * 3)
+    n = len(text.encode())
+    assert RV._split_unit(text, 100, n) == [text]
+    assert RV._split_unit(text, 100, n - 1) is None
+
+
+def test_batch_manifest_is_capped():
+    # Red if: with unlimited batches the file list grows with the file count and every batch prompt carries it
+    # capped in bytes: a Chinese path character is three bytes, a character cap would exceed the room left for a whole hunk
+    batches = [f"diff --git a/src/模块/很长的中文文件名{i}.py b/src/模块/很长的中文文件名{i}.py" for i in range(500)]
+    out = RV.batch_manifest(batches)
+    assert len(out.encode()) < RV.MANIFEST_MAX + 150 and "list too long" in out
+
+
+def test_truncated_rerun_keeps_complete_record(repo, monkeypatch):
+    # Red if: after a full --all-batches review, a default run on the same change writes a truncated record over the full one, marking it unreviewed again
+    monkeypatch.setattr(RV, "_record_low_debt", lambda root, low: None)
+    monkeypatch.setattr(RV, "MAX_DIFF_CHARS", 600)
+    monkeypatch.setattr(RV, "MAX_BATCHES", 1)
+    _two_big_files(repo)
+    git(repo, "add", "-A")
+    ok = lambda t, chain=None: fake_result(True, data={"verdict": "pass", "findings": []})
+    _, p = RV.run(repo, run_agent_fn=ok, all_batches=True)
+    assert RV.staged_debt(repo) == []
+    v, p2 = RV.run(repo, run_agent_fn=_concerns([]))
+    assert "truncated" in v.detail and p2 != p and json.loads(p.read_text())["truncated"] is False
+    assert json.loads(p2.read_text())["verdict"].startswith("concerns")     # the printed path points at this run's verdict
+    assert RV.staged_debt(repo) == []

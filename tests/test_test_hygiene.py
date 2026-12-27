@@ -151,14 +151,14 @@ def test_real_test_suite_has_no_hygiene_violations():
 
 def test_blocked_cmds_covers_the_known_outbound_binaries():
     # Red when: BLOCKED_CMDS misses any of ssh/scp/rsync/curl/wget/psql/claude/codex
-    from tests.conftest import BLOCKED_CMDS
+    from tests.outbound import BLOCKED_CMDS
     assert {"ssh", "scp", "rsync", "curl", "wget", "psql", "claude", "codex"} <= BLOCKED_CMDS
 
 
 def test_outbound_seal_blocks_raw_socket_connect():
     # Red when: conftest's guarded_connect isn't applied / is weakened, so raw sockets to non-loopback addresses aren't blocked
     # (previously this leg was only tested indirectly via ssh's subprocess; ssh goes through the Popen patch, not the socket patch — lock the two legs separately)
-    from tests.conftest import OutboundBlocked
+    from tests.outbound import OutboundBlocked
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         with pytest.raises(OutboundBlocked):
@@ -184,6 +184,6 @@ def test_outbound_seal_allows_loopback_socket_connect():
 def test_outbound_seal_blocks_psql_to_real_host():
     # Red when: conftest's psql leg is weakened (psql to real machines no longer blocked) — another regression lock of the same
     # rule as in test_backlog_db.py, gathered here to see all legs of the outbound seal at a glance
-    from tests.conftest import OutboundBlocked
+    from tests.outbound import OutboundBlocked
     with pytest.raises(OutboundBlocked):
         subprocess.run(["psql", "-h", "10.0.1.5", "-p", "5433", "-d", "gideon"])

@@ -31,6 +31,9 @@ Candidates = calendar.events on the same day, minus school-day time blocks (`gid
   two or more shared location words; both have street numbers but they differ = different places.
 - Two ordinary entries on the same day equally similar -> hold; a school-calendar entry and an ordinary entry both
   similar -> take the ordinary one (the editable one).
+- Nothing on the day looks alike → also check 6 days either side (⛔ not 7: exactly a week apart is usually separately booked weekly lessons) (`moved_from`): a UID this path created, or title **and** location both match (occurrences of a recurring event /
+  school-calendar entries / school days don't count) → hold, report once "looks like the same thing moved to another date", ⛔ no new event, ⛔ no automatic move. An unreadable day is skipped; nothing found → create.
+  Cost: a separately booked lesson with the same name and place within a week is held once (not silent; add it by hand).
 
 ## Compare (`compare`) and outcomes
 
@@ -48,38 +51,9 @@ location needs its name in the source, or all its words.
 | update | `update_event` (scope=series + `require_single`) on that entry; notes via `notes_append` add "[updated from <source>] what changed" + new things to bring / do |
 | hold | unsure / two candidates / differences on one occurrence of a recurring event -> leave it, one line; callers report once per `Outcome.key` |
 
-## Write path `ensure` / suggest-only path `drop_known`
+## Write path
 
-- Start time changes: pass the end only if verified in the source; else let the capability keep the duration (never a
-  model-guessed or stale earlier-read end).
-- `update_rid` = this mail + which entry + new values, excluding old values: if the result was unknown and the calendar
-  changed since, a rerun hits the same id and the executor rejects it -> hold "won't edit again".
-- `notes_append` (new update_event param): appends to the notes as of the PUT, keeps the `安排:` (arrangement) header and footer, skips
-  if the same block is already there (idempotent); never overwrites with an earlier-read copy.
-- `require_single` (new update_event param): a resource with RRULE / RDATE or single-occurrence overrides (expanded
-  instances sometimes lack recurrence_id) is refused before writing; `ensure` treats it as hold. `notes_append` also
-  appends to overrides whose notes still match the master; CR line breaks are normalised to LF.
-- `ensure`: lookup unreadable -> just create (`create_event` has its own duplicate check). Updates go through the
-  executor; changed time / location -> one line, only added bring / do items -> silent; unknown -> one line, never
-  re-run. Only none -> `create_event`: a duplicate refusal (`calendar_write.parse_duplicate_refusal`) on that day =
-  exists, silent (if that entry's start in home time differs from the verified source time = hold); hit only on other
-  days = hold; truncated with no visible date = hold. Other failures: one line stating the reason, never "please confirm
-  whether to add". `execute_real(real=False)` dry-runs all write capabilities; failed uses `receipt.error` (a replay only
-  says "already executed"), message not truncated.
-- `drop_known`: split klasso-watch / exs-watch "can add to calendar" text on ASCII / full-width semicolons and full
-  stops, take each sentence's dates (ISO / 12 月 2 日 / Dec 2 / 12/2; a single sentence without a date uses the activity
-  / deadline date, then the only date in the summary). If every date in the sentence is "identical" (match outcome same)
-  -> drop the sentence and its trailing fragment; matched but time / location differ (update), unsure, unreadable -> keep
-  (a changed time must be visible). Times respect AM/PM (unstated ones are checked against the calendar entry), ends are
-  compared when given; date ranges (12 月 2 日至 5 日 / Dec 2-5) are not guessed, kept as is. An exs-watch deadline is a
-  due date, not an activity date. After one read failure, no more reads this round; after `lookup_real` fails, the
-  process treats the calendar as unreadable for 10 minutes.
-
-## Sibling paths
-
-- gmail-watch `cal_apply` / `cal_note`: owned by the gmail-watch card, to be rewired to `ensure` separately.
-- klasso-watch / exs-watch suggestions: wired to `drop_known` (`run(cal_lookup=…)`).
-- convo-cal (same-day overlap check) and school-activity / school-family-day (`dup_scope`): unchanged.
+`ensure` / `drop_known`, what an update carries, request_id, how duplicate refusals count, sibling-path check: continued in `calendar-same-write.md`.
 
 ## Reuse evaluation / source of truth / fallback
 
@@ -96,5 +70,5 @@ location needs its name in the source, or all its words.
 - Calendar unreadable -> create / suggest anyway; update failed / unknown -> one line, never re-run.
 - Suggestion sentences compare only times, not locations (free text cannot reveal "venue changed"), so a venue-change
   suggestion is dropped as existing (known gap).
-- Same day only: if an activity moves to another day and `create_event`'s duplicate check (+/-1 day, similar title)
-  catches it -> hold; otherwise a new entry is created and the old one stays (known gap).
+- Date changed and title changed too (or no location), or moved a full week or more: not recognised; unless
+  `create_event`'s duplicate check catches it, a new entry is created and the old one stays (known gap).

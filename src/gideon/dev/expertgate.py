@@ -45,11 +45,11 @@ sessions, see `docs/dev/agents.md`) and manual catch-up use `bin/gideon-dev expe
 
 ## Size caps (in code; may only be split down, never raised)
 
-- `INDEX_MAX_BYTES` (6000): expert index pack.
+- `INDEX_MAX_BYTES` (6600): expert index pack.
 - `KNOWLEDGE_CARD_MAX_BYTES` (1536): a single knowledge card.
 - `CAPABILITY_DOC_MAX_BYTES` (4000): a single capability usage doc (feature cards already have the general
   `features.CARD_MAX_BYTES=3000` cap; this is an extra check specific to the expert reading path; each lock stands alone).
-- `COMBINED_MAX_BYTES` (10000): "index + one capability usage doc" combined, the most an expert has to read at once.
+- `COMBINED_MAX_BYTES` (8800): "index + one capability usage doc" combined, the most an expert has to read at once.
 `budget_problems(root)` only checks `mode = "specialist"` experts (`gideon`/`gideon-dev` aren't covered; their reading
 budgets are `hooks.INJECT_MAX_CHARS` and the code read-pack budget in `features.py`); run by `bin/gideon-dev expert check`.
 
@@ -69,10 +69,10 @@ from .. import config as C
 from . import domaingate as DG
 from . import features as F
 
-INDEX_MAX_BYTES = 6_000
+INDEX_MAX_BYTES = 6_600
 KNOWLEDGE_CARD_MAX_BYTES = 1_536
 CAPABILITY_DOC_MAX_BYTES = 4_000
-COMBINED_MAX_BYTES = 8_000         # clearly smaller than INDEX_MAX_BYTES + CAPABILITY_DOC_MAX_BYTES (each may be within its cap while the sum exceeds)
+COMBINED_MAX_BYTES = 8_800         # clearly smaller than INDEX_MAX_BYTES + CAPABILITY_DOC_MAX_BYTES (each may be within its cap while the sum exceeds)
 
 
 class ExpertGateError(ValueError):

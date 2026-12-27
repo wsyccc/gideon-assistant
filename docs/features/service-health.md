@@ -1,14 +1,14 @@
 +++
 id = "service-health"
 title = "Service time-since-last-success watchdog"
-summary = "Each services.toml entry declares a success criterion and max silence; cron / launchd commands auto-run health stamp; each runner's health check pushes one Bark via the executor when overdue."
+summary = "Each services.toml entry declares a success criterion and max silence; cron / launchd jobs auto-run health stamp after each run; each runner's health check pushes one Bark via the executor when overdue."
 expert = "gideon-dev"
 paths = ["src/gideon/dev/svchealth.py"]
 design = ["docs/design/service-health.md"]
 tests = ["tests/test_svchealth.py"]
 +++
 - Criteria live only in `svchealth.py`: `success` = exit0 / pm2_online / none (none only for manual / external, with success_note); `max_silence` ≥ two periods.
-- The stamp is appended after the command by `deploy.cron_line` / `launchd_plist` (`; … health stamp <id> $?`); ⛔ services need no changes and their exit code is unaffected.
+- The stamp: for cron, `cronrun.py` records it in the job's own process; for launchd, `launchd_plist` appends it after the command (`; … health stamp <id> $?`); ⛔ services need no changes and their exit code is unaffected.
 - One push per silent period (request_id keyed by silence start, deduped by the executor); Bark not accepted → retry next round, unknown → no re-push; cleared on recovery.
 - `health check` returns rc 0 even when overdue (it is monitored too); monitoring starts counting at first sight, so deploy day doesn't explode.
 - Boot autostart reconciliation (mirrors dev-harness hostboot): `deploy.boot_status(host)` is wired into `check_boot` and runs every `main_check`

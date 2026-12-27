@@ -12,7 +12,7 @@ Technical identifiers include, besides ids / paths / file names / function names
 Failure mode: a technical netsec push came out as "I haven't figured this out yet / too technical, not posting / ask me again". Root cause: the old `template` stuffed the raw text into the "details" line; the raw text contained "codex" → failed its own check → fell back to `FALLBACK`. Now:
 
 - `FALLBACK` is only an **internal sentinel** of `plainify`; externally everything goes through `gate`, and `template` **never returns it**: ① a caller-supplied `fallback` (plain real content assembled by code) is used if it passes; ② generic assembly (keep "conclusion / what you need to do" sections if the raw text has them; otherwise conclusion = title / first sentence, to-do = the raw "建议:" (suggestion) line or "不用你做" (nothing for you to do), details line also stripped); ③ progressively drop details / shorten until all three sections fit.
-- Rewrite escalates models: `default_rewrite()` returns `go(prompt, start)` using the runner's `CHAIN[start:]`, recording the answering tier in `go.tier`; if a rewrite still fails, `plainify` retries from the **next tier** (Qwen → Codex → Claude, once each), always feeding the original plus the previous attempt's problems.
+- Rewrite escalates models: `default_rewrite()` returns `go(prompt, start)`, starting at tier `start` of the runner's current order (retries in one round slice the same order; friday with gifted API credit has one extra direct-call tier first, `openai-api.md`), recording the answering tier in `go.tier`; if a rewrite still fails, `plainify` retries from the **next tier** (Qwen → Codex → Claude, once each), always feeding the original plus the previous attempt's problems.
 - Network audit: `triage.plain_card` assembles "device / event type / count / verdict / action needed" in code, and pushes via `plainout.gate(body, title, fallback=plain_card(...))`.
 - System bot `sysbot.review_reply`: if `plainify` fails everywhere → `template("", original answer)`.
 - Lock: `tests/test_plain_never_fallback.py` (replays the original technical draft `tests/fixtures/netsec_card_1113.txt`).
@@ -47,4 +47,4 @@ real-world checks with weak readback (unknown / unreadable / only "call succeede
 
 ## Q&A format
 
-Elsa's answers do not use the three-section format: `answer_gate` + `# Title` card + expanded when it fits + missing links sent back; see `answer-card.md`.
+Elsa's answers do not use the three-section format: `answer_gate` + `# Title` card + expanded when it fits + missing links sent back; see `answer-card.md`. Deals answers and the system bot's conversation replies also go through `answer_gate`; the three sections remain only for pushes / alerts.

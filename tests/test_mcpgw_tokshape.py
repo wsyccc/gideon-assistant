@@ -73,7 +73,7 @@ def test_pending_key_expired_access_and_refresh_as_bearer(tmp_path):
     key, _c = st.issue_key(profile="muse", name="Muse", pending=True)
     call(gw, f"Bearer {key}")
     assert last_unauth(st)["shape"]["match"] == "pending_key"
-    _cid, tk = get_tokens(gw, "grok")
+    _cid, tk = get_tokens(gw, "owner")
     call(gw, f"Bearer {tk['refresh_token']}")
     assert last_unauth(st)["shape"]["match"] == "refresh_token"
     clock.t += 10 ** 6

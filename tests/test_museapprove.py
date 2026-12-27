@@ -455,3 +455,76 @@ def test_old_messages_scrolling_is_not_continuing_but_new_muse_reply_is():
     fresh = [chat(muse_msgs=("A",)), chat(muse_msgs=("A",)), chat(muse_msgs=("A", "Listing submitted."))]
     ph = FakePhone([chat(body=sheet())], fresh)
     assert A.approve(dict(LAMP), Ctx(ph))["continued"]
+
+
+# ---------- kind=price: a price change Alex already agreed to ----------
+
+EDIT_XML = Path(__file__).parent / "fixtures" / "muse_approval_edit_1207.xml"
+LINK = "https://www.facebook.com/marketplace/item/1000000000000001/"
+PRICE = {"kind": "price", "title": TITLE, "price": "15", "ref": "idle-941539d0", "link": LINK}
+
+
+def edit_fields(new_price="15", title=TITLE, extra=()):
+    return [("操作", "编辑 Marketplace 交易帖"), ("交易帖或商品", title), ("链接", LINK.rstrip("/")),
+            ("当前状态", "Available"), ("新价格", new_price), *extra]
+
+
+def test_price_kind_on_real_edit_sheet_allows_only_same_item_and_amount():
+    # Red if: judge does not accept kind=price (a price-change sheet is always skipped → the relay counts as failed); or a wrong new price / title / link / ref is also allowed
+    card, _ = A.find_card(EDIT_XML.read_text())
+    assert A.judge(card, A._expect(PRICE)) == ("allow", [])
+    d, why = A.judge(card, A._expect({**PRICE, "price": "9"}))
+    assert d == "deny" and any("新价格" in w for w in why)
+    d, why = A.judge(card, A._expect({**PRICE, "price": "9", "mismatch": "skip"}))
+    assert d == "skip" and any("新价格" in w for w in why)
+    assert A.judge(card, A._expect({**PRICE, "title": "Desk Lamp", "link": None}))[0] == "skip"   # without a link only the title identifies it; unsure = no tap
+    # Seen on a real phone: the title was changed after listing (Desk Lamp) and the sheet link = this listing → identified by link, a different title does not matter
+    assert A.judge(card, A._expect({**PRICE, "title": "White Clip-On Desk Lamp Holder with Inline Switch"})) == ("allow", [])
+    assert A.judge(card, A._expect({**PRICE, "title": None})) == ("allow", [])
+    assert A.judge(card, A._expect({**PRICE, "link": "https://www.facebook.com/marketplace/item/1/"}))[0] == "deny"
+    assert A.judge(card, A._expect({**PRICE, "ref": "idle-0000aaaa"}))[0] == "skip"
+    assert A.judge(card, A._expect({**LAMP}))[0] == "skip"           # a publish expectation ⛔ must not tap an edit sheet
+
+
+@pytest.mark.parametrize("fields,word", [
+    (edit_fields(extra=(("描述", DESC),)), "别的字段"),              # the price change also changes the description
+    (edit_fields(extra=(("价格", "15"),)), "别的字段"),              # cannot tell which is the new price
+    ([f for f in edit_fields() if f[0] != "新价格"], "新价格"),
+    ([f for f in edit_fields() if f[0] != "交易帖或商品"], "标题"),
+    (edit_fields(extra=(("新标题", "Black Desk Lamp"),)), "认不出"),      # a field name not in FIELDS ends up as loose text
+    ([f for f in edit_fields() if f[0] != "操作"], "操作"),          # no "action" field: only Muse's plain summary would be left to judge the action
+])
+def test_price_kind_skips_sheet_that_is_not_only_a_price(fields, word):
+    # Red if: "Allow" is tapped although the edit sheet has extra fields / lacks the new price or title
+    card, _ = A.find_card(chat(body=sheet(header="你的助手 想要改价", fields=fields)))
+    d, why = A.judge(card, A._expect(PRICE))
+    assert d == "skip" and any(word in w for w in why), why
+
+
+def test_price_kind_needs_title_and_price():
+    # Red if: verification runs without a title / amount (matching one side only could change another listing's price)
+    for p in ({"kind": "price", "price": "9"}, {"kind": "price", "title": TITLE}, {"kind": "price", "link": LINK}):
+        with pytest.raises(BeforeEffectError):
+            A._expect(p)
+    assert A._expect({"kind": "price", "link": LINK, "price": "9"})["price"] == 9.0      # a link alone identifies the listing
+
+
+def test_price_allow_taps_real_parent_and_reads_back():
+    # Red if: on the real dump the "Allow" parent node (540,1219) is not tapped / no read-back after the tap; kind=price uses the same tap code
+    ph = FakePhone([EDIT_XML.read_text()], list(AFTER_ALLOW))
+    out = A.approve(dict(PRICE), Ctx(ph))
+    assert out["decision"] == "allow" and ph.taps == [(540, 1219)] and out["gone"] and out["continued"]
+    assert A.verify(PRICE, out, None)[0]
+    ph = FakePhone([EDIT_XML.read_text()])
+    out = A.approve({**PRICE, "price": "9", "mismatch": "skip"}, Ctx(ph))
+    assert out["decision"] == "skip" and not ph.taps
+
+
+def test_price_kind_never_allows_without_confirming_which_listing():
+    # Red if: the expectation gives only a link and the sheet has none (or only a title, the sheet's differs and has no link) → another listing is allowed by amount with no identity checked
+    no_link = [f for f in edit_fields() if f[0] != "链接"]
+    card, _ = A.find_card(chat(body=sheet(header="你的助手 想要改价", fields=no_link)))
+    d, why = A.judge(card, A._expect({"kind": "price", "link": LINK, "price": "15"}))
+    assert d == "skip" and any("认不准是哪条" in w for w in why)
+    assert A.judge(card, A._expect({"kind": "price", "title": "Desk Lamp", "price": "15"}))[0] == "skip"
+    assert A.judge(card, A._expect({"kind": "price", "title": TITLE, "price": "15"})) == ("allow", [])   # without a link, identified by title

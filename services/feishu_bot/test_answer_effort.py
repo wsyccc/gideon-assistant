@@ -226,6 +226,20 @@ def test_second_read_round_when_model_asks_more(reg):
     assert "只剩这一轮" in runs[1] and "不要再写 reads" in runs[2]
 
 
+def test_same_read_is_not_rerun_in_second_round(reg):
+    # Red if: in round two the model asks for the very same read again and it is run again
+    runs, reads = [], []
+    ask = {"cap": "school.klasso_search", "params": {"query": "costume"}}
+
+    def fake_run(task, chain):
+        runs.append(task.prompt)
+        return _res({"answer": "", "reads": [ask]}, backend=chain[0])
+    DA.escalate(Q, "ctx", BAD, [], reg=reg, read_fn=lambda c, p: reads.append((c, p["query"])) or {"results": []}, run=fake_run,
+                seed=())
+    per_tier = [r for r in reads if r == ("school.klasso_search", "costume")]
+    assert len(per_tier) == len([p for p in runs if "【系统已代跑" not in p])      # each tier runs only once
+
+
 def test_corpus_only_successful_results_not_params_or_errors(reg):
     # Red when: the model quotes its own query / error text and it counts as verified evidence
     calls = [{"capability": "school.klasso_search", "args": '{"query": "costume is mandatory for everyone"}', "status": "failed",
@@ -322,3 +336,14 @@ def test_escalation_answer_asking_for_material_rejected():
     bad = {"answer": "请把老师的通知截图发给我,我再帮你看", "sure": False, "missing": "没找到原话", "best_guess": "大概不强制"}
     assert DA.parse(bad, []) is None
     assert DA.parse(dict(bad, answer="最可能不强制:没找到明确原话"), []) is not None
+
+
+def test_escalate_reports_answer_built_on_cache(reg):
+    # Red if: a deep answer built on school cache entries does not tell the caller (a parent disputing it would not force live reads); or other sources are recorded as cache
+    for cap, want in (("school.cache_search", True), ("school.klasso_search", False)):
+        def fake_run(task, chain):
+            return _res({"answer": "不强制。", "sure": True, "evidence": [{"quote": "Students are invited to dress as"}]},
+                        backend=chain[0])
+        calls = [{"capability": cap, "status": "succeeded",
+                  "result": {"status": "succeeded", "receipt": {"result": {"results": [{"text": HERO}]}}}}]
+        assert DA.escalate(Q, "ctx", BAD, calls, reg=reg, run=fake_run).from_cache is want, cap

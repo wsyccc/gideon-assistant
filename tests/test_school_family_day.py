@@ -284,7 +284,7 @@ def test_replay_k2_newsletter_writes_nov25_once_and_push_says_added(cal, tmp_pat
     for state in (tmp_path / "a.json", tmp_path / "b.json"):
         convs = []
         run(state)                                                           # first run only builds the baseline
-        convs = [{"sig": "K2", "id": "conv.01M219BGJY65BH2G2M87PT4HB4", "full": K2_MSG,
+        convs = [{"sig": "K2", "id": "conv.01EXAMPLECONVERSATION00001", "full": K2_MSG,
                   "images": ["https://assets.klasso.example/x/9094bee0-f62f-4eaf-986b-a0627a0c5664.pdf"]}]
         run(state)
     assert len(pushed) == 2

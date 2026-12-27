@@ -166,6 +166,9 @@ def test_knowledge_rejects_wrong_path(tmp_path):
     ([("M", "docs/dev/workflow.md")], "docs", True),
     ([("M", "services/home_network_monitor/monitor.py"),
       ("M", "services/home_network_monitor/test_monitor.py")], "fix", True),
+    # a test file at the top of services/ is itself a test (when TEST_RE knew only subdirectories, changing it alone counted as "code without tests")
+    ([("M", "services/test_outbound_seal.py")], "test", True),
+    ([("M", "src/gideon/connectors/ha.py"), ("D", "tests/test_connectors.py")], "fix", False),  # deleting a test doesn't count as having tests
 ])
 def test_commit_gate_judge(changes, msg, ok):
     assert G.judge(changes, msg).ok is ok

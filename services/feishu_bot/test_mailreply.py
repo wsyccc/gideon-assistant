@@ -21,7 +21,7 @@ _tb = importlib.import_module("feishu_bot.test_bot")
 FakeLlm, ev, reg, call, FakeFs = _tb.FakeLlm, _tb.ev, _tb.reg, _tb.call, _tb.FakeFs
 
 MEL = "teacher.jamie@example.org"
-MID = "<CABGKM9cj@mail.gmail.com>"
+MID = "<CAexampcj@mail.gmail.com>"
 SAY = "我选12月6号下午2点15的 你帮我回复吧 用我之前的语气和表达"
 CTX = {"category": "gmail.course", "bot": "elsa", "title": "Jamie 确认 Mia 补课时间", "service": "gmail-watch",
        "body": "结论:Jamie 老师要调 Mia 的课,需要你定补课时间。",          # realistic case: no sender address in the body
@@ -62,11 +62,12 @@ class Runner:
     """Fake runner (fallback drafting): returns the scripted body; records the chain."""
 
     def __init__(self, body=None):
-        self.body, self.calls = body, []
+        self.body, self.calls, self.tasks = body, [], []
 
     def __call__(self, task, chain=None, **kw):
         from gideon.agents.base import AgentResult
         self.calls.append((task.name, chain, task.prompt))
+        self.tasks.append(task)
         if self.body is None:
             return AgentResult(ok=False)
         return AgentResult(ok=True, backend="codex", data={"body": self.body})
@@ -94,15 +95,89 @@ def fake_pin(args):
     return {**args, "subject": "Re: Makeup lesson"}, ""
 
 
-def _run(tmp_path, reg, llm, text=SAY, ex=None, ctx=CTX, sender=_tb.ALEX, mid="om_1"):
+def _run(tmp_path, reg, llm, text=SAY, ex=None, ctx=CTX, sender=_tb.ALEX, mid="om_1", fs=None):
     (tmp_path / "notify_ctx.json").write_text(json.dumps({"om_root": ctx} if ctx else {}))
-    fs, ex = FakeFs(), ex or MailEx(reg)
+    fs, ex = fs or FakeFs(), ex or MailEx(reg)
     tag = B.handle_event(ev(text, mid=mid, sender=sender), fs=fs, reg=reg, executor=ex, llm_factory=lambda: llm, state=tmp_path)
     return tag, fs, ex
 
 
 def _pending(tmp_path):
     return json.loads((tmp_path / "pending.json").read_text()).get("om_root")
+
+
+# ---------------------------------------------------------------- code decides intent / fetches the original mail
+@pytest.mark.parametrize("request_text", ["帮我拟一封回信", "就说这个时间可以，谢谢她"])
+def test_plain_mail_draft_becomes_first_reply_card(reg, tmp_path, pins, runner, request_text):
+    # Red if: a plain-text draft without a tool call slips out, or the card keeps asking to reply 「做」.
+    from feishu_bot.test_cardconfirm import CardFs
+
+    runner.body = DRAFT
+    draft = {"content": f"回信草稿如下：\n---\n{DRAFT}\n---\n确认的话回我一声做，我就发。"}
+    llm = FakeLlm(draft, draft, draft)
+    tag, fs, ex = _run(tmp_path, reg, llm, text=request_text, fs=CardFs())
+    assert tag == "replied-pending" and fs.replies == [] and len(fs.cards) == 1
+    card = fs.cards[0][1]
+    assert [a["value"]["act"] for e in card["elements"] if e["tag"] == "action" for a in e["actions"]] == ["confirm", "cancel"]
+    rendered = str(card["elements"])
+    assert "Sunday, December 6th at 2:15 PM works for us." in rendered
+    assert all(s not in rendered for s in ("回我一声做", "回「做」", "我就发"))
+    assert [c[0] for c in ex.calls] == [MR.CAP_READ]
+    assert _pending(tmp_path)["items"][0]["args"]["in_reply_to"] == MID
+
+
+@pytest.mark.parametrize("status", ["succeeded", "unknown", "failed"])
+def test_combined_card_click_sends_before_calendar_and_does_not_replay(reg, tmp_path, pins, status):
+    # Red if: the calendar is written first by the chance order of tool calls, or written although the send was not read back, or a redelivered button runs again.
+    from feishu_bot.test_cardconfirm import CardFs, click
+
+    class Ex(MailEx):
+        def execute(self, cap, args, **kw):
+            out = super().execute(cap, args, **kw)
+            if cap == MR.CAP_SEND:
+                return Outcome(status, cap, "Sent", receipt=_receipt(cap, {"to": MEL}) if status == "succeeded" else None)
+            return out
+
+    args = {"title": "Makeup", "date": "2026-12-06", "start": "14:15:00", "duration_min": 30, "force_new": False}
+    llm = FakeLlm(call("calendar__create_event", args), call("gmail__send_reply", {"to": MEL, "body": DRAFT}),
+                 {"content": "确认的话回我一声做。我发完再写日历。"})
+    tag, fs, ex = _run(tmp_path, reg, llm, text="帮我回她，发完信再建日历", ex=Ex(reg), fs=CardFs())
+    assert tag == "replied-pending" and fs.replies == []
+    assert [h["cap"] for h in _pending(tmp_path)["items"]] == [MR.CAP_SEND, "calendar.create_event"]
+    value = next(e for e in fs.cards[0][1]["elements"] if e["tag"] == "action")["actions"][0]["value"]
+    _, job = click(reg, fs, ex, tmp_path, value)
+    assert [c[0] for c in ex.calls] == [MR.CAP_READ]
+    job()
+    expected = [MR.CAP_READ, MR.CAP_SEND] + (["calendar.create_event"] if status == "succeeded" else [])
+    assert [c[0] for c in ex.calls] == expected
+    assert click(reg, fs, ex, tmp_path, value)[1] is None
+    assert [c[0] for c in ex.calls] == expected
+
+
+def test_calendar_is_queued_before_card_when_first_turn_only_promises_it(reg, tmp_path, pins):
+    # Red if: the model says "I will write the calendar after sending" without calling the calendar tool, and the card holds only the reply.
+    from feishu_bot.test_cardconfirm import CardFs
+
+    cal = {"title": "Makeup", "date": "2026-12-06", "start": "14:15:00", "duration_min": 30, "force_new": False}
+    llm = FakeLlm(call("gmail__send_reply", {"to": MEL, "body": DRAFT}), {"content": "发完再写日历。"},
+                  call("calendar__create_event", cal), {"content": "日历参数就绪。"})
+    tag, fs, ex = _run(tmp_path, reg, llm, text="帮我回她，发完信再建日历", fs=CardFs())
+    assert tag == "replied-pending" and fs.replies == []
+    assert [h["cap"] for h in _pending(tmp_path)["items"]] == [MR.CAP_SEND, "calendar.create_event"]
+    assert all(c[0] in (MR.CAP_READ, "calendar.events") for c in ex.calls)
+
+
+def test_uncertain_card_delivery_does_not_release_mail_draft_as_text(reg, tmp_path, pins):
+    # Red if: with an unknown card-send outcome, another confirmation with the draft and the 「做」 instruction is sent.
+    class MissingCard(FakeFs):
+        def reply_card(self, *a, **k):
+            return {"message_id": ""}
+
+    llm = FakeLlm(call("gmail__send_reply", {"to": MEL, "body": DRAFT}), {"content": "回我一声做。"})
+    tag, fs, ex = _run(tmp_path, reg, llm, fs=MissingCard())
+    assert tag == "replied" and _pending(tmp_path) is None
+    assert len(fs.replies) == 1 and DRAFT not in fs.replies[0][1] and "回信未发送" in fs.replies[0][1]
+    assert [c[0] for c in ex.calls] == [MR.CAP_READ]
 
 
 # ---------------------------------------------------------------- code decides intent / fetches the original mail
@@ -269,7 +344,7 @@ def test_retry_busy_after_holding_still_drops_duplicate_writes(reg, tmp_path, pi
                       call("calendar__create_event", cal), LLMUnavailable("HTTP 503 overloaded"))
     tag, fs, ex = _run(tmp_path, reg, llm, text="帮我回她,顺便建日历")
     caps = [h["cap"] for h in _pending(tmp_path)["items"]]
-    assert tag == "replied-pending" and caps == ["calendar.create_event", MR.CAP_SEND]
+    assert tag == "replied-pending" and caps == [MR.CAP_SEND, "calendar.create_event"]
 
 
 def test_sam_saying_reply_does_not_read_alex_mail(reg, tmp_path, pins):
@@ -331,7 +406,8 @@ def test_local_model_busy_drafts_via_cloud_and_holds(reg, tmp_path, pins, runner
     # red if: LLMUnavailable doesn't take the drafting fallback / fallback recipient isn't code-pinned / cloud chain not used
     runner.body = DRAFT
     tag, fs, ex = _run(tmp_path, reg, BusyLlm())
-    assert tag == "replied-pending" and runner.calls[0][0] == "elsa-mail-draft" and runner.calls[0][1] == ("codex", "claude")
+    assert tag == "replied-pending" and runner.calls[0][0] == "elsa-mail-draft" and runner.calls[0][1] == ("codex", "agy", "claude")
+    assert runner.tasks[0].no_search                       # mail text ⛔ must not enter agy's search, which cannot be turned off
     assert "Sunday, December 6th (at 2:15 PM)" in runner.calls[0][2]                      # thread visible while drafting
     held = _pending(tmp_path)["items"]
     assert held == [{"cap": MR.CAP_SEND, "args": {"to": MEL, "body": DRAFT, "in_reply_to": MID, "subject": "Re: Makeup lesson"}}]

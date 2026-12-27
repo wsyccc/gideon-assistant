@@ -1,0 +1,98 @@
+# Deals extraction · registry for per-source search and article reading (bl-1f669939, doc: docs/design/deals-extract-search.md; read by src/gideon/deals/exsearch.py / exread.py)
+#
+# When the material lacks conditions / reward / deadline, the model issues per-source queries from "merchant + offer name + country" (queries: [{source, q}]) and code sends each
+# to its source per this table; results are first checked to be the same thing (code filters on merchant name, then the model judges same one by one), unrelated ones dropped.
+# Add a source / change a site-search entry only here; each source's parsing has replay cases in tests/test_deals_extsearch.py (saved pages in tests/fixtures/deals_extsearch/).
+#
+# [settings]
+#   max_queries   max queries the model may give (extra ones dropped)
+#   max_hits      max results per query
+#   max_reads     max page bodies read per completion (incl. pre-reads of forwarded WeChat / uscreditcards101 articles; pre-reads also capped by max_preread)
+#   max_preread   max forwarded articles in the material pre-read before extraction
+#
+# [[source]]  search source
+#   id        unique (lowercase letters / digits / hyphen), the model writes it in queries[].source
+#   name      plain name (for prompts and material labels); Chinese by design, as is note: both go into the Chinese prompt
+#   country   US / CA / CN / any: country word the query must carry (added by code, see exsearch.country_word)
+#   how       site = the site's own search (search_url, GET, no login, parses title links); web = web search + site:<host> (site search blocked by Cloudflare);
+#             official = web search, keep only the merchant's own domains; mp = web search limited to mp.weixin.qq.com (official-account articles)
+#   hosts     this source's domains (only results on them count; not set for official)
+#   search_url  only for how = site; {q} is the URL-encoded term
+#   note      one sentence: what this source is good for / why it can't be read directly
+#
+# [[reader]]  links forwarded in groups, pre-read into material before extraction
+#   kind      mp = WeChat official-account article (js_content, readable only with the full share parameters, page ~4MB); article = ordinary article page
+#   hosts     domains; max_bytes page read cap (official-account pages ~4MB, ordinary 2MB)
+
+[settings]
+max_queries = 4
+max_hits = 5
+max_reads = 4
+max_preread = 3
+
+[[source]]
+id = "uscardforum"
+name = "美卡论坛"
+country = "US"
+how = "web"
+hosts = ["www.uscardforum.com", "uscardforum.com"]
+note = "站内搜索 / RSS 被 Cloudflare 挡,只能联网搜 site:;读帖走 deals-watch 的 /t/<id>.rss"
+
+[[source]]
+id = "redflagdeals"
+name = "RedFlagDeals 论坛"
+country = "CA"
+how = "web"
+hosts = ["forums.redflagdeals.com", "www.redflagdeals.com"]
+note = "站内搜索返回 202 空页,联网搜 site: 找热帖;读帖走 Atom"
+
+[[source]]
+id = "uscreditcards101"
+name = "美卡101"
+country = "US"
+how = "web"
+hosts = ["www.uscreditcards101.com", "uscreditcards101.com"]
+note = "中文攻略博客,站内搜索入口 404;联网搜 site:;文章页免登录可读"
+
+[[source]]
+id = "doctorofcredit"
+name = "Doctor of Credit"
+country = "US"
+how = "site"
+hosts = ["www.doctorofcredit.com", "doctorofcredit.com"]
+search_url = "https://www.doctorofcredit.com/?s={q}"
+note = "英文,美国银行 / 信用卡 / 开户奖励最全;站内搜索免登录(WordPress),标题带 [Expired] 的已结束"
+
+[[source]]
+id = "frugalflyer"
+name = "Frugal Flyer"
+country = "CA"
+how = "site"
+hosts = ["frugalflyer.ca"]
+search_url = "https://frugalflyer.ca/?s={q}"
+note = "英文,加拿大信用卡 / 里程;站内搜索免登录(WordPress)"
+
+[[source]]
+id = "mp-article"
+name = "微信公众号文章"
+country = "CN"
+how = "mp"
+hosts = ["mp.weixin.qq.com"]
+note = "中文博主(飞常旅客等)的活动长文;联网搜 site:mp.weixin.qq.com,命中的文章用 mp reader 读正文"
+
+[[source]]
+id = "official"
+name = "商家官网"
+country = "any"
+how = "official"
+note = "官方条款页(商家名.com / .ca);联网搜,只留商家自己域名的结果"
+
+[[reader]]
+kind = "mp"
+hosts = ["mp.weixin.qq.com"]
+max_bytes = 8000000
+
+[[reader]]
+kind = "article"
+hosts = ["www.uscreditcards101.com", "uscreditcards101.com", "www.doctorofcredit.com", "frugalflyer.ca", "princeoftravel.com"]
+max_bytes = 2000000

@@ -3,6 +3,7 @@
 The school's parent portal `exs.schoolportal.example` (MySchool) publishes announcements (events, parent-teacher meetings, deadlines, forms).
 Goal: notice new announcements promptly, never push the same one twice, post a Chinese summary (time and place / deadline / what parents must do) to the "EXS" family Feishu group (no direct messages to individual parents); dates only yield calendar suggestions.
 
+> Graphs and entry graphs: continued in `exs-watch-flow.md`.
 ## Existing-solution review (`workflow.reuse-before-build`)
 
 - A: portal emails (only a "new announcement" hint, no body); B: official API (none for parents); C: HA / HACS (none).
@@ -43,7 +44,7 @@ The portal session cannot be kept alive, so the watcher runs once a day at 10:00
 - cron `0 17,18 * * *` (server runs UTC; one hits in summer, one in winter). `watch.should_run` checks 10:00 in America/Vancouver; the other run exits 0 (no login, not a failure). `max_silence = 26h`. `watch.lock` flock prevents overlap.
 - Each run: open tab -> `session.login` -> read back dashboard + graphql total>0 -> fetch announcements -> push new ones -> close tab. Login failures use the alert above (once a day per kind). No re-login budget is needed with one login per day.
 - **Login module** `services/exs_portal/session.py`: `login(page)`, `ensure_logged_in(page)` (reuse if alive, else log in), `graphql_raw(page, body)` (read-only query), `probe_total`. Any other portal feature (meeting booking, homework, attendance, schedule, consent forms) imports it, ⛔ no separate login code. Form fields `#login_user_email` / `#login_user_password` / `#login_login`; see knowledge card `exs-portal-login-form`.
-- No off-the-shelf login library exists for this private site, so it is built here; form-field / success-check changes only touch session.py constants.
+- Built here (no library for this site); form / success-check changes touch only session.py constants.
 - A still-alive session makes `/auth/login` redirect to the dashboard with no inputs; `login` treats "dashboard + graphql total>0" as logged in. The form-filling path is unit-tested only.
 
 ## Deriving facts that change

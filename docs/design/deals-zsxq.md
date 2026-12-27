@@ -47,8 +47,8 @@ read, expiry derived from `X-Expire-In`, first rejection time); `--peek` and eac
   transient blips do not disturb anyone (unreadable + rejected, or old + new credential, never combine into 2 rounds;
   `refused`):
   - **Login expired** (401) -> remind Alex via Elsa (category `deals`) **once per credential**, with steps to replace it
-    (scan-login in a browser -> copy the cookie from devtools -> on the server create a 600 temp file with `mktemp`,
-    write it with `read -rs` -> `bin/gideon secret put deals-zsxq.token --from-file` -> delete). Once the reminder is
+    (open ego on friday, scan-login in the browser and say so; the system fetches the credential, stores it and test-reads
+    it, `site-login.md`; ⛔ no more copying the cookie from devtools). Once the reminder is
     delivered the credential is considered dead: not used for 24 hours, then rechecked once (no further reminder if
     still rejected); a new credential in the secret store (sha changed) is picked up next round. A failed reminder does
     not mark it dead; the next round reads again and re-reminds if still rejected (new request_id each time).
@@ -62,7 +62,8 @@ read, expiry derived from `X-Expire-In`, first rejection time); `--peek` and eac
     otherwise sends). request_id has a random segment (dry-run copies cannot collide). Once the credential reads again,
     "reminded" is cleared. Rejected rounds reset the "consecutive unreadable" counter.
 - **About to expire**: expiry derived from `X-Expire-In` (> 400 days treated as unknown); with fewer than
-  `remind_days` (2) days left, remind once in advance via Elsa (once per credential; 0 = off). The expiry date is
+  `remind_days` (2) days left, remind once in advance via Elsa (once per credential; 0 = off; the title rounds the days
+  left to the nearest integer; to check whether it was sent, search the whole log for `提醒「` (reminder title) and the receipts). The expiry date is
   known, so an early reminder keeps pushes uninterrupted; a real invalidation still triggers its own reminder.
 - **Rolling renewal**: if an accepted response sets a new valid credential via Set-Cookie, re-read the secret store
   (file lock shared with live search) and `secretstore.put` only if it still holds the value used (verified by
@@ -72,13 +73,15 @@ read, expiry derived from `X-Expire-In`, first rejection time); `--peek` and eac
 
 ## Evaluation of existing solutions
 
-- Candidates: open-source zsxq spiders (mostly unmaintained, full crawls risk bans), RSSHub route / third-party
-  monitors (credential leaves the server — rejected by `safety.secrets-stay-on-host`), or stdlib reading one topics
-  page. Decision: build it — one read-only endpoint, ~100 lines, credential only in memory; reuse deals-watch.
+- Candidates: open-source zsxq spiders (mostly unmaintained, full crawls risk bans), RSSHub route (extra resident
+  container) / third-party monitors (closed; credential leaves the server — ⛔ `safety.secrets-stay-on-host`), or stdlib
+  reading one topics page. Decision: build it — one read-only endpoint, ~100 lines of stdlib, credential only in
+  memory; dedup / push / alerts reuse deals-watch.
 
 ## Source of truth / derivation / fallback
 
-- Source of truth = the original topic (pushes excerpt it with the topic URL); credential = secret `deals-zsxq.token`.
+- Source of truth = the original topic (pushes excerpt it with the topic URL); credential = secret `deals-zsxq.token` (Alex logs in and says so, the system
+  fetches and stores it, `site-login.md`).
   One page every 2 hours, compared by id (not post time, which edits / pinning change).
 - Expiry = time `X-Expire-In` was read + its value, recomputed each round, never a hard-coded 30 days; dates use the
   family time zone.

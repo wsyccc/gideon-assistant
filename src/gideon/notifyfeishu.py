@@ -24,9 +24,22 @@
   rest are replied in order in a thread under **each recipient's message** (category card layout reused, title
   prefixed "续 k/m" = "cont. k/m"; rejected cards fall back to text); delivery records `parts` (ids, first first) and
   `parts_readback` (per-part read back), verify accepts only all ok.
+- Verbatim relay categories (`verbatim`, shared components via `bin/gideon-owner-dm`): card = the body as is in one markdown block
+  (`lark_cards.verbatim_card`, ⛔ no reflow by labels); after the DM, the raw cards of the first and continuation messages are read
+  back by id (`read_back_verbatim`); `readback=ok` only if every command line (lines inside ``` fences) appears verbatim in a code block
+  of some part; verify accepts only ok.
+- Back to the original thread (`reply_to`, manual `reply-to-thread.md`): the caller passes the message in which Alex asked
+  (`gideon.replyto`) and the copy that would DM Alex becomes a reply_in_thread under it (card first, text if rejected); at most
+  `THREAD_TRIES` attempts on the same target (same uuid, Lark dedups for 1 hour, so a retry never double-posts); every attempt
+  explicitly rejected by the API (not sent) -> fall back to DM and record `thread_error` in the delivery; any network error = outcome
+  unknown, ⛔ no second DM. After replying, read back by id (`replyto.read_back`); delivery carries `readback`, verify accepts only ok.
+  Thread on the other bot / images / verbatim / group-thread category -> no reply, normal route (`thread_error` gives the reason).
 - Failure semantics: any failure before a message goes out (no secret / no recipient) raises NotifyBefore (= no side
   effect); an error during sending (may have gone out) raises NotifyUnknown with the delivered list, and the caller
   must not re-run.
+  Urgent / notify_ctx registration still happen before raising.
+- Flow: `deliver` is a thin shell over the graph `notifydeliver.DeliverFlow`; the downgrade chain (card rejected -> text, reply rejected
+  -> DM, no group configured -> DM) is all named edges converging on one closing node; nodes and flow chart in docs/design/notify-flow.md.
 """
 from __future__ import annotations
 
@@ -38,7 +51,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import lark_cards, lark_long, notifycat
+from . import notifycat, replyto
 from .connectors.feishu import Feishu, FeishuError, load_secret
 
 CTX_CAP = 500
@@ -46,11 +59,20 @@ EV_INLINE = 1200             # evidence longer than this is merged into the body
 SHOT_EXT = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 SHOT_MAX = 20 << 20          # per-screenshot limit (a full-screen phone PNG is ~1-3 MB)
 SHOT_CAP = 8                 # max screenshots registered per notification
+THREAD_TRIES = 2            # reply in the original thread: attempts on the same target
+THREAD_RETRY_S = 2.0
 SHOT_KEEP = 30 * 86400       # keep snapshots 30 days (notify_ctx keeps only the latest 500, older threads have no context anyway)
 
 
 class NotifyBefore(RuntimeError):
     """Failed before sending; no side effect at all."""
+
+
+class NotifyRejected(NotifyBefore):
+    """Refused before sending by content / route validation (over-long command line, a DM-only-Alex category with a wrong route): not Lark being unavailable, ⛔ no Bark fallback."""
+
+
+VERBATIM_LINE_MAX = 2000     # verbatim relay: max length of one command line — longer and the splitter would cut it across two messages, ⛔ not delivered verbatim
 
 
 class NotifyUnknown(RuntimeError):
@@ -71,9 +93,11 @@ class Result:
     deliveries: list = field(default_factory=list)
     urgent: str = ""
     fallback: str = ""
+    deduped: dict = field(default_factory=dict)   # thread reply failed and the same text was found already DMed before falling back → not sent again
 
     def as_dict(self) -> dict:
-        return {"deliveries": self.deliveries, "urgent": self.urgent, "fallback": self.fallback}
+        return {"deliveries": self.deliveries, "urgent": self.urgent, "fallback": self.fallback,
+                **({"deduped_dm": self.deduped} if self.deduped else {})}
 
 
 def state_dir() -> Path:
@@ -86,7 +110,7 @@ def state_dir() -> Path:
 
 # The header / footer below are family-facing Chinese and parsed by the bot (keep in sync with services/feishu_bot).
 def compose(cat: notifycat.Category, title: str, body: str, *, service: str = "", evidence: str = "", with_title: bool = True) -> str:
-    head = ([f"【{title}】"] if with_title else []) + [f"来源专家:{cat.expert}  分类:{cat.id}({cat.title})" if cat.title else f"来源专家:{cat.expert}  分类:{cat.id}"]
+    head = ([f"【{title}】"] if with_title else []) + [f"来源专家:{cat.expert}  分类:{cat.id}({cat.title})" if cat.title else f"来源专家:{cat.expert}  分类:{cat.id}"]     # Chinese by design (message text)
     if service:
         head.append(f"服务:{service}")
     if evidence:
@@ -187,118 +211,32 @@ def _prune_shots(d: Path, now=time.time) -> None:
 def deliver(cat: notifycat.Category, table: notifycat.Table, *, title: str, body: str, rid: str, reg,
             service: str = "", evidence: str = "", images=(), only=(), fs_for=default_fs_for,
             sdir: Path | None = None, now=time.time, mail: dict | None = None,
-            klasso: dict | None = None, evidence_files=()) -> Result:
-    bot = table.bots[cat.bot]
-    sdir = sdir or state_dir()
-    if cat.id in notifycat.ALEX_DM_ONLY or evidence.startswith("face-enroll:"):
-        # re-check with the very cat being sent: a caller's earlier check does not count, config may change between reads
-        bad = notifycat.alex_dm_only_problems(cat)
-        if bad:
-            raise NotifyBefore(f"{cat.id} may only DM Alex; this route violates: {', '.join(bad)}")
-        only = ("alex",)          # notify_sam already checked false: the only recipient is Alex, pinned again here
-    tg = [] if cat.chat_id else targets_for(cat, bot, reg, only)
-    # long-body splitting: very long evidence is appended to the body and split with it (never stuffed whole into the first header / card evidence panel)
-    body_all, ev_head = (((body + "\n\n") if body else "") + f"证据:{evidence}", "") if len(evidence) > EV_INLINE else (body, evidence)
-    head = len(compose(cat, title, "", service=service, evidence=ev_head)) + sum(len(c) + 4 for _, c in images)   # image captions are in the first message too
-    parts = lark_long.split(body_all, limit=lark_long.PART_BODY - head, whole=lark_long.PART_CHARS - head)
-    m = len(parts) - 1                    # number of continuation parts (0 = fits in one, as before)
-    body0 = lark_long.with_more(parts[0], m) if m else parts[0]
-    text = compose(cat, title, body0, service=service, evidence=ev_head)
-    shots = snapshot_evidence(cat, evidence_files, sdir, now) if evidence_files else []   # copy before sending: snapshot time precedes the push ts
-    res = Result()
-    try:
-        fs = fs_for(bot)
-        keys = [fs.upload_image(Path(path).read_bytes(), Path(path).name) for path, _ in images]
-        card = lark_cards.card_for(cat.id, title, parts[0], service=service, evidence=ev_head,
-                                   images=[(k, c) for k, (_, c) in zip(keys, images)])
-        if card and m:
-            card = lark_cards.mark_more(card, m)
-        # continuation parts use the generic layout: category layouts re-parse "label: content" and would drop a half-line carried over from the previous part
-        conts = [(f"{lark_long.cont_head(k, m)}\n{part}",
-                  lark_cards.mark_part(lark_cards.notice_card(title, part, service=service), k, m) if card else None)
-                 for k, part in enumerate(parts[1:], 1)]
-        blocks: list = [("text", compose(cat, title, body0, service=service, evidence=ev_head, with_title=False) if images else text)]
-        for i, (path, cap) in enumerate(images, 1):
-            blocks.append(("text", f"图{i}:{cap}"))
-            blocks.append(("img", keys[i - 1]))
-    except (FeishuError, OSError) as e:
-        raise NotifyBefore(f"{bot.id} bot cannot send: {e}") from None
-
-    def one(kind: str, send, actor: str, key: str) -> None:
-        try:
-            r = send()
-        except FeishuError as e:        # error during sending: may have gone out
-            got = list((getattr(e, "partial", None) or {}).get("parts") or [])
-            if got:                     # the connector split the first message and failed mid-way: sent first message and parts go into the delivered list
-                res.deliveries.append({"to": actor, "via": kind, "message_id": got[0], "thread_id": "", "parts": got})
-            raise NotifyUnknown(f"{actor}: send outcome unknown: {e}", list(res.deliveries)) from None
-        mid = r.get("message_id", "")
-        if not mid:
-            raise NotifyUnknown(f"{actor}: send returned no message_id", list(res.deliveries))
-        d = {"to": actor, "via": kind, "message_id": mid, "thread_id": r.get("thread_id", "")}
-        if r.get("parts"):              # the connector already split the first message itself (very long header / evidence)
-            d["parts"], d["parts_readback"] = list(r["parts"]), list(r.get("readback") or [])
-        res.deliveries.append(d)
-        if not conts:
-            return
-        try:                            # remaining parts continue in this recipient's thread; keys use their own namespace so they never collide with the connector's inner split uuids
-            t = fs.thread_parts(mid, conts, key=f"{key}:body")
-        except FeishuError as e:
-            sent = list((getattr(e, "partial", None) or {}).get("parts") or [mid])
-            d["parts"] = list(d.get("parts") or [mid]) + sent[1:]
-            raise NotifyUnknown(f"{actor}: continuation outcome unknown: {e}", list(res.deliveries)) from None
-        d["parts"] = list(d.get("parts") or [mid]) + list(t["parts"][1:])
-        d["parts_readback"] = list(d.get("parts_readback") or t["readback"][:1]) + list(t["readback"][1:])
-
-    def carded(send_card, send_old):
-        """Category card first; only a definite API rejection (not sent) falls back to text / post; network errors are outcome-unknown and propagate."""
-        try:
-            return send_card()
-        except FeishuError as e:
-            if not getattr(e, "api", False):
-                raise
-            return send_old()
-
-    def dm(t: Target, kind="dm") -> None:
-        key = f"{rid}:{t.actor}"
-        if card:
-            old = (lambda: fs.send_post(t.receive_id, title, blocks, key=key, id_type=t.id_type)) if images else \
-                  (lambda: fs.send_text(t.receive_id, text, key=key, id_type=t.id_type))
-            one(kind, lambda: carded(lambda: fs.send_card(t.receive_id, card, key=key, id_type=t.id_type), old), t.actor, key)
-        elif images:
-            one(kind, lambda: fs.send_post(t.receive_id, title, blocks, key=key, id_type=t.id_type), t.actor, key)
-        else:
-            one(kind, lambda: fs.send_text(t.receive_id, text, key=key, id_type=t.id_type), t.actor, key)
-
-    if cat.chat_id:
-        _chat(fs, cat, title, text, blocks, images, rid, one, res, card, carded)
-        _record(sdir, res, cat, bot, title, service, evidence, now, body, mail, klasso, shots)
-        return res
-    to_group = cat.feishu_to == "group"
-    if to_group and bot.group_chat_id and (not only or "alex" in only):
-        _group(fs, bot, cat, title, text, blocks, images, rid, sdir, one, res, card, carded)
-        dm_targets = [t for t in tg if t.actor != "alex"]
-    else:
-        if to_group:
-            res.fallback = "dm"     # no group configured: fall back to DM, never drop silently
-        dm_targets = tg
-    for t in dm_targets:
-        dm(t, "dm(fallback)" if res.fallback else "dm")
-    if cat.feishu_to == "dm" and cat.tier == "urgent":
-        res.urgent = _urgent(fs, res.deliveries, tg)
-    _record(sdir, res, cat, bot, title, service, evidence, now, body, mail, klasso, shots)
-    return res
+            klasso: dict | None = None, evidence_files=(), reply_to: dict | None = None, sleep=time.sleep,
+            dm_dup=None) -> Result:
+    """Send one notification (a thin shell over the flow graph `notifydeliver.DeliverFlow`; nodes and named edges in docs/design/notify-flow.md).
+    dm_dup(actor) → dedup info if the same text was already DMed / None: checked again before falling back to DM when a thread reply fails; not given = no check."""
+    from . import notifydeliver as ND
+    job = ND.Job(cat=cat, table=table, title=title, body=body, rid=rid, reg=reg, service=service, evidence=evidence,
+                 images=tuple(images or ()), only=tuple(only or ()), fs_for=fs_for, sdir=sdir or state_dir(), now=now,
+                 mail=mail, klasso=klasso, evidence_files=tuple(evidence_files or ()), reply_to=reply_to, sleep=sleep,
+                 dm_dup=dm_dup)
+    return ND.run(job)
 
 
-def _chat(fs, cat, title, text, blocks, images, rid, one, res, card, carded) -> None:
-    """Dedicated group: send one new message into cat.chat_id (card first, rejection falls back to post / text), then read back by id to confirm the chat."""
-    key, cid = f"{rid}:chat", cat.chat_id
-    old = (lambda: fs.send_post(cid, title, blocks, key=key, id_type="chat_id")) if images else \
-          (lambda: fs.send_text(cid, text, key=key, id_type="chat_id"))
-    one("chat", (lambda: carded(lambda: fs.send_card(cid, card, key=key, id_type="chat_id"), old)) if card else old, "chat", key)
-    d = res.deliveries[-1]
-    d["chat_id"] = cid
-    d["readback"] = read_back_in_chat(fs, d["message_id"], cid)
+def thread_target(reply_to, cat: notifycat.Category, bot: notifycat.Bot, images) -> tuple[dict | None, str]:
+    """→ (source thread to reply in, "") or (None, why not); no reply_to → (None, "")."""
+    if not reply_to:
+        return None, ""
+    rt = replyto.clean(reply_to)
+    if rt is None:
+        return None, "malformed source thread, sending a DM"
+    if cat.feishu_to != "dm" or cat.chat_id:
+        return None, "this category does not DM (group thread / dedicated group), not replying in thread"   # ⛔ nor switch to a thread reply when an unconfigured group falls back to DM
+    if rt["bot"] != bot.id:
+        return None, f"the thread is on the {rt['bot']} bot but this category is sent by {bot.id}, sending a DM"
+    if images or cat.verbatim:
+        return None, "notifications with images / verbatim relays do not reply in thread, sending a DM"
+    return rt, ""
 
 
 def read_back_in_chat(fs, message_id: str, chat_id: str) -> str:
@@ -313,32 +251,105 @@ def read_back_in_chat(fs, message_id: str, chat_id: str) -> str:
     return "ok" if got == chat_id else f"wrong-chat:{got or '?'}"
 
 
-def _group(fs, bot, cat, title, text, blocks, images, rid, sdir, one, res, card, carded) -> None:
-    tpath = sdir / "notify_threads.json"
-    threads = _load(tpath, {})
-    tkey = f"{bot.id}:{cat.thread}"
-    root = threads.get(tkey, "")
-    if root and (card or not images):
-        def old():
-            return fs.reply_text(root, text, key=f"{rid}:group")
-        one("group-reply", lambda: carded(lambda: fs.reply_card(root, card, key=f"{rid}:group"), old) if card else old(), "group",
-            f"{rid}:group")
-        return
-    if card:
-        old = (lambda: fs.send_post(bot.group_chat_id, title, blocks, key=f"{rid}:group", id_type="chat_id")) if images else \
-              (lambda: fs.send_text(bot.group_chat_id, f"〔话题:{cat.thread}〕\n" + text, key=f"{rid}:group", id_type="chat_id"))
-        one("group", lambda: carded(lambda: fs.send_card(bot.group_chat_id, card, key=f"{rid}:group", id_type="chat_id"), old), "group",
-            f"{rid}:group")
-    elif images:
-        one("group", lambda: fs.send_post(bot.group_chat_id, title, blocks, key=f"{rid}:group", id_type="chat_id"), "group", f"{rid}:group")
-    else:
-        one("group", lambda: fs.send_text(bot.group_chat_id, f"〔话题:{cat.thread}〕\n" + text, key=f"{rid}:group", id_type="chat_id"),
-            "group", f"{rid}:group")
-    if not root:
-        mid = res.deliveries[-1]["message_id"]
-        if mid:
-            threads[tkey] = mid
-            _save(tpath, threads)
+_FENCE = re.compile(r"^\s*(```|~~~)")
+
+
+def command_lines(body: str) -> list[str]:
+    """Non-empty lines inside code fences (``` / ~~~) of the body — pasteable fix commands in alerts; read-back must keep every character."""
+    out, inside = [], False
+    for ln in (body or "").split("\n"):
+        if _FENCE.match(ln):
+            inside = not inside
+        elif inside and ln.strip():
+            out.append(ln)
+    return out
+
+
+def _json_obj(v):
+    if isinstance(v, dict):
+        return v
+    if isinstance(v, str):
+        try:
+            d = json.loads(v)
+        except ValueError:
+            return {}
+        return d if isinstance(d, dict) else {}
+    return {}
+
+
+def _strings(n):
+    if isinstance(n, str):
+        yield n
+    elif isinstance(n, list):
+        for x in n:
+            yield from _strings(x)
+    elif isinstance(n, dict):
+        for k, v in n.items():
+            if k in ("text", "content") or isinstance(v, (dict, list)):
+                yield from _strings(v)
+
+
+def _rendered_lines(msg: dict) -> list[str]:
+    """Lines of one message that can be checked as command lines, in order of appearance: card → each code_block's tokens joined back into lines (in a raw Lark card one line = one group
+    of tokens in contents, spaces are tokens too, so joining gives the original line); text / post → body lines. ⛔ Do not pad with titles / normal paragraphs (they would stand in for a lost command).
+    Only the two known layers of nested JSON are unpacked (body.content, json_card); a token that itself looks like JSON (e.g. `[]`) stays text."""
+    content = _json_obj((msg.get("body") or {}).get("content"))
+    out: list[str] = []
+
+    def walk(n) -> None:
+        if isinstance(n, list):
+            for x in n:
+                walk(x)
+        elif isinstance(n, dict):
+            if n.get("tag") == "code_block":
+                for row in (n.get("property") or {}).get("contents") or []:
+                    toks = row.get("contents") if isinstance(row, dict) else None
+                    if isinstance(toks, list):
+                        out.append("".join(str(t.get("content") or "") for t in toks if isinstance(t, dict)).rstrip())
+                return
+            for v in n.values():
+                walk(v)
+
+    if msg.get("msg_type") == "interactive":
+        walk(_json_obj(content.get("json_card")) or content)
+    else:                                  # text / post: the body is the original
+        for t in _strings(content):
+            out.extend(ln.rstrip() for ln in t.split("\n"))
+    return out
+
+
+def _subsequence(need: list[str], have: list[str]) -> int:
+    """How many of need match in have, in order and count (greedy subsequence)."""
+    it = iter(have)
+    n = 0
+    for x in need:
+        for y in it:
+            if y == x:
+                n += 1
+                break
+        else:
+            break
+    return n
+
+
+def read_back_verbatim(fs, message_ids, body: str) -> str:
+    """Read-back of a verbatim relay → ok / missing / deleted / lines-missing:<n> / error:<type>. Gets the raw card by id (`raw_card=True`;
+    a normal read-back only gives a preview); for long notifications pass every part id (first + continuations, in order); command lines of the body (inside fences, only trailing space stripped)
+    must appear verbatim in the parts' code blocks in the original order and count (a missing line, one duplicate fewer, or two swapped lines all fail). No raise on read failure; verify judges unknown."""
+    have: list[str] = []
+    for mid in ([message_ids] if isinstance(message_ids, str) else list(message_ids)):
+        try:
+            m = fs.get_message_raw(mid, raw_card=True)
+        except (FeishuError, OSError, ValueError) as e:
+            return f"error:{type(e).__name__}"
+        if not m:
+            return "missing"
+        if m.get("deleted"):
+            return "deleted"
+        have += _rendered_lines(m)
+    need = [ln.rstrip() for ln in command_lines(body)]
+    miss = len(need) - _subsequence(need, have)
+    return f"lines-missing:{miss}" if miss else "ok"
 
 
 def _urgent(fs, deliveries: list, tg: list) -> str:

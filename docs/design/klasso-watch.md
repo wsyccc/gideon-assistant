@@ -15,7 +15,7 @@ push a Chinese summary (what parents must do, deadlines) to the owner, offer dat
 
 Source of truth = three places in the parent web app: the feed (`#/family/feed`), notifications (`#/parent/notifications`), and the "Messages" panel
 (conversation list + full conversation; the conversation id is in the URL `/c/conv.<id>` after opening). Scheduled job `klasso-watch` (`config/services.toml`,
-server, every 15 minutes). `services/klasso_watch/watch.py`:
+server, every 15 minutes). One round is a graph, `klasso_flow.KlassoFlow` in `services/klasso_watch/watch.py` (`klasso-watch-flow.md`):
 
 1. `fetch_real`: ssh tunnel -> CDP -> read text from the three places. **Only conversations whose list signature (title + latest preview + time) changed are opened**
    (opening marks them read in Klasso, so open as few as possible; clicks use `Input.dispatchMouseEvent` because React controls ignore scripted `.click()`).
@@ -24,7 +24,7 @@ server, every 15 minutes). `services/klasso_watch/watch.py`:
    A known-signature "You:" conversation is deliberately not a blind run (the first "You:" run already was; an unchanged minute-precise signature falls in gmail's `BLIND_W`). Locked by `test_same_minute_same_reply_known_you_sig_*`.
 3. Compare with state `~/.local/state/gideon/klasso/seen.json`; only new items are summarised and pushed. **The first run only records a baseline.**
 4. Feed posts with only images / video and no text: no model call; push "N new posts with only images / video".
-5. Pushes go through executor `notify.owner_push` (request_id = hash of the batch keys, so a batch is never pushed twice); unconfirmed pushes are not marked seen and retry next run.
+5. Pushes go through the entry graph (`msg-entry-klasso.md`) → `notify.owner_push` (request_id = hash of the batch keys); unconfirmed pushes are not marked seen.
 
 ## Images
 

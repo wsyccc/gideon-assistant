@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
-"""Capability-gap self-learning, scheduled step (server cron, every 5 minutes):
+"""Capability-gap self-learning, scheduled step (server cron, every 10 minutes, off-peak). A LangGraph graph (only via
+adapters/flowgraph; diagram and node notes in docs/design/capability-gap-flow.md): each round every gap runs `GapFlow`
+from its current state in gaps.json (no checkpointer; gaps.json is the source of truth, its markers are the resume
+points). The "wait for the owner's decision" part after the plan is sent is another graph with PG checkpoints
+(`gapdecide`, the generic decision node).
 
-1. **Propose**: gaps with status=new (at most MAX_PROPOSALS_PER_DAY per day) → first check finished backlog items (model
-   says "already covered" and code confirms the item is really done → no proposal, tell the owner where it is);
-   otherwise the model writes a plan via `agents.runner` (Qwen → Codex → Claude; family content not treated differently)
-   → code validation → a new DM thread to the owner via the **"Gideon system" bot** (not Elsa), with the original
-   question and asker; the source thread (Elsa) gets a one-line "proposal DM'd". If models are unavailable, queue and
-   retry; no template within PLAN_WAIT seconds; only after that send a template that says a full plan will follow.
-2. **Track progress**: for status=scheduled gaps, read back the backlog item: done and (the new capability is registered
-   enabled on this host) → reply "done" + evidence summary in the proposal thread, and optionally tell the asker in the
-   original thread; blocked / dropped → say where it's stuck and what the owner must do. State is marked around each
-   notification, so nothing is sent twice.
+1. **Propose** (status=new, at most MAX_PROPOSALS_PER_DAY per day): quota → catalog (the gap asks for credentials already
+   stored → covered) → plan (model via the `agents.runner` default chain Qwen → Codex → agy → Claude, code-validated by
+   `parse_plan`; "already covered" and the backlog item really done → have, the system bot tells the owner where) → no
+   valid plan this time: within PLAN_WAIT seconds retry (next round), after that template (short, says a full plan will
+   follow) → propose: start the decision thread, the system bot DMs the owner a plan card with buttons, the source thread
+   (Elsa) gets "plan DM'd".
+2. **Track progress** (status=scheduled): track reads back the backlog item: done and the new capability in the plan
+   registered enabled on this host → notify "done" + evidence summary → asker (tell them in their thread they can ask
+   now) → settle; blocked / dropped / done but not live for long → notify why. Markers in gaps.json, nothing sent twice.
 
 In a dev session (dispatch session env var present) the default is dry-run: no real sends, no persistence (--real to send).
 """
@@ -23,13 +26,14 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, TypedDict
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "services"))
 
 from feishu_bot import gaps as G  # noqa: E402
+from feishu_bot import gapdecide as GD
 from gideon.agents.runner import AgentTask, run_agent  # noqa: E402
 from gideon.core.executor import DISPATCH_SESSION_ENV  # noqa: E402
 from gideon.gateway import capcatalog as CAT  # noqa: E402
@@ -116,7 +120,7 @@ def compose(g: dict, plan: dict) -> str:
     return (f"【能力缺口方案 {g['id']}】\n提问人:{g['asker_name']}(同类累计 {g.get('count', 1)} 次)\n"
             f"原话:{g['original']}\n缺什么:{g['missing']}\n\n方案:{plan['title']}\n  {what},归属专家 {plan['owner_expert']}\n"
             f"  {plan['summary']}\n要你做的授权步骤:\n{steps}\n风险:\n{risks}\n{tail}\n"
-            "在本话题里回复「可以」(或 做 / 好)= 我建排期并自动派;回复别的内容 = 不做。只认你的回复。")
+            f"点「{GD.word('do')}」我就建排期并自动派;点「{GD.word('skip')}」就不做;要带修改意见就在同意的话后面接着写。只认你。")
 
 
 def alex_target(reg) -> tuple[str, str]:
@@ -136,155 +140,295 @@ def alex_target(reg) -> tuple[str, str]:
     return ids[0], "open_id"
 
 
+class State(TypedDict, total=False):
+    gid: str
+    gap: dict           # gap as read from gaps.json on entry (source of truth)
+    verdict: str        # previous step's outcome (routing only reads this)
+    hits: list          # data source ids matched in the catalog
+    hit_msg: str
+    plan: dict          # plan (model / template)
+    have: str           # backlog id recognized as "already covered"
+    item: dict          # backlog item read back {id, status, evidence, title}
+    msg: str            # text to reply in the proposal thread
+    final: bool         # the gap is terminal after this reply (done / dropped)
+    mark: dict          # markers to record after replying (deploy_warned / blocked_note)
+    out: list           # result lines for this gap this round (returned by propose / progress, cron log)
+
+
+class GapFlow:
+    """One gap's graph for this round: nodes / routes are methods (dependencies injected once), same structure for every gap.
+    Messages to the owner / asker are user-facing (Chinese by design).
+    fs = Elsa (asker's thread), sys_fs = "Gideon system" bot (plan card / already-covered DM / progress in the proposal
+    thread); bl = backlog store; run = single model call (default: runner)."""
+
+    def __init__(self, st: Path, reg, fs, *, sys_fs=None, bl=None, run: Callable = run_agent, now: float | None = None,
+                 real: bool = True, tell_asker: bool = True):
+        self.st, self.reg, self.fs, self.bl, self.run = st, reg, fs, bl, run
+        self.sys_fs = sys_fs if sys_fs is not None else fs
+        self.now = now if now is not None else time.time()
+        self.real, self.tell_asker = real, tell_asker
+        self._done: dict | None = None
+
+    def done(self) -> dict:
+        if self._done is None:
+            self._done = done_items(self.bl)
+        return self._done
+
+    @staticmethod
+    def _out(s: State, *lines: str) -> list:
+        return [*(s.get("out") or []), *lines]
+
+    # ---------------- nodes
+    def load(self, s: State) -> State:
+        """Re-read gaps.json on entry: status is the route (new: propose / scheduled: track / others untouched this round)."""
+        g = G.load(self.st)["gaps"].get(s["gid"]) or {}
+        return {"gap": g, "verdict": g.get("status", "missing")}
+
+    def quota(self, s: State) -> State:
+        used = G.load(self.st)["daily"].get(G._day(self.now), {}).get("proposals", 0)
+        if used >= MAX_PROPOSALS_PER_DAY:
+            return {"verdict": "full", "out": self._out(s, "daily-cap")}
+        return {"verdict": "ok"}
+
+    def catalog(self, s: State) -> State:
+        """Catalog match: the gap asks for already-stored credentials → no plan, don't bother the owner."""
+        g = s["gap"]
+        hits = CAT.asks_stored_credential(g["original"], g["missing"])
+        if hits:
+            return {"verdict": "covered", "hits": [h.id for h in hits], "hit_msg": CAT.hit_message(hits)}
+        return {"verdict": "ok"}
+
+    def plan(self, s: State) -> State:
+        """Model writes the plan (read-only, one runner call); code validates + judges "already covered / plan asks for
+        stored credentials / no valid plan"."""
+        g = s["gap"]
+        if g.get("sent_plan"):                         # card send failed last round: resend that plan (a new one would mismatch the version when deduped back to the old card)
+            return {"verdict": "ok", "plan": g["sent_plan"]}
+        plan = make_plan(g, self.reg, self.run, self.done())
+        if plan is not None and plan.get("already_done"):
+            return {"verdict": "have", "have": plan["already_done"]}
+        if plan is not None:
+            hits = CAT.asks_stored_credential(plan["title"], plan["summary"], *plan["auth_steps"])
+            if hits:                                   # plan asks the owner for credentials we already have = don't send
+                return {"verdict": "covered", "hits": [h.id for h in hits], "hit_msg": CAT.hit_message(hits)}
+            return {"verdict": "ok", "plan": plan}
+        first_fail = g.get("plan_first_fail") or self.now
+        return {"verdict": "template" if self.now - first_fail >= PLAN_WAIT else "retry"}
+
+    def retry(self, s: State) -> State:
+        """No valid plan this time: record the first failure, stay new and retry next round (no template within PLAN_WAIT)."""
+        g, gid = s["gap"], s["gid"]
+        if self.real:
+            with G.txn(self.st) as d:
+                d["gaps"][gid].update(plan_first_fail=g.get("plan_first_fail") or self.now, plan_tries=g.get("plan_tries", 0) + 1)
+        return {"out": self._out(s, f"{gid}:plan-retry")}
+
+    def template(self, s: State) -> State:
+        return {"plan": template_plan(s["gap"])}
+
+    def covered(self, s: State) -> State:
+        """Gap already has a data source / credentials (catalog hit): mark covered, no proposal (dry-run doesn't persist)."""
+        gid = s["gid"]
+        if not self.real:
+            print(f"[dry-run] {gid} covered by catalog: {s.get('hit_msg', '')}")
+        else:
+            with G.txn(self.st) as d:
+                d["gaps"][gid].update(status="covered", covered_by=list(s.get("hits") or []))
+        return {"out": self._out(s, f"{gid}:covered")}
+
+    def have(self, s: State) -> State:
+        """A done backlog item already covers the gap: the system bot tells the owner where, the source thread gets "ask
+        again", mark covered."""
+        g, gid, it = s["gap"], s["gid"], self.done()[s["have"]]
+        msg = (f"【能力缺口 {gid} 已有,不用做】\n提问人:{g['asker_name']}\n原话:{g['original']}\n"
+               f"已由排期 {it.id}({short(it.title, 80)})补上。\n证据摘要:{short(it.evidence)}\n让提问人再问一次即可。")
+        if not self.real:
+            print(f"[dry-run] already covered, DM to owner:\n{msg}")
+            return {"out": self._out(s, f"{gid}:dry-run")}
+        rid, idt = alex_target(self.reg)
+        r = self.sys_fs.send_text(rid, msg, key=f"gap-{gid}-have", id_type=idt)
+        with G.txn(self.st) as d:
+            d["gaps"][gid].update(status="covered" if r.get("message_id") else "unknown", covered_by=[it.id])
+        notify_source(self.fs, g, f"你问的「{short(g['original'], 40)}」其实已经能做了(排期 {it.id}),可以再问一次。", "have")
+        return {"out": self._out(s, f"{gid}:covered")}
+
+    def propose(self, s: State) -> State:
+        """DM: start this gap's decision thread (gapdecide), the system bot sends the plan card with buttons and waits for the owner. Dry-run only prints."""
+        g, gid, plan = s["gap"], s["gid"], s["plan"]
+        text = compose(g, plan)
+        if not self.real:
+            print(f"[dry-run] proposal DM to owner:\n{text}")
+            return {"out": self._out(s, f"{gid}:dry-run")}
+        hooks = GD.GapHooks(st=self.st, sys_fs=self.sys_fs, target=alex_target(self.reg), fs=self.fs, now=self.now)
+        try:
+            v = GD.start(hooks, gid, plan, text)
+        except Exception as e:  # deliberately broad -- checkpoint DB unreachable etc.: before the send gaps.json is still new (retry next round), after it the send hook has recorded proposed / unknown
+            return {"out": self._out(s, f"{gid}:propose-error:{type(e).__name__}")}
+        if v.get("state") == "rejected":                 # not sent: drop the thread, gaps.json still new, retry next round (no forever-"rejected" thread)
+            try:
+                GD.drop(gid)
+            except Exception as e:  # deliberately broad -- cannot drop: next start gets the old rejected one, still reports send-error; a human checks graph status
+                print(f"{gid}:drop-thread-failed:{type(e).__name__}", file=sys.stderr)
+            return {"out": self._out(s, f"{gid}:send-error")}
+        ok = v.get("sent") == "ok" and v.get("message_id")
+        return {"out": self._out(s, f"{gid}:proposed" if ok else f"{gid}:send-unknown")}
+
+    def track(self, s: State) -> State:
+        """Track: read the backlog item back and decide whether / what to reply in the proposal thread (store unreadable = check next round, report neither success nor failure)."""
+        g, gid = s["gap"], s["gid"]
+        try:
+            it = self.bl.get(g["backlog_id"])
+        except Exception as e:  # deliberately broad -- store temporarily down
+            return {"verdict": "unreadable", "out": self._out(s, f"{gid}:backlog-unreadable:{type(e).__name__}")}
+        item = {"id": it.id, "status": it.status, "evidence": getattr(it, "evidence", "")}
+        if it.status == "done":
+            cap = (g.get("plan") or {}).get("capability_id") or ""
+            c = self.reg.capability(cap) if cap else None
+            if (not cap) or (c is not None and c.status == "enabled"):
+                return {"item": item, "verdict": "done", "final": True, "mark": {},
+                        "msg": (f"做好了:{it.id} 已完成,{'能力 ' + cap + ' 已在本机登记并启用' if cap else ''}。\n"
+                                f"证据摘要:{short(it.evidence)}")}
+            if self.now - g.get("scheduled_at", self.now) > BLOCKED_WAIT and not g.get("deploy_warned"):
+                return {"item": item, "verdict": "undeployed", "final": False, "mark": {"deploy_warned": True},
+                        "msg": (f"排期 {it.id} 已 done,但能力 {cap} 在 server 上还没登记为 enabled(可能还没部署)。"
+                                "请 Alex 看一下 `gideon-dev deploy check` / pm2 feishu-bot 是否已换新码。")}
+        elif it.status == "blocked":
+            last = short((it.log[-1].get("text") if it.log else "") or it.notes)
+            if g.get("blocked_note") != last:
+                return {"item": item, "verdict": "blocked", "final": False, "mark": {"blocked_note": last},
+                        "msg": f"排期 {it.id} 卡住了:{last}\n需要 Alex 处理后解除 blocked(或回复我怎么办)。"}
+        elif it.status == "dropped":
+            return {"item": item, "verdict": "dropped", "final": True, "mark": {},
+                    "msg": f"排期 {it.id} 被撤销了,这个缺口不会做。"}
+        return {"item": item, "verdict": "waiting", "out": self._out(s, f"{gid}:waiting:{it.status}")}
+
+    def notify(self, s: State) -> State:
+        """Reply progress in the proposal thread (system-bot plans are answered by it; older ones sent by Elsa still use Elsa). Same text = same send key, a redelivery does not resend."""
+        g, gid, msg = s["gap"], s["gid"], s["msg"]
+        if not self.real:
+            print(f"[dry-run] reply in thread {g.get('proposal_mid', '')}:\n{msg}")
+            return {"verdict": "dry", "out": self._out(s, f"{gid}:dry-run")}
+        if not g.get("proposal_mid"):                    # no proposal thread to reply to (old data with unknown send result): never call the API with an empty message id
+            return {"verdict": "settle"}
+        key = f"gap-{gid}-" + hashlib.sha256(msg.encode()).hexdigest()[:8]
+        (self.sys_fs if g.get("proposal_by") == "system" else self.fs).reply_text(g["proposal_mid"], msg, key=key)
+        tell = (s.get("final") and s["item"]["status"] == "done" and self.tell_asker and g.get("message_id")
+                and g.get("asker") != G.APPROVER)
+        return {"verdict": "asker" if tell else "settle"}
+
+    def asker(self, s: State) -> State:
+        """Tell the asker in their original thread they can ask now (optional; failure doesn't affect the notice already sent)."""
+        g, gid = s["gap"], s["gid"]
+        try:
+            self.fs.reply_text(g["message_id"], f"你之前问的「{short(g['original'], 40)}」我现在学会了,可以再问一次。",
+                               key=f"gap-{gid}-asker")
+        except Exception as e:  # deliberately broad -- optional step
+            return {"out": self._out(s, f"{gid}:asker-notify-failed:{type(e).__name__}")}
+        return {}
+
+    def settle(self, s: State) -> State:
+        """Record markers / terminal state (only after sending: if it failed, next round resends, deduped by send key)."""
+        gid, st = s["gid"], s["item"]["status"]
+        with G.txn(self.st) as d:
+            gg = d["gaps"][gid]
+            gg.update(s.get("mark") or {})
+            if s.get("final"):
+                gg["status"] = "done" if st == "done" else "dropped"
+                gg["finished_at"] = self.now
+        return {"out": self._out(s, f"{gid}:notified:{st}")}
+
+    # ---------------- routes (one test per edge)
+    @staticmethod
+    def after_load(s: State) -> str:
+        v = s.get("verdict")
+        return v if v in ("new", "scheduled") else "other"
+
+    @staticmethod
+    def after_quota(s: State) -> str:
+        return "full" if s.get("verdict") == "full" else "ok"
+
+    @staticmethod
+    def after_catalog(s: State) -> str:
+        return "covered" if s.get("verdict") == "covered" else "ok"
+
+    @staticmethod
+    def after_plan(s: State) -> str:
+        return s["verdict"] if s.get("verdict") in ("have", "covered", "template", "retry") else "ok"
+
+    @staticmethod
+    def after_track(s: State) -> str:
+        v = s.get("verdict")
+        return "tell" if v in ("done", "undeployed", "blocked", "dropped") else ("unreadable" if v == "unreadable" else "waiting")
+
+    @staticmethod
+    def after_notify(s: State) -> str:
+        return s["verdict"] if s.get("verdict") in ("dry", "asker") else "settle"
+
+    def build(self) -> Any:
+        from gideon.adapters import flowgraph as FG
+        nodes = {"load": self.load, "quota": self.quota, "catalog": self.catalog, "plan": self.plan, "retry": self.retry,
+                 "template": self.template, "covered": self.covered, "have": self.have, "propose": self.propose,
+                 "track": self.track, "notify": self.notify, "asker": self.asker, "settle": self.settle}
+        return FG.build(State, nodes, entry="load", name="capability-gap-tick",
+                        edges=[("retry", FG.END), ("template", "propose"), ("covered", FG.END), ("have", FG.END),
+                               ("propose", FG.END), ("asker", "settle"), ("settle", FG.END)],
+                        branches={
+                            "load": (self.after_load, {"new": "quota", "scheduled": "track", "other": FG.END}),
+                            "quota": (self.after_quota, {"ok": "catalog", "full": FG.END}),
+                            "catalog": (self.after_catalog, {"ok": "plan", "covered": "covered"}),
+                            "plan": (self.after_plan, {"ok": "propose", "have": "have", "covered": "covered",
+                                                       "template": "template", "retry": "retry"}),
+                            "track": (self.after_track, {"tell": "notify", "waiting": FG.END, "unreadable": FG.END}),
+                            "notify": (self.after_notify, {"asker": "asker", "settle": "settle", "dry": FG.END}),
+                        })
+
+    def tick(self, gid: str) -> list[str]:
+        """Run one gap through the graph → result lines."""
+        return list(self.build().invoke({"gid": gid, "out": []}).get("out") or [])
+
+
 def propose(st: Path, reg, fs, *, run: Callable = run_agent, now: float | None = None, real: bool = True,
             sys_fs=None, bl=None) -> list[str]:
-    """fs = Elsa (only for the "proposal DM'd" note in the source thread); sys_fs = "Gideon system" bot (DMs the plan to the owner; defaults to fs for tests)."""
-    now = now if now is not None else time.time()
-    sys_fs = sys_fs if sys_fs is not None else fs
-    done = done_items(bl)
-    out = []
-    todo = [g["id"] for g in sorted(G.load(st)["gaps"].values(), key=lambda x: x["created"]) if g["status"] == "new"]
-    for gid in todo:
-        d0 = G.load(st)
-        if d0["daily"].get(G._day(now), {}).get("proposals", 0) >= MAX_PROPOSALS_PER_DAY:
-            out.append("daily-cap")
+    """Run the graph for each status=new gap in creation order (stop at the daily cap). fs = Elsa (only the one line in
+    the source thread); sys_fs = "Gideon system" bot (plan card / already-covered DM, defaults to fs for tests)."""
+    flow = GapFlow(st, reg, fs, sys_fs=sys_fs, bl=bl, run=run, now=now, real=real)
+    out: list[str] = []
+    for g in sorted(G.load(st)["gaps"].values(), key=lambda x: x["created"]):
+        if g["status"] != "new":
+            continue
+        lines = _safe_tick(flow, g["id"])
+        out += lines
+        if "daily-cap" in lines:
             break
-        g = d0["gaps"][gid]
-        stored = CAT.asks_stored_credential(g["original"], g["missing"])
-        if stored:                                     # catalog match: gap asks for already-stored credentials → no proposal, don't bother the owner
-            covered(st, gid, stored, real)
-            out.append(f"{gid}:covered")
-            continue
-        plan = make_plan(g, reg, run, done)
-        if plan is not None and plan.get("already_done"):      # gap already closed: no proposal, tell the owner where
-            it = done[plan["already_done"]]
-            msg = (f"【能力缺口 {gid} 已有,不用做】\n提问人:{g['asker_name']}\n原话:{g['original']}\n"
-                   f"已由排期 {it.id}({short(it.title, 80)})补上。\n证据摘要:{short(it.evidence)}\n让提问人再问一次即可。")
-            if not real:
-                print(f"[dry-run] already covered, DM to owner:\n{msg}")
-                out.append(f"{gid}:dry-run")
-                continue
-            rid, idt = alex_target(reg)
-            r = sys_fs.send_text(rid, msg, key=f"gap-{gid}-have", id_type=idt)
-            with G.txn(st) as d:
-                d["gaps"][gid].update(status="covered" if r.get("message_id") else "unknown", covered_by=[it.id])
-            notify_source(fs, g, f"你问的「{short(g['original'], 40)}」其实已经能做了(排期 {it.id}),可以再问一次。", "have")
-            out.append(f"{gid}:covered")
-            continue
-        if plan is not None:
-            stored = CAT.asks_stored_credential(plan["title"], plan["summary"], *plan["auth_steps"])
-            if stored:                                 # plan asks the owner for credentials we already have = don't send
-                covered(st, gid, stored, real)
-                out.append(f"{gid}:covered")
-                continue
-        first_fail = g.get("plan_first_fail") or now
-        if plan is None and now - first_fail >= PLAN_WAIT:     # send the short template only after the retry window is exhausted
-            plan = template_plan(g)
-        if plan is None:
-            if real:
-                with G.txn(st) as d:
-                    d["gaps"][gid].update(plan_first_fail=first_fail, plan_tries=g.get("plan_tries", 0) + 1)
-            out.append(f"{gid}:plan-retry")
-            continue
-        text = compose(g, plan)
-        if not real:
-            print(f"[dry-run] proposal DM to owner:\n{text}")
-            out.append(f"{gid}:dry-run")
-            continue
-        rid, idt = alex_target(reg)
-        r = sys_fs.send_text(rid, text, key=f"gap-{gid}", id_type=idt)
-        mid = r.get("message_id", "")
-        if not mid:                                    # no message_id read back = unknown outcome, never resend (leaving it new would resend, so mark unknown)
-            with G.txn(st) as d:
-                d["gaps"][gid]["status"] = "unknown"
-            out.append(f"{gid}:send-unknown")
-            continue
-        with G.txn(st) as d:
-            gg = d["gaps"][gid]
-            gg.update(status="proposed", proposal_mid=mid, proposal_by="system", plan=plan, proposed_at=now)
-            G.day_used(d, now)["proposals"] += 1
-        notify_source(fs, g, f"你问的这个我还不会,已把补能力的方案私信给 Alex(「Gideon 系统」机器人)。做好后会回到这里告诉你。", "dm")
-        out.append(f"{gid}:proposed")
     return out
 
 
-def notify_source(fs, g: dict, text: str, tag: str) -> None:
-    """Reply once in the source thread (where the question was asked in Elsa); optional, failure doesn't affect the sent proposal."""
-    if not g.get("message_id"):
-        return
+def progress(st: Path, reg, fs, bl, *, now: float | None = None, real: bool = True, tell_asker: bool = True,
+             sys_fs=None) -> list[str]:
+    """Run the graph for each status=scheduled gap (track progress). Proposal thread: plans sent by the system bot
+    (proposal_by=system) reply via sys_fs, older ones sent by Elsa via fs; the asker's thread always uses fs (Elsa)."""
+    flow = GapFlow(st, reg, fs, sys_fs=sys_fs, bl=bl, now=now, real=real, tell_asker=tell_asker)
+    out: list[str] = []
+    for g in list(G.load(st)["gaps"].values()):
+        if g["status"] == "scheduled":
+            out += _safe_tick(flow, g["id"])
+    return out
+
+
+def _safe_tick(flow: GapFlow, gid: str) -> list[str]:
+    """A failing gap only logs one line and never takes down the remaining gaps of this round."""
     try:
-        fs.reply_text(g["message_id"], text, key=f"gap-{g['id']}-{tag}")
-    except Exception as e:  # noqa: BLE001
-        print(f"{g['id']}:source-notice-failed:{type(e).__name__}", file=sys.stderr)
+        return flow.tick(gid)
+    except Exception as e:  # deliberately broad -- whatever goes wrong with one gap, just record this line
+        return [f"{gid}:error:{type(e).__name__}"]
 
 
-def covered(st: Path, gid: str, hits, real: bool) -> None:
-    """Gap already has a data source / credentials (catalog hit): mark covered, no proposal (dry-run doesn't persist)."""
-    if not real:
-        print(f"[dry-run] {gid} covered by catalog: {CAT.hit_message(hits)}")
-        return
-    with G.txn(st) as d:
-        d["gaps"][gid].update(status="covered", covered_by=[s.id for s in hits])
+notify_source = GD.notify_source
 
 
 def short(s: str, n: int = 300) -> str:
     s = re.sub(r"\s+", " ", s or "").strip()
     return s if len(s) <= n else s[:n] + "…"
-
-
-def progress(st: Path, reg, fs, bl, *, now: float | None = None, real: bool = True, tell_asker: bool = True,
-             sys_fs=None) -> list[str]:
-    """Progress in the proposal thread: proposals sent by the system bot (proposal_by=system) reply via sys_fs; older ones (sent by Elsa) via fs. The asker's thread always uses fs (Elsa). Messages are user-facing (Chinese by design)."""
-    now = now if now is not None else time.time()
-    sys_fs = sys_fs if sys_fs is not None else fs
-    out = []
-    for g in [x for x in G.load(st)["gaps"].values() if x["status"] == "scheduled"]:
-        gid, mid = g["id"], g.get("proposal_mid", "")
-        try:
-            it = bl.get(g["backlog_id"])
-        except Exception as e:  # noqa: BLE001 —— backlog unreadable (temporarily down): check next time; report neither success nor failure
-            out.append(f"{gid}:backlog-unreadable:{type(e).__name__}")
-            continue
-        msg, final, mark = "", False, {}
-        if it.status == "done":
-            cap = (g.get("plan") or {}).get("capability_id") or ""
-            c = reg.capability(cap) if cap else None
-            live = (not cap) or (c is not None and c.status == "enabled")
-            if live:
-                msg, final = (f"做好了:{it.id} 已完成,{'能力 ' + cap + ' 已在本机登记并启用' if cap else ''}。\n"
-                              f"证据摘要:{short(it.evidence)}"), True
-            elif now - g.get("scheduled_at", now) > BLOCKED_WAIT and not g.get("deploy_warned"):
-                msg = (f"排期 {it.id} 已 done,但能力 {cap} 在 server 上还没登记为 enabled(可能还没部署)。"
-                       "请 Alex 看一下 `gideon-dev deploy check` / pm2 feishu-bot 是否已换新码。")
-                mark = {"deploy_warned": True}
-        elif it.status == "blocked":
-            last = short((it.log[-1].get("text") if it.log else "") or it.notes)
-            if g.get("blocked_note") != last:
-                msg, mark = f"排期 {it.id} 卡住了:{last}\n需要 Alex 处理后解除 blocked(或回复我怎么办)。", {"blocked_note": last}
-        elif it.status == "dropped":
-            msg, final = f"排期 {it.id} 被撤销了,这个缺口不会做。", True
-        if not msg:
-            out.append(f"{gid}:waiting:{it.status}")
-            continue
-        if not real:
-            print(f"[dry-run] reply in thread {mid}:\n{msg}")
-            out.append(f"{gid}:dry-run")
-            continue
-        key = f"gap-{gid}-" + hashlib.sha256(msg.encode()).hexdigest()[:8]
-        (sys_fs if g.get("proposal_by") == "system" else fs).reply_text(mid, msg, key=key)
-        if final and it.status == "done" and tell_asker and g.get("message_id") and g.get("asker") != G.APPROVER:
-            try:
-                fs.reply_text(g["message_id"], f"你之前问的「{short(g['original'], 40)}」我现在学会了,可以再问一次。", key=f"gap-{gid}-asker")
-            except Exception as e:  # noqa: BLE001 —— optional step; failure doesn't affect the notice already sent in the main thread
-                out.append(f"{gid}:asker-notify-failed:{type(e).__name__}")
-        with G.txn(st) as d:
-            gg = d["gaps"][gid]
-            gg.update(mark)
-            if final:
-                gg["status"] = "done" if it.status == "done" else "dropped"
-                gg["finished_at"] = now
-        out.append(f"{gid}:notified:{it.status}")
-    return out
 
 
 def main(argv=None, *, fs=None, reg=None, bl=None, st: Path | None = None, run: Callable = run_agent,

@@ -20,7 +20,8 @@ from .dev import backlogdb as BD
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,60}$")
 #: Known secrets -> default local cache path (rebuilt by refresh)
 KNOWN = {"qwen.key": "~/.config/gideon/qwen.key", "mcp-gateway.pw": "~/.config/gideon/mcp-gateway.pw",
-         "bark.env": "~/.config/gideon/bark.env", "ai-usage.env": "~/.config/gideon/ai-usage.env"}
+         "bark.env": "~/.config/gideon/bark.env", "ai-usage.env": "~/.config/gideon/ai-usage.env",
+         "model-panel.token": "~/.config/gideon/model-panel.token"}
 
 
 class SecretError(RuntimeError):
@@ -79,6 +80,17 @@ class SecretStore:
             raise SecretError(f"{name} read-back sha256 mismatch (DB {back[:12]} != local {h[:12]})")
         return h
 
+    def create(self, name: str, value: str) -> bool:
+        """Write only if not in the DB yet (two concurrent inits must not overwrite each other) → whether this call wrote it. The DB value wins; read it back separately."""
+        if not NAME_RE.match(name) or not value:
+            raise SecretError(f"invalid secret name or empty value: {name!r}")
+        self._run(f"INSERT INTO {self.schema}.secret (name, value, sha256, changed_by) VALUES ({BD.lit(name)}, "
+                  f"{BD.lit(value)}, {BD.lit(sha(value))}, {BD.lit(self.host)}) ON CONFLICT (name) DO NOTHING;", value)
+        got = self.digest(name)
+        if not got:
+            raise SecretError(f"{name}: row missing on read-back after write")
+        return got == sha(value)
+
     def digest(self, name: str) -> str:
         """The sha256 in the DB (computed by the DB from the stored value, not a trusted column); absent -> ''."""
         return self._run(f"SELECT encode(sha256(convert_to(value, 'UTF8')), 'hex') FROM {self.schema}.secret "
@@ -99,14 +111,14 @@ class SecretStore:
 
     def get_to_file(self, name: str, dest: Path) -> str:
         """DB -> 600 file; read the file back and compare its sha256 with the DB. -> sha256."""
-        v = self.get_value(name)
-        write_private(dest, v + "\n")
-        mode = dest.stat().st_mode & 0o777
-        got = sha(read_value(dest))
-        want = self.digest(name)
-        if mode != 0o600 or got != want:
-            raise SecretError(f"{name} file read-back mismatch (mode={oct(mode)})")
-        return got
+        for _ in range(3):                  # value changed in the DB mid-write (rotation vs refresh) → fetch and rewrite, never leave the old one on disk
+            v = self.get_value(name)
+            write_private(dest, v + "\n")
+            mode = dest.stat().st_mode & 0o777
+            got = sha(read_value(dest))
+            if mode == 0o600 and got == self.digest(name):
+                return got
+        raise SecretError(f"{name} file read-back mismatch (mode={oct(mode)})")
 
     def refresh(self) -> dict[str, str]:
         """Rebuild local caches of all known secrets; -> {name: first 12 hex of sha256 | failed: reason}."""

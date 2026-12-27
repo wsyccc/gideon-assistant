@@ -1,0 +1,10 @@
+{
+  "host": "friday",
+  "volume_uuid": "00000000-0000-4000-8000-0000000000D1",
+  "alert_after": 2,
+  "retry_burst": 5,
+  "info_timeout_s": 15,
+  "mount_timeout_s": 40,
+  "probe_timeout_s": 10,
+  "probe_grace_s": 5
+}

@@ -57,3 +57,17 @@ Entry point: "Agent fallback" in `feishu-bot.md`. This page records six release 
   code blocks not following a credential label are not masked (review and investigation need the code). Cookie header labels may carry Markdown too (`**Cookie**:`, `**Cookie:**` followed by a code block).
 - English one-time codes (`_OTP_RE`): a code for one-time / verification / sign-in / login / security / 2FA …, or OTP, followed by is / colon / equals
   and a value containing digits is masked; a bare exit / status code is not.
+
+## An action that doesn't fit never ends in a dead-end reply
+
+Failure mode: on an alert thread Alex asks to whitelist it, routing picks an action that can't take the sentence, and `bot.py` answers a fixed "this step could not run…" with no way out.
+
+- The model picks an action not offered in the thread, or the branch can't take it (「修 / 做」 (fix / do) isn't a confirm word, the coordinator branch refuses): `bot.fallback_action` falls back —
+  a system thread asking for a plan (`bot.wants_sys_plan` = `is_plan_question` or "add to whitelist") with no plan waiting for 「做」 / queued → `propose`, otherwise → `dialogue`. Writes in dialogue still use the confirm card;
+  plans are still reviewed before waiting for 「做」. ⛔ No dead ends: `test_action_fallback.py` scans bot.py and node modules; every such sentence before model-blocked must offer a way out (what to reply to / say).
+- On alert threads, 「写到白名单 / 加白 / 以后别报 / 忽略这条」 (whitelist / stop reporting / ignore) (`sysbot.is_whitelist_request`: imperatives only; questions / negations / "did you remember" don't count) goes to `propose` even if the model chose dialogue / diagnose
+  (sys_fix / sys_do check their own confirm words first, then fall back to a plan as above; 「修一下 / 别再报错」 (fix it / stop erroring) = fix the root cause, not whitelisting);
+  answering and review both carry `sysbot.whitelist_hint` (security: edit `expected_listeners`, external ports into `local_inbound_service_ports`, back up first, then sync the patrol's running copy)
+  → after review a 「做」 → `handle_do` files the backlog item; with a plan already waiting / queued (including the model-unavailable degraded path) it isn't forced (⛔ never overwrite plans.json).
+- Falling back to dialogue, the prompt says "handling as X failed, nothing ran" (⛔ never "cancelled / confirmed"), and attached images aren't collected into the resale inbox.
+- stdout logs `selected actions <name>` per round; reroutes log `action X … falling back to Y`.

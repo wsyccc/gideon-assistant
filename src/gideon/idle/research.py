@@ -64,7 +64,7 @@ def identify(item: dict, images: list[str], *, runner=run_agent) -> dict:
         '"Marketplace 类别英文名", "confidence": 0到1, "queries": ["额外搜索词(英文,最多2条)"], "evidence": "你凭图/字看到了什么"}。'
         "看不清就如实写低 confidence,⛔ 不要编型号。")
     res = runner(AgentTask(name="idle-identify", prompt=S.hide_deal_pickup(prompt, ""), expect="json", required_keys=("model", "category"),
-                           images=tuple(images), timeout_sec=300, claude_model="sonnet", priority="background"))
+                           images=tuple(images), timeout_sec=300, priority="background"))
     if not res.ok or not isinstance(res.data, dict):
         raise ResearchError("model identification failed: " + res.summary())
     return res.data
@@ -95,7 +95,7 @@ def extract(ident: dict, pool: dict, *, runner=run_agent) -> list[dict]:
         '\n只输出 JSON:{"comps":[{"url":"必须是上面列出的URL原样","price":数字,"currency":"CAD|USD|CNY","sold":是否已成交,'
         '"official":是否品牌官网/正规零售商的新品现价,"same_model":是否确认同款}]}。没有就给空数组。⛔ 价格必须是文字里写的数,别估算。')
     res = runner(AgentTask(name="idle-comps", prompt=prompt, expect="json", required_keys=("comps",), timeout_sec=300,
-                           claude_model="sonnet", priority="background"))
+                           priority="background"))
     if not res.ok or not isinstance(res.data, dict) or not isinstance(res.data.get("comps"), list):
         raise ResearchError("reading comparables failed: " + res.summary())
     return [c for c in res.data["comps"] if isinstance(c, dict)]

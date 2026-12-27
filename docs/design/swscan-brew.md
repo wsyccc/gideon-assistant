@@ -21,10 +21,10 @@
 - Software registered in `[[global.tool]]` (gh etc.) is not auto-upgraded via brew; global rules apply. `node` / `node@N` / `pm2` are `handoff` (dev-harness upgrades them; no question to the owner, no command).
 - "Notify once" is recorded by fleet after a successful push (see swscan-global); the remote records nothing. The acting step (snapshot -> upgrade -> readback, formula version check) is in `swscan-brew-apply.md`.
 
-## Existing options considered
-Candidates: Homebrew `brew autoupdate` (community tap, MIT; a launchd job running `brew upgrade` for everything -- no major/minor split, no readback, no check for majors pulled in via deps), `brew upgrade --greedy` (same, no levels), Renovate / Dependabot (repo dependencies only). Maintenance: Homebrew is actively maintained; licenses BSD-2 / MIT; security: talks only to official Homebrew sources, no open ports, no credentials. Conclusion: build a thin layer over brew's own `outdated --json=v2` / `deps` / `upgrade` / `list --versions`, adding "same major only + dependency gate + in-use gate + readback + ask once + dev-harness handoff"; clone sync reuses this repo's `autosync.py` ff criteria (ff only on clean main), no extra launchd job.
+## Off-the-shelf evaluation
+Candidates: Homebrew `brew autoupdate` (community tap, MIT; a launchd job running `brew upgrade` for everything -- no major/minor split, no readback, no check for majors pulled in via deps), `brew upgrade --greedy` (same, no levels), Renovate / Dependabot (repo dependencies only). Maintenance: Homebrew is actively maintained; licenses BSD-2 / MIT; security: talks only to official Homebrew sources, no open ports, no credentials. Conclusion: build a thin layer over brew's own `outdated --json=v2` / `deps` / `upgrade` / `list --versions`, adding "same major only + dependency gate + in-use gate + readback + ask once + dev-harness handoff"; clone sync shares this repo's `autosync.py` ff criteria (ff only on clean main), no extra launchd job.
 
-## Sources of truth
+## Source of truth
 New brew versions = `brew outdated --json=v2` after `brew update`; installed versions = `brew list --versions`; clone caught up = remote `git rev-list --count HEAD..origin/main`. One `swscan-fleet` round daily on the server at 04:17.
 
 ## Derived facts
@@ -38,3 +38,6 @@ No LLM here; all decisions are code.
 - brew upgrade failure / readback mismatch: recorded as failed / unknown and pushed once; the same from->to is not auto-retried; a human runs `brew upgrade` after checking.
 - A package whose upgrade would interrupt something in use: add it to `[[brew.busy]]` (rc=1 = idle, rc=0 with output / other rc = in use); never auto-upgrade: `never_auto`.
 - Stuck clone (dirty / diverged): the push includes `ssh <host> 'cd <repo> && git status'`; after a human fixes it, the next round catches up and resets.
+
+## After dev-harness goes dormant
+brew `node` / `node@N` / `pm2` in `plan_brew`: while dev-harness is awake = `handoff`; once dormant (`devharnesscut.is_dormant(cfg, real=True)`, the rehearsal switch does not count) = `report` (reported, not auto-upgraded: a brew node switch touches the node under the pm2 daemon; auto-upgrade only goes through `[[global.tool]]`, see swscan-global.md).

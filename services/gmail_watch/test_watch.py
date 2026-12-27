@@ -252,7 +252,9 @@ def test_real_config_splits_school_and_course_lists():
     # Red if: the course providers in config/gmail_watch.toml are not in the course group, or school / Klasso not in the school group
     conf = W.load_conf()
     h = lambda a: {"from_addr": a, "from_name": "", "subject": ""}
-    for a in ("info@exampledance.example", "x@exampledance.example", "office@examplemusic.example", "teacher.jamie@example.org"):
+    # exampledance.example: a feedback mail came from admin@ on this domain, which was not on the list
+    for a in ("info@exampledancecentre.example", "x@exampledance-ca.example", "office@examplemusic.example", "teacher.jamie@example.org",
+              "admin@exampledance.example"):
         assert W.child_group_by_sender(h(a), conf) == "course", a
     for a in ("office@exampleschool.example", "x@exampleschool.example", "no-reply@klasso.example"):
         assert W.child_group_by_sender(h(a), conf) == "school", a
@@ -291,7 +293,7 @@ def test_replay_landing_dance_fall_break_reminder_one_push_in_course_group(tmp_p
                         state_path=p, today=TODAY, conf=real, klasso_state=lambda: {},
                         now=datetime(2026, 11, 1, 16, 0, tzinfo=timezone.utc))   # pin the clock: a real clock hitting the weekly-reminder window would add a push
     run()
-    raw = msg("<ldc-28309@classportal.example>", frm="noreply@classportal.example", subj="LDC | Fall Break Reminder",
+    raw = msg("<edc-28309@classportal.example>", frm="noreply@classportal.example", subj="EDC | Fall Break Reminder",
               text="Reminder: the studio is closed for Fall Break Nov 10-13th 2026.", date="Sun, 08 Nov 2026 16:51:51 +0000")
     e.conn.mails[28309] = raw.replace(b"From: Shop <", b"From: The Example Dance Centre <")
     assert run() == 0 and run() == 0
@@ -542,7 +544,7 @@ def test_non_school_mail_family_day_not_written(tmp_path):
     p = tmp_path / "s.json"
     _run_fam(e, fam, p)
     e.conn.mails[2] = msg("<2@x>", subj="Family Day sale", text="Family Day: Nov 25")
-    e.conn.mails[3] = msg("<3@x>", frm="info@exampledance.example", subj="LDC", text="Family Day: Nov 25")
+    e.conn.mails[3] = msg("<3@x>", frm="info@exampledance.example", subj="EDC", text="Family Day: Nov 25")
     _run_fam(e, fam, p)
     assert calls == [] and all("已加日历" not in b for _, b, *_ in e.pushes)
 

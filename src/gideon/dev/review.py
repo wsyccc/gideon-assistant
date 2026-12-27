@@ -11,7 +11,7 @@ unattended dispatch sessions).
   changes; otherwise "merge-base with origin/main .. HEAD" (all changes of the dispatch branch). The default start is
   `default_base` (the earliest of branch point / merge-base / each blocker's base). `--base` names another start (one no
   later than the base of a blocker's review clears that blocker). Calls `gideon.agents.runner.run_agent` (strong-model
-  review chain `REVIEW_CHAIN`, see the dev-review card; the record stores the model).
+  review chain `[dev_review]`, see the dev-review card; the record stores model / fallbacks).
   The verdict (`verdict` + `findings`) is saved to `.rules-gate/review/<digest>.json` (gitignored with `.rules-gate/`);
   the file name is a digest of `{path: mode:blob sha}` covered by this diff — same coverage and content (incl. file
   mode) means the same record, not recomputed; deleted files are keyed by the `mode:sha` of their content before
@@ -32,6 +32,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -49,7 +50,9 @@ _READ_ERRS = (ValueError, RuntimeError, OSError, LookupError, TypeError)   # DB 
 DEFER_MIN_ROUNDS = 3              # after this many re-review rounds a blocker may be handed to a registered follow-up item and released
 ANCESTOR_PROBE = 30               # `_unreviewable` probes this many ancestors before the tightest covering start
 MAX_DIFF_CHARS = 60_000          # max diff size fed to the model per review; beyond it, review fully in batches by file / hunk
-MAX_BATCHES = 6                  # max number of batches (cost control); more / a single line over the cap can't be split = truncated review (no coverage, no round)
+MAX_BATCHES = 6                  # default max number of batches (cost control); more / can't be split = truncated review (no coverage, no round); `--all-batches` reviews all
+OVERSIZE_BYTES = 100_000         # `--all-batches`: cap for an unsplittable single hunk sent as its own batch; with the prompt it must fit a single agy / claude command-line argument
+MANIFEST_MAX = 6_000             # cap (bytes) on the "files of all batches" list in each batch prompt: however many files, it must not blow up the prompt
 #: Kept about as short as the original wording: batch sizing (`split_batches`) reserves room for these markers.
 _EXTRA_HEAD = ("# Lines removed after the old blocker review (unseen in base..HEAD): "
                "is removing them safe")
@@ -84,12 +87,20 @@ class Verdict:
     backend: str = ""
     findings: list[dict] = field(default_factory=list)
     detail: str = ""
-    model: str = ""                # model that actually reviewed (per the tier table codex.review / claude.review)
+    model: str = ""                # model that actually reviewed (per the tier table codex.review / agy.review / claude.review)
+    fallbacks: list[str] = field(default_factory=list)   # earlier tiers that failed and why ("codex:unavailable(…)"), written to the output and record, ⛔ no silent fallback
+
+
+def fallback_notes(res) -> list[str]:
+    """Earlier tiers of this call that failed and why (`backend:status(detail)`); the successful and skipped ones are not listed."""
+    from ..agents.creds import scrub        # backend error bodies may carry keys / tokens: scrub before they reach records and notices
+    return [f"{a.backend}:{a.status}" + (f"({scrub(a.detail)[:160]})" if a.detail else "")
+            for a in (getattr(res, "attempts", None) or []) if a.status not in ("ok", "skipped")]
 
 
 def reviewer_model(backend: str) -> str:
     from ..agents.modeltiers import resolve
-    return resolve(backend, "review").model if backend in ("codex", "claude") else ""
+    return resolve(backend, "review").model if backend in ("codex", "agy", "claude") else ""
 
 
 # ---------------------------------------------------------------- git reads (real subprocess; commitgate / the CLI use
@@ -468,9 +479,11 @@ def save_record(root: Path, files: dict[str, str], v: Verdict, *, truncated: boo
     the model didn't see everything, so these files' current content can't be called reviewed, otherwise changes past the
     cut would wrongly pass commitgate (found by the adversarial review itself in a real run)."""
     p = record_path(root, files)
+    if truncated:                 # truncated reviews are stored separately: ⛔ never overwrite a full review of the same content (that would make the commit gate record debt again)
+        p = p.with_name(f"{p.stem}-truncated.json")
     p.parent.mkdir(parents=True, exist_ok=True)
     body = {"ts": time.time(), "backend": v.backend, "model": v.model, "verdict": v.detail, "findings": v.findings,
-           "files": files, "truncated": truncated}
+           "fallbacks": v.fallbacks, "files": files, "truncated": truncated}
     tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(body, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(p)
@@ -517,9 +530,10 @@ def staged_debt(root: Path) -> list[str]:
 
 # ---------------------------------------------------------------- run one adversarial review
 
-def run(root: Path, base: str = "", run_agent_fn=None) -> tuple[Verdict, Path | None]:
+def run(root: Path, base: str = "", run_agent_fn=None, all_batches: bool = False) -> tuple[Verdict, Path | None]:
     """Run one adversarial review of a diff. Staged changes -> review the index; otherwise base (default = merge-base with origin/main)..HEAD.
-    The verdict is saved (unless there are no code changes or all three tiers fail); truncated diffs / pure deletions don't count as covered (see `save_record`)."""
+    The verdict is saved (unless there are no code changes or all three tiers fail); truncated diffs / pure deletions don't count as covered (see `save_record`).
+    all_batches=True (`review --all-batches`): review everything with no batch limit (the way for large moves over `MAX_BATCHES`); other criteria unchanged."""
     if run_agent_fn is None:
         from ..agents.runner import run_agent as run_agent_fn
     raw_staged = _run_git(root, "diff", "--cached", "--raw", "-M", "--no-abbrev")
@@ -573,13 +587,20 @@ def run(root: Path, base: str = "", run_agent_fn=None) -> tuple[Verdict, Path | 
         code_diff = _run_git(root, "diff", f"{base}..HEAD", "--", *path_args) if path_args else "(no code changes in base..HEAD)"
     diff_out = code_diff + (f"\n\n{_EXTRA_HEAD}\n" + extra if extra else "")
     # over the cap: review fully in batches by file / hunk; only unsplittable (a single line over the cap / more than MAX_BATCHES batches) is truncated
-    batches = [diff_out] if len(diff_out) <= MAX_DIFF_CHARS else split_batches(code_diff, extra_parts)
+    batches = [diff_out] if len(diff_out) <= MAX_DIFF_CHARS else (
+        _split_all(code_diff, extra_parts) if all_batches else split_batches(code_diff, extra_parts))
     truncated = batches is None
+    over = ""                                    # what to do when truncated (goes into detail and run_note, visible in done / defer refusals too)
     if batches is None:
+        over = _over_hint(None if all_batches else _split_all(code_diff, extra_parts))
         batches = [diff_out[:MAX_DIFF_CHARS] + "\n...(truncated)"]
-    from ..agents.runner import REVIEW_CHAIN, AgentTask
+    from ..agents.enginepref import review_chain
+    from ..agents.modelprefs import Chain, override
+    from ..agents.runner import AgentTask
+    # code review order is fixed at codex → claude → agy (engine_prefs.toml [dev_review]); if the owner changed "code review" online, use that
+    chain = override("code_review") or Chain(review_chain(), fixed=True)
     raw_findings: list[dict] = []
-    verdicts, backends = [], []
+    verdicts, backends, fallbacks = [], [], []
     manifest = batch_manifest(batches) if len(batches) > 1 else ""
     for i, diff_text in enumerate(batches, 1):
         sc = scope if len(batches) == 1 else (
@@ -589,15 +610,17 @@ def run(root: Path, base: str = "", run_agent_fn=None) -> tuple[Verdict, Path | 
         task = AgentTask(name="dev-review", prompt=PROMPT.format(scope=sc, diff=diff_text), expect="json",
                          required_keys=("verdict", "findings"), tools="read", cwd=root,
                          tier="review")
-        res = run_agent_fn(task, chain=REVIEW_CHAIN)
+        res = run_agent_fn(task, chain=chain)
+        batch_notes = fallback_notes(res)
+        fallbacks += [x for x in batch_notes if x not in fallbacks]
         tag = "" if len(batches) == 1 else f" (batch {i}/{len(batches)}; any batch failing = the whole run doesn't count)"
         if not res.ok:
-            why = f"all three tiers failed to review{tag}: {res.summary()}"
-            return Verdict(False, detail=why + _mark_unreviewed(root, blobs, why)), None
+            why = f"all three tiers failed to review{tag}: {res.summary()}; reasons: {'; '.join(batch_notes + [x for x in fallbacks if x not in batch_notes])[:600]}"
+            return Verdict(False, detail=why + _mark_unreviewed(root, blobs, why), fallbacks=fallbacks), None
         data = res.data or {}
         bad = _bad_output(data)
         if bad:
-            return Verdict(False, detail=(bad + tag)[:300]), None
+            return Verdict(False, detail=(bad + tag)[:300], fallbacks=fallbacks), None
         raw_findings += data["findings"]
         verdicts.append(data["verdict"])
         backends.append(res.backend)
@@ -605,10 +628,11 @@ def run(root: Path, base: str = "", run_agent_fn=None) -> tuple[Verdict, Path | 
     detail = raw_verdict + (f" (fully reviewed in {len(batches)} batches)" if len(batches) > 1 else "")
     if truncated:
         detail += " (diff over the cap and truncated — these files don't count as reviewed yet; debt still recorded; no round"
-        detail += (": if old blockers are over the cap even from their own base, fully re-review the other blockers with `--base <a later start>` to count a round)"
-                   if snapshot and not staged_mode else ")")
+        detail += (": if old blockers are over the cap even from their own base, fully re-review the other blockers with `--base <a later start>` to count a round"
+                   if snapshot and not staged_mode else "")
+        detail += f"; {over})"
     uniq = list(dict.fromkeys(backends))
-    v = Verdict(True, backend="+".join(uniq), findings=raw_findings, detail=detail,
+    v = Verdict(True, backend="+".join(uniq), findings=raw_findings, detail=detail, fallbacks=fallbacks,
                 model="+".join(dict.fromkeys(m for b in uniq if (m := reviewer_model(b)))))
     path = save_record(root, blobs, v, truncated=truncated) if blobs else None
     # only non-staged, untruncated re-reviews clear old blockers, and only those covered (`covered`); staged / truncated only append
@@ -618,7 +642,7 @@ def run(root: Path, base: str = "", run_agent_fn=None) -> tuple[Verdict, Path | 
     cut = (f" (start isn't this segment's start: `bin/gideon-dev review --base {seg[:12]}` reviews only this segment)"
            if seg and _rev(root, base) != seg else "")     # after a rebase, old blockers pull the default start earlier and mix in others' commits
     run_note = ("staged review doesn't count (run review without --base after committing)" if staged_mode else
-                "diff over the cap, truncated, doesn't count" + cut if truncated else
+                "diff over the cap, truncated, doesn't count" + cut + "; " + over if truncated else
                 "HEAD changed during review, doesn't count (commit after reviewing)" if moved else
                 "deletions after old blockers unreadable, doesn't count" if not deletions_ok else whole_segment_problem(root, base))
     update_state(root, blobs, raw_findings, full=not staged_mode and not truncated and not moved and deletions_ok,
@@ -661,15 +685,20 @@ def batch_manifest(batches: list[str]) -> str:
         paths = list(dict.fromkeys(m[2] for m in re.finditer(r"(?m)^diff --git a/(\S+) b/(\S+)$", b)))
         paths += [p for p in dict.fromkeys(re.findall(r"(?m)^--- (\S+?) \(relative to [0-9a-f]{9}", b)) if p not in paths]
         out.append(f"batch {k} " + (", ".join(paths) or "(no file header: continuation of the previous batch)"))
-    return ";".join(out)
+    text = ";".join(out)
+    raw = text.encode()
+    if len(raw) <= MANIFEST_MAX:
+        return text
+    return raw[:MANIFEST_MAX].decode(errors="ignore") + "… (list too long, truncated; search the repo for the other end of cross-batch changes)"
 
 
-def _split_unit(text: str, limit: int) -> list[str] | None:
+def _split_unit(text: str, limit: int, oversize: int = 0) -> list[str] | None:
     """Split one file's diff (or one attachment) into chunks <= limit: whole hunks first; a single hunk over the limit is
     split by line (continuation chunks repeat the file header + hunk header + a continuation marker so the model knows
     which file and where). Line splitting is only allowed for pure-addition or pure-deletion hunks (e.g. a big new file):
     mixed additions and deletions are one replacement, and splitting would leave no batch seeing both sides (what replaced
-    a deleted check) -> unsplittable. One line plus headers over the limit / a mixed hunk over the limit = unsplittable -> None (fail closed: truncated review)."""
+    a deleted check) -> unsplittable. One line plus headers over the limit / a mixed hunk over the limit = unsplittable: if with
+    headers it is within `oversize` bytes it becomes a chunk of its own (only `--all-batches` passes it), otherwise -> None (fail closed: truncated review)."""
     if len(text) <= limit:
         return [text]
     lines = text.split("\n")
@@ -697,30 +726,59 @@ def _split_unit(text: str, limit: int) -> list[str] | None:
         if hsize + size(g) <= limit:
             cur = list(g)
             continue
-        hh = g[:1] if _HUNK.match(g[0]) else []          # a single hunk over the limit: split by line, continuation chunks repeat the hunk header
-        if {ln[:1] for ln in g[len(hh):]} >= {"-", "+"}:
-            return None                                   # mixed additions and deletions = one replacement; never split
-        part = list(g[:1])
-        if hsize + size(part) > limit:
-            return None
-        for ln in g[1:]:
-            if hsize + size(part) + len(ln) + 1 <= limit:
-                part.append(ln)
-                continue
-            if len(part) <= len(hh):
-                return None                               # not even one line fits after the hunk header
-            chunks.append(part)
-            part = hh + [ln]
-            if hsize + size(part) > limit:
+        parts = _split_lines(g, hsize, limit)
+        if parts is None:
+            whole = head + ([_CONT] if chunks else []) + g
+            if len("\n".join(whole).encode()) > oversize:
                 return None
-        cur = part
+            chunks.append(list(g))                        # the whole hunk as its own chunk: the model sees both sides of the replacement at once
+            continue
+        chunks += parts[:-1]
+        cur = parts[-1]
     if cur:
         chunks.append(cur)
     return ["\n".join(head + ([_CONT] if k else []) + c) for k, c in enumerate(chunks)]
 
 
+def _split_lines(g: list[str], hsize: int, limit: int) -> list[list[str]] | None:
+    """Split one over-limit hunk by line, continuation chunks repeating the hunk header; mixed additions and deletions (one replacement) / no line fitting after the hunk header → None."""
+    def size(xs: list[str]) -> int:
+        return sum(len(x) + 1 for x in xs)
+    hh = g[:1] if _HUNK.match(g[0]) else []
+    if {ln[:1] for ln in g[len(hh):]} >= {"-", "+"}:
+        return None                                       # ⛔ never split
+    part = list(g[:1])
+    if hsize + size(part) > limit:
+        return None
+    parts: list[list[str]] = []
+    for ln in g[1:]:
+        if hsize + size(part) + len(ln) + 1 <= limit:
+            part.append(ln)
+            continue
+        if len(part) <= len(hh):
+            return None
+        parts.append(part)
+        part = hh + [ln]
+        if hsize + size(part) > limit:
+            return None
+    return parts + [part]
+
+
+def _split_all(code_diff: str, extra_parts: list[str]) -> list[str] | None:
+    """The `--all-batches` split: no batch limit, an unsplittable single hunk ≤ `OVERSIZE_BYTES` becomes a batch of its own."""
+    return split_batches(code_diff, extra_parts, max_batches=sys.maxsize, oversize=OVERSIZE_BYTES)
+
+
+def _over_hint(full: list[str] | None) -> str:
+    """What to do when truncated; full = the `_split_all` result (pass None if already truncated with --all-batches)."""
+    if full is None:
+        return f"a single hunk over {OVERSIZE_BYTES} bytes cannot be split, even `--all-batches` cannot review everything"
+    return (f"do this: add `--all-batches` to `bin/gideon-dev review` (other arguments unchanged) to review all {len(full)} batches; only a successful run counts a round "
+            "(many batches take long: run in the background, don't commit while it reviews)")
+
+
 def split_batches(code_diff: str, extra_parts: list[str], limit: int | None = None,
-                  max_batches: int | None = None) -> list[str] | None:
+                  max_batches: int | None = None, oversize: int = 0) -> list[str] | None:
     """Batch an over-cap diff by file: each batch <= limit (default `MAX_DIFF_CHARS`); a file that fits goes whole into one
     batch, larger files split by hunk (single hunks over the limit by line); old-blocker attachments (pieces of
     `unseen_deletions`) follow, batched the same way, with an explanatory line in front of batches containing them.
@@ -732,12 +790,12 @@ def split_batches(code_diff: str, extra_parts: list[str], limit: int | None = No
     for f in re.split(r"(?m)^(?=diff --git )", code_diff):
         if not f.strip():
             continue
-        pieces = _split_unit(f.rstrip("\n"), limit)
+        pieces = _split_unit(f.rstrip("\n"), limit, oversize)
         if pieces is None:
             return None
         units += [(x, False) for x in pieces]
     for e in extra_parts:
-        pieces = _split_unit(e, limit - len(_EXTRA_HEAD) - 1)
+        pieces = _split_unit(e, limit - len(_EXTRA_HEAD) - 1, oversize - len(_EXTRA_HEAD.encode()) - 1)
         if pieces is None:
             return None
         units += [(x, True) for x in pieces]
@@ -993,6 +1051,11 @@ def _whole_reviewable(root: Path, a: str) -> bool:
     return total <= MAX_DIFF_CHARS or split_batches(text, extra) is not None
 
 
+def _other_debts(bl, title: str) -> list[str]:
+    """Debt is recorded per branch: ⛔ never merge into another branch's debt item."""
+    return [x.id for x in bl.items() if x.title.startswith(DEBT_TITLE_PREFIX) and x.title != title]
+
+
 def _record_low_debt(root: Path, low: list[dict]) -> None:
     """low severity -> a debt backlog item (existing mechanism: same title appends). Never blocks."""
     try:
@@ -1003,8 +1066,10 @@ def _record_low_debt(root: Path, low: list[dict]) -> None:
         bl = B.Backlog(root)
         ex = next((it for it in bl.items() if it.title == title and it.status in B.ACTIVE), None)
         if ex is None:
-            bl.add(title, kind="chore", priority="P3", expert="gideon-dev", notes=note,
-                   acceptance=["go through the low issues in notes: fix them or decide not to, then close"])
+            from ..coord import filing
+            filing.file(bl, title, kind="chore", priority="P3", expert="gideon-dev", notes=note,
+                        exclude=_other_debts(bl, title),
+                        acceptance=["go through the low issues in notes: fix them or decide not to, then close"])
         else:
             bl.transition(ex.id, "note", note)
     except Exception:  # noqa: BLE001 — failing to record debt doesn't affect the review verdict
@@ -1372,9 +1437,11 @@ def record_debt(root: Path, files: list[str], keys: dict[str, str] | None = None
         bl = B.Backlog(root)
         existing = next((it for it in bl.items() if it.title == title and it.status in B.ACTIVE), None)
         if existing is None:
-            it = bl.add(title, kind="chore", priority="P3", expert="gideon-dev", notes=note,
-                       acceptance=["the branch may already be merged and deleted: the content of each path@mode:sha in notes can be"
-                                   " recovered verbatim with `git cat-file -p <sha>`; close once reviewed (or reviewed again)"])
+            from ..coord import filing
+            it = filing.file(bl, title, kind="chore", priority="P3", expert="gideon-dev", notes=note,
+                             exclude=_other_debts(bl, title),
+                             acceptance=["the branch may already be merged and deleted: the content of each path@mode:sha in notes can be"
+                                         " recovered verbatim with `git cat-file -p <sha>`; close once reviewed (or reviewed again)"])
             return f"📝 review-debt item {it.id} recorded: {len(files)} files without adversarial review"
         bl.transition(existing.id, "note", note)
         return f"📝 review-debt item {existing.id}: appended {len(files)} unreviewed files"

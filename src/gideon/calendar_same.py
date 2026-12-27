@@ -19,6 +19,7 @@ Decided entirely in code (no model call); see the design note for the exact rule
   location only count if written there (values the model filled in never modify the calendar).
 - Never modifies school-calendar-synced entries (counted as existing, silent); a differing occurrence of a recurring series
   -> hold; updates carry require_single, so a series whose expanded instance lacks recurrence_id is refused by the capability.
+- Nothing that day → also look NEARBY_DAYS days either side (`moved_from`): the same event moved to another date → hold and report once, never add another.
 """
 from __future__ import annotations
 
@@ -26,9 +27,10 @@ import difflib
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 
+from . import calendar_reconcile as RC
 from .connectors import calendar_write as CW
 from .timeutil import home_tz
 
@@ -259,6 +261,7 @@ class Match:
     diffs: tuple[Diff, ...] = ()
     why: str = ""                        # why it was judged the same / why held (plain language, Chinese)
     strong: bool = False                 # judged the same event (a hold can be strong too: two candidates / recurring)
+    targets: dict = field(default_factory=dict)   # every target value this message asks for (`wanted`), whether or not it differs this time
 
 
 def _identity(w: Want, e: dict) -> tuple[int, str, bool]:
@@ -351,20 +354,30 @@ def notes_covered(new: str, old: str) -> bool:
     return not tn or len(tn & tokens(old)) >= 0.6 * len(tn)
 
 
+def wanted(w: Want, source_text: str | None = None) -> dict[str, str]:
+    """Target values this message asks for: {start / end / location / notes}. With source_text: time / location count only if written
+    there (model-filled times / places never modify the calendar)."""
+    said = {"start": w.start and (source_text is None or time_in_text(w.start, source_text)),
+            "end": w.end and (source_text is None or time_in_text(w.end, source_text)),
+            "location": w.location and (source_text is None or loc_in_text(w.location, source_text)),
+            "notes": w.notes}
+    return {k: getattr(w, k) for k, ok in said.items() if ok}
+
+
 def compare(w: Want, e: dict, source_text: str | None = None) -> tuple[Diff, ...]:
-    """Compare the new item with the existing one (same date): start / end time (timed events only), location, bring / do.
-    With source_text: time / location count only if written there (model-filled values never modify the calendar)."""
+    """Compare the new item with the existing one (same date): start / end time (timed events only), location, bring / do."""
     out: list[Diff] = []
+    t = wanted(w, source_text)
     if ev_hm(e):
-        if w.start and w.start != ev_hm(e) and (source_text is None or time_in_text(w.start, source_text)):
+        if "start" in t and w.start != ev_hm(e):
             out.append(Diff("start", ev_hm(e), w.start))
         old_end, start = ev_hm(e, "end"), (out[0].new if out else ev_hm(e))
-        if w.end and old_end and w.end != old_end and w.end > start and (source_text is None or time_in_text(w.end, source_text)):
+        if "end" in t and old_end and w.end != old_end and w.end > start:
             out.append(Diff("end", old_end, w.end))
     loc_old = str(e.get("location") or "")
-    if w.location and not same_place(w.location, loc_old) and (source_text is None or loc_in_text(w.location, source_text)):
+    if "location" in t and not same_place(w.location, loc_old):
         out.append(Diff("location", loc_old, w.location))
-    if w.notes and not notes_covered(w.notes, ev_notes(e)):
+    if "notes" in t and not notes_covered(w.notes, ev_notes(e)):
         out.append(Diff("notes", "", w.notes))
     return tuple(out)
 
@@ -398,7 +411,33 @@ def match(w: Want, events, source_text: str | None = None) -> Match:
         return Match("same", e, why=why, strong=True)
     if recurring(e):
         return Match("hold", e, diffs, why=f"是重复安排的某一次,这次说的不一样({diff_text(diffs)}),不自动改", strong=True)
-    return Match("update", e, diffs, why=why, strong=True)
+    return Match("update", e, diffs, why=why, strong=True, targets=wanted(w, source_text))
+
+
+NEARBY_DAYS = 6                          # search for the same event moved to another date; never 7: same name and place a week apart is a separately booked weekly class
+
+
+def _same_thing_elsewhere(w: Want, e: dict) -> bool:
+    """Is an entry on another day the same event: a UID this path created, or title + location both match. Recurring instances / school-calendar entries / school days don't count."""
+    uid = str(e.get("uid") or "")
+    if uid.startswith(SCHOOLDAY_PREFIX) or managed(e) or recurring(e):
+        return False
+    if w.uid and uid == w.uid:
+        return True
+    loc = str(e.get("location") or "")
+    return bool(w.location and loc and same_place(w.location, loc)
+                and title_like(w.title, str(e.get("summary") or ""), (place(w.location), place(loc))))
+
+
+def moved_from(w: Want, lookup) -> Match | None:
+    """Look NEARBY_DAYS days either side (nearest first) for the same event → hold (moved date; never add another or move it automatically). A day
+    that can't be read is skipped (`lookup_real` returns None right away for a while after a failure, so no day-by-day timeouts)."""
+    for off in sorted((x for x in range(-NEARBY_DAYS, NEARBY_DAYS + 1) if x), key=abs):
+        day = w.day + timedelta(days=off)
+        for e in lookup(day) or []:
+            if ev_day(e) == day.isoformat() and _same_thing_elsewhere(w, e):
+                return Match("hold", e, why="像是同一件改了日子", strong=True)
+    return None
 
 
 NOTES_APPEND_MAX = 600
@@ -408,18 +447,22 @@ REUSED_MARK = "已用于另一个请求"          # executor text when one reque
 def update_params(w: Want, m: Match) -> dict:
     """update -> calendar.update_event params for a one-off event (scope=series + require_single; a series is refused by the capability).
     The note gets notes_append "[updated per <source>] what changed" + new bring / do items, appended to the note as it is at
-    write time (never overwriting with an earlier read). request_id depends only on the target values (`update_rid`), not old
-    ones: if the outcome was unknown and someone edited the calendar since, a rerun hits the same id and the executor refuses."""
+    write time (never overwriting with an earlier read). request_id depends only on what this message wants (`update_rid`), not old
+    values: if the outcome was unknown and someone edited the calendar since, a rerun hits the same id and the executor refuses."""
     e, tz = m.event or {}, home_tz()
     p: dict = {"uid": e["uid"], "scope": "series", "require_single": True}
+    if e.get("start"):                                  # moved by someone between read and write → the capability refuses before writing
+        p["expect_start"] = str(e["start"])
     by = {d.field: d for d in m.diffs}
 
     def at(hm: str) -> str:
         return datetime.combine(w.day, time.fromisoformat(hm), tzinfo=tz).isoformat()
     if "start" in by:
         p["start"] = at(w.start)
-    if "end" in by:                                     # end not verified / unchanged: omit it; the capability keeps the current duration
-        p["end"] = at(w.end)                            # (never send the earlier-read end: if someone changed it, ETag cannot catch a stale value)
+    # When the start changes: send the end if it was verified in the text (even if unchanged, or the capability shifts it by the old duration);
+    # otherwise omit it and the duration at write time applies. The value is the one in this message, never the earlier-read end.
+    if "end" in by or ("start" in by and m.targets.get("end", "") > w.start):
+        p["end"] = at(w.end)
     if "location" in by:
         p["location"] = w.location[:200]
     what = ";".join(f"{LABEL[d.field]} {d.old or '(无)'} → {d.new}" if d.field != "notes" else "补了要带 / 要做" for d in m.diffs)
@@ -428,9 +471,13 @@ def update_params(w: Want, m: Match) -> dict:
 
 
 def update_rid(rid: str, w: Want, m: Match) -> str:
-    """request_id for updating an existing event: this message (rid) + which event + target values; never the old values
-    (a changed old value is still the same update)."""
-    target = {d.field: d.new for d in m.diffs}
+    """request_id for updating an existing event: this message (rid) + which event + all target values it asks for (`Match.targets`); not which of them
+    differ this time, and never old values (replaying the message after the user restored one item still hits the same id). Bring / do is
+    model-summarized wording, so only "present or not" is recorded; location counts only as the normalized place name (case / punctuation /
+    trailing address drift): a rerun with slightly different wording must not mint a new id and write again.
+    Receipts from the old algorithm (current differences) need no compatibility: `ensure` had no production caller when it changed."""
+    loc = re.split(f"[{_COMMA}]", m.targets.get("location", ""), maxsplit=1)[0]
+    target = {**m.targets, "notes": bool(m.targets.get("notes")), "location": _norm(loc)}
     return f"{rid}-upd-{_key((m.event or {}).get('uid'), json.dumps(target, sort_keys=True, ensure_ascii=False))[:10]}"
 
 
@@ -463,35 +510,86 @@ def ensure(w: Want, create: dict, *, lookup, execute, rid: str, today: date | No
     Unreadable -> create directly (create_event has its own title duplicate guard); duplicate refusal on the same day =
     exists, silent; on another day / day unclear = unsure, report once; any other failure -> say why (never ask the user to
     "confirm whether to add"). Updates and creates go through the executor with a request_id; read-back lives in the
-    capability. `today` is kept for compatibility and unused."""
-    evs = lookup(w.day)
-    m = match(w, evs, source_text) if evs is not None else Match("none")
+    capability. `today` is kept for compatibility and unused.
+    Which step runs = the calendar reconcile subgraph (`calendar_reconcile`); this only defines what each step does."""
+    return RC.run(EnsureJob(w, create, lookup=lookup, execute=execute, rid=rid, source_text=source_text)).out
+
+
+class EnsureJob(RC.Job):
+    """Job for the calendar reconcile subgraph: each method is what one graph step does."""
+    def __init__(self, w: Want, create: dict, *, lookup, execute, rid: str, source_text: str | None):
+        self.w, self.create, self.lookup, self.execute = w, create, lookup, execute
+        self.rid, self.source_text = rid, source_text
+        self.evs, self.m, self.out, self.done = None, Match("none"), None, None
+
+    def source(self) -> str:
+        """That day's family calendar: unreadable = partial (never modify an existing entry, only create)."""
+        self.evs = self.lookup(self.w.day)
+        return RC.FULL if self.evs is not None else RC.PARTIAL
+
+    def current(self) -> None:
+        if self.evs is not None:
+            self.m = match(self.w, self.evs, self.source_text)
+            if self.m.kind == "none":
+                self.m = moved_from(self.w, self.lookup) or self.m
+
+    def plan(self) -> list:
+        w, m = self.w, self.m
+        e = m.event or {}
+        if m.kind == "same":
+            self.out = Outcome("same", "", _key(w.day, e.get("uid"), "same"), e)
+        elif m.kind == "hold":
+            line = f"日历:家庭出行日历 {ev_day(e) or w.day.isoformat()} 已有「{e.get('summary') or ''}」{when(e)},{m.why},没动"
+            if ev_day(e) != w.day.isoformat():                      # moved date: say which day this message means and that nothing was added
+                line += f"也没另建(这次说的「{w.title}」是 {w.day.isoformat()},要挪日子请在日历里改)"
+            self.out = Outcome("hold", line, _key(w.day, e.get("uid"), "hold"), e)
+        elif m.kind == "update":
+            return [RC.Step("update", apply=self._update)]
+        else:
+            return [RC.Step("create", apply=self._create)]
+        return []
+
+    def _update(self, step) -> None:
+        self.done = self.execute("calendar.update_event", update_params(self.w, self.m), update_rid(self.rid, self.w, self.m))
+
+    def _create(self, step) -> None:
+        self.done = self.execute("calendar.create_event", self.create, self.rid)
+
+    def readback(self) -> None:
+        """The write capability reads back itself; here (status, message) becomes what to say."""
+        st, msg = self.done
+        if self.m.kind == "update":
+            self.out = _updated(self.w, self.m, st, msg)
+        else:
+            self.out = _created(self.w, st, msg, self.rid, self.source_text, day_read=self.evs is not None)
+
+
+def _updated(w: Want, m: Match, st: str, msg: str) -> Outcome:
+    """update_event result → Outcome."""
     e = m.event or {}
-    if m.kind == "same":
-        return Outcome("same", "", _key(w.day, e.get("uid"), "same"), e)
-    if m.kind == "hold":
-        line = f"日历:家庭出行日历 {w.day.isoformat()} 已有「{e.get('summary') or ''}」{when(e)},{m.why},没动"
-        return Outcome("hold", line, _key(w.day, e.get("uid"), "hold"), e)
-    if m.kind == "update":
-        p = update_params(w, m)
-        st, msg = execute("calendar.update_event", p, update_rid(rid, w, m))
-        name = f"「{e.get('summary') or ''}」{w.day.isoformat()}"
-        loud = any(d.field in SUBSTANTIVE for d in m.diffs)
-        k = _key(w.day, e.get("uid"), "update", *(f"{d.field}={d.new}" for d in m.diffs))
-        if st == "succeeded":
-            return Outcome("updated", f"日历:已按{w.source or '新消息'}更新 {name}:{diff_text(m.diffs)}" if loud else "", k, e)
-        if st == "dry-run":
-            return Outcome("dry-run", f"(dry-run 未改)日历 {name}:{diff_text(m.diffs)}", k, e)
-        if st == "unknown":
-            return Outcome("update_unknown", f"日历:更新 {name} 结果不明(⛔ 不重跑,去日历看一眼):{diff_text(m.diffs)}", k, e)
-        if st == "rejected" and REUSED_MARK in str(msg or ""):         # same message, same change already tried once (unknown outcome / calendar changed since)
-            return Outcome("hold", f"日历:{name} 之前按这封信改过 / 试过一次,现在日历又不一样了({diff_text(m.diffs)}),⛔ 不再改,没动",
-                           _key(w.day, e.get("uid"), "hold"), e)
-        if CW.SINGLE_ONLY_MARK in str(msg or ""):                     # recurring series whose instance lacked recurrence_id: refused by the capability, unchanged
-            return Outcome("hold", f"日历:家庭出行日历 {name} 是重复安排,这次说的不一样({diff_text(m.diffs)}),不自动改,没动",
-                           _key(w.day, e.get("uid"), "hold"), e)
-        return Outcome("update_failed", f"日历:{name} 和这次说的不一样({diff_text(m.diffs)}),没改成:{_first_line(msg)}", k, e)
-    st, msg = execute("calendar.create_event", create, rid)
+    name = f"「{e.get('summary') or ''}」{w.day.isoformat()}"
+    loud = any(d.field in SUBSTANTIVE for d in m.diffs)
+    k = _key(w.day, e.get("uid"), "update", *(f"{d.field}={d.new}" for d in m.diffs))
+    if st == "succeeded":
+        return Outcome("updated", f"日历:已按{w.source or '新消息'}更新 {name}:{diff_text(m.diffs)}" if loud else "", k, e)
+    if st == "dry-run":
+        return Outcome("dry-run", f"(dry-run 未改)日历 {name}:{diff_text(m.diffs)}", k, e)
+    if st == "unknown":
+        return Outcome("update_unknown", f"日历:更新 {name} 结果不明(⛔ 不重跑,去日历看一眼):{diff_text(m.diffs)}", k, e)
+    if st == "rejected" and REUSED_MARK in str(msg or ""):         # same message, same change already tried once (unknown outcome / calendar changed since)
+        return Outcome("hold", f"日历:{name} 之前按这封信改过 / 试过一次,现在日历又不一样了({diff_text(m.diffs)}),⛔ 不再改,没动",
+                       _key(w.day, e.get("uid"), "hold"), e)
+    if CW.MOVED_MARK in str(msg or ""):                            # moved by someone after the read: refused by the capability before writing, unchanged
+        return Outcome("hold", f"日历:{name} 刚被人挪过,这次说的不一样({diff_text(m.diffs)})也没改,没动",
+                       _key(w.day, e.get("uid"), "hold"), e)
+    if CW.SINGLE_ONLY_MARK in str(msg or ""):                     # recurring series whose instance lacked recurrence_id: refused by the capability, unchanged
+        return Outcome("hold", f"日历:家庭出行日历 {name} 是重复安排,这次说的不一样({diff_text(m.diffs)}),不自动改,没动",
+                       _key(w.day, e.get("uid"), "hold"), e)
+    return Outcome("update_failed", f"日历:{name} 和这次说的不一样({diff_text(m.diffs)}),没改成:{_first_line(msg)}", k, e)
+
+
+def _created(w: Want, st: str, msg: str, rid: str, source_text: str | None, *, day_read: bool) -> Outcome:
+    """create_event result → Outcome."""
     if st == "succeeded":
         return Outcome("created", f"日历:已写入家庭出行日历 —— {_brief(w)}", _key(w.day, rid, "created"))
     if st == "dry-run":
@@ -500,22 +598,31 @@ def ensure(w: Want, create: dict, *, lookup, execute, rid: str, today: date | No
         return Outcome("create_unknown", f"日历:写入结果不明(⛔ 不重写,去日历看一眼):{_brief(w)}", _key(w.day, rid, "unknown"))
     dups = CW.parse_duplicate_refusal(msg)
     if dups is not None:
-        here = [d for d in dups if w.day.isoformat() in d["days"]]
-        if here:                                                     # a similar entry exists that day = already on the calendar, silent
-            h0, at_hm = here[0], local_hm(here[0].get("at"))
-            ev = {"uid": h0["uid"], "summary": h0["title"]}
-            if w.start and at_hm and at_hm != w.start and (source_text is None or time_in_text(w.start, source_text)):
-                return Outcome("hold", f"日历:家庭出行日历 {w.day.isoformat()} 已有「{h0['title']}」{at_hm},这次说的是 {w.start},"
-                                       f"日历没读到细节,没改", _key(w.day, h0["uid"], "hold"), ev)
-            return Outcome("exists", "", _key(w.day, h0["uid"], "same"), ev)
-        if not dups:                                                 # refusal text truncated, day unknown: do not guess, report once
-            return Outcome("hold", f"日历:家庭出行日历这几天已有近似「{w.title}」的安排(看不出是哪天),拿不准是不是同一件,没动",
-                           _key(w.day, rid, "hold"))
-        d0 = dups[0]
-        return Outcome("hold", f"日历:家庭出行日历 {d0['days'][0]} 已有近似的「{d0['title']}」(这次说的「{w.title}」是 "
-                               f"{w.day.isoformat()}),拿不准是不是同一件改了日子,没动",
-                       _key(w.day, d0["uid"], "hold"), {"uid": d0["uid"], "summary": d0["title"]})
+        return _refused_duplicate(w, dups, rid, source_text, day_read=day_read)
     return Outcome("create_failed", f"日历:没写进家庭出行日历({_first_line(msg)}):{_brief(w)}", _key(w.day, rid, "failed"))
+
+
+def _refused_duplicate(w: Want, dups: list[dict], rid: str, source_text: str | None, *, day_read: bool) -> Outcome:
+    """Duplicate refusal: hit on that day = exists; only other days / day unclear = unsure, report once.
+    day_read = that day was read this round with no same event: the refusal (maybe a replayed old receipt) is not proof it exists, report once."""
+    here = [d for d in dups if w.day.isoformat() in d["days"]]
+    if here and day_read:
+        return Outcome("hold", f"日历:{w.day.isoformat()} 没读到同一件,但写前查重说已有近似的「{here[0]['title']}」"
+                               f"(可能是早先那次的旧结果),没建:{_brief(w)}", _key(w.day, rid, "stale-dup"))
+    if here:                                                     # a similar entry exists that day = already on the calendar, silent
+        h0, at_hm = here[0], local_hm(here[0].get("at"))
+        ev = {"uid": h0["uid"], "summary": h0["title"]}
+        if w.start and at_hm and at_hm != w.start and (source_text is None or time_in_text(w.start, source_text)):
+            return Outcome("hold", f"日历:家庭出行日历 {w.day.isoformat()} 已有「{h0['title']}」{at_hm},这次说的是 {w.start},"
+                                   f"日历没读到细节,没改", _key(w.day, h0["uid"], "hold"), ev)
+        return Outcome("exists", "", _key(w.day, h0["uid"], "same"), ev)
+    if not dups:                                                 # refusal text truncated, day unknown: do not guess, report once
+        return Outcome("hold", f"日历:家庭出行日历这几天已有近似「{w.title}」的安排(看不出是哪天),拿不准是不是同一件,没动",
+                       _key(w.day, rid, "hold"))
+    d0 = dups[0]
+    return Outcome("hold", f"日历:家庭出行日历 {d0['days'][0]} 已有近似的「{d0['title']}」(这次说的「{w.title}」是 "
+                           f"{w.day.isoformat()}),拿不准是不是同一件改了日子,没动",
+                   _key(w.day, d0["uid"], "hold"), {"uid": d0["uid"], "summary": d0["title"]})
 
 
 # ---------------------------------------------------------------- suggestion-only path (klasso-watch / exs-watch): drop what is already on the calendar

@@ -1,9 +1,7 @@
 # Gmail reply: gmail.send_reply
 
-Requirement: Elsa tells Alex about an important mail in Chinese → he states his intent in the thread ("agree to this
-time, draft me a reply") → Elsa drafts an English reply for him to review → it is sent only after he answers "do it"
-/ presses "✅ confirm". ⛔ Never sent without confirmation, never automatically, never in bulk. Code:
-`src/gideon/connectors/gmail.py`.
+Alex says in the notification thread "agree to this time, reply for me". Elsa's first reply shows the English draft and a confirm card; it is sent
+only after Alex clicks 「✅ 确认」 (confirm). Code: `src/gideon/connectors/gmail.py`.
 
 ## Flow
 
@@ -17,7 +15,7 @@ time, draft me a reply") → Elsa drafts an English reply for him to review → 
    `subject` / `in_reply_to` are not truncated either and are shown verbatim as `plain_text`, not rendered as
    Markdown (`cardconfirm.FULL_ARGS` / `VERBATIM_ARGS`; other capabilities' args remain lark_md truncated at 120
    chars). To revise, Alex just says it again; the new proposal replaces the old one.
-3. Alex replies with a confirm word / presses the button → executor `gmail.send_reply`; request_id derives from the
+3. Alex presses the confirm button → executor `gmail.send_reply`; request_id derives from the
    source message + args (`bot.request_id_for`).
 4. Handler:
    - **Alex only**: `ctx.actor != "alex"` → failed (Sam saying "do it" does not send).
@@ -57,7 +55,7 @@ time, draft me a reply") → Elsa drafts an English reply for him to review → 
 | Not Alex / bad args / password unreadable / IMAP unreachable or login rejected / original not found / recipient not in thread | failed (not sent) | yes |
 | SMTP unreachable / login failed / recipient or sender refused (`SMTPRecipientsRefused` / `SMTPSenderRefused`) | failed (not sent) | yes |
 | Disconnect during delivery, DATA rejected, other exceptions | unknown | ⛔ no; check Sent first |
-| Handed off but not readable in Sent / recipient mismatch | unknown | ⛔ no |
+| Handed off but not landed in Sent / password error on read-back (backoff and re-read for 1h) / recipient mismatch | unknown | ⛔ no |
 
 Replaying the same request_id → the executor returns the previous receipt (running is recorded before the side
 effect, so a crash replay only says "in progress", ⛔ never resends); if the receipt DB is lost entirely, the pre-send

@@ -41,6 +41,7 @@ from feishu_bot import sysagent as SA
 from feishu_bot import sysbot
 from feishu_bot.evcheck import Checker
 from gideon.config import REPO_ROOT
+from gideon.dev import backlogdedup as DD
 
 OWNER = "alex"
 FILE = "elsa_inv.json"
@@ -58,7 +59,17 @@ _FILE_REQUEST = re.compile(r"(?:^|[，,。；;]|然后|并(?:且)?)\s*(?:请|帮
                            r"(?:写|建|开|记|排|提)(?:一?[个条]|到|进)?\s*(?:排期|bug ?单)"
                            r"(?:吧|就行)?\s*[。！!]*\s*$", re.I)
 _REPORTED_SPEECH = re.compile(r"转述|引用|复述|(?:说|提到|建议|告诉|叫|让|要求)(?:我|你|我们)?\s*(?:先|去|要|应该|得|查|写|建)")
-_CONDITIONAL_FILE = re.compile(r"如果|假如|倘若|(?:等|我|Alex).{0,20}(?:点头|同意|确认|批准)", re.I)
+_CONDITIONAL_FILE = re.compile(
+    r"如果|假如|倘若|(?:等|我|Alex).{0,20}(?:点头|同意|确认|批准)"
+    # build only if the investigation result meets the condition: code cannot judge whether it holds, so never auto-build
+    r"|要是|若|万一|只要|除非|的话|如需|视情况|看情况|(?:看|视|根据)结果"
+    r"|(?:如|倘)有?必要|必要(?:时|的话|的时候)|(?:有没有|是否(?:有)?|有无)必要|有必要(?=[，,]\s*再)"   # 「非常有必要」 is not a condition
+    r"|(?:确认|确定|查实|证实)(?:了)?(?:是|为|确实|有|属于)"
+    # wait until the owner has looked first
+    r"|(?:等|让)(?:我|Alex)(?:先)?(?:看|审|过|确认|决定|想|回|说|拍板|批|点|定)|给(?:我|Alex)(?:看过|看完|过目)"
+    r"|(?:我|Alex)(?:先)?(?:看看|看过|看完|看了|过目|审过|审完|决定)(?:了)?(?:之?后|以后|[，,]?\s*(?:再|才))"   # 「我看过日志了」 does not count
+    # "only when…", "when a problem is found, file it"
+    r"|(?:仅|只)(?:在|当)|(?<![超小及同临暂])时候?\s*[，,]\s*(?:请|帮我|请你)?\s*(?:再)?\s*(?:写|建|开|记|排|提)", re.I)
 
 
 def authorizes_backlog(text: str) -> bool:
@@ -296,7 +307,7 @@ def candidates(bl, ctx: dict, root: str, now: datetime | None = None) -> list:
     act, done = [], []
     for it in bl.items():
         title, hay = it.title.lower(), f"{it.title} {it.notes or ''}".lower()
-        mine = tag in (it.notes or "")
+        mine = tag in DD.history(it)          # this thread may be a note merged in by dedup
         if not mine and not (keys and any(k in hay for k in keys)):
             continue
         rank = 0 if mine else 1 if sid and sid in title else 2 if any(k in title for k in keys) else 3
@@ -360,109 +371,12 @@ def _queue(ex, iid: str, rid, settle, kind: str, sender: str) -> tuple[str, str]
 
 def file_backlog(ans: SA.Answer, *, root: str, question: str, ctx: dict, cands, ex, kind: str, sender: str,
                  shared: Path, lookup=None) -> tuple[str, str]:
-    """-> (item id, plain-language sentence). No fix needed and no item for the same issue -> ("", "").
-    Already filed / noted in this thread -> return that id (no duplicate); last queueing failed -> re-queue now; an item
-    filed by this thread is done / dropped and needs fixing again = recurrence -> new generation.
-    Request id = thread root + generation + step + failure count: failed retries with a new id, unknown keeps the old id
-    (the executor only replays, never re-runs).
-    lookup(id) -> full item: when the item to re-queue is not among candidates (quota / content changed), read it by id to
-    judge risk; unreadable -> do not re-queue."""
-    rec = dict(_rec(shared).get(root) or {})
-    tries = {k: int(v) for k, v in (rec.get("tries") or {}).items()}
-    gen = int(rec.get("gen", 0))
-    by_id = {it.id: it for it in cands}
-
-    def key(op: str, target: str = "") -> str:
-        return f"{gen}:{op}:{target}"
-
-    def rid(op: str, target: str = "") -> str:
-        return _rid(root, op, f"{target}#{gen}#{tries.get(key(op, target), 0)}")
-
-    def settle(op: str, target: str, out) -> None:
-        if out.status in RETRYABLE:
-            tries[key(op, target)] = tries.get(key(op, target), 0) + 1
-
-    def save(**kw) -> None:
-        with sysbot.txn(shared, FILE) as d:
-            d[root] = {**{k: v for k, v in rec.items() if k not in ("tries", "gen")}, **kw, "tries": tries, "gen": gen}
-
-    from gideon.coord import ops
-    notes = _notes(ans, root, question, ctx)
-    title = sysbot.short(str(ans.extra.get("backlog_title") or ans.conclusion), 140)
-    acc = str(ans.extra.get("acceptance") or "") or "Identify and fix the root cause with a regression test; verify on the host where it actually runs that the issue is gone"
-
-    def risk(it=None) -> str:
-        """Risk words before queueing: this run's title + acceptance + full notes (scan all of it: long context can push risk
-        words in fix_note past the first 600 chars), plus the linked old item's title / acceptance / notes -- checking only
-        the old item would miss authorization / spending requirements added this time."""
-        old_txt = [it.title, *getattr(it, "acceptance", ()), it.notes or ""] if it is not None else []
-        return ops.risky_text(" ".join([title, acc, notes, *old_txt]))
-
-    if rec.get("status") == "unknown" and not rec.get("id"):   # last add was unknown with no id: never resubmit same id with new params (executor rejects), never suggest retrying
-        return "", "这个话题上次提交排期的结果不明(没读回单号),我不重复提交,在排期里看一眼有没有建上"
-    if rec.get("id"):
-        old = by_id.get(rec["id"])
-        if not (ans.action == "fix" and old is not None and old.status in ("done", "dropped") and rec.get("op") == "add"):
-            if rec.get("queue") in RETRYABLE:                    # filed last time but queueing failed: re-queue only if a fix is still needed
-                head = f"这个话题之前已经{rec.get('said') or '记过排期'}"
-                if ans.action != "fix":
-                    return rec["id"], head + ",这次判不用修,没交派活器"
-                if old is None:
-                    try:
-                        old = lookup(rec["id"]) if lookup else None
-                    except Exception:                    # cannot read the old item -> cannot judge risk -> do not queue
-                        old = None
-                    if old is None:
-                        return rec["id"], head + ",但这次读不到原排期全文、判不了风险,没交派活器,再说一次我补上"
-                if r := risk(old):                      # do not record risky: stay failed and re-judge next time with that run's conclusion + old item
-                    return rec["id"], head + f"(涉及「{r}」,要你先授权,没交派活器)"
-                q, qs = _queue(ex, rec["id"], rid, settle, kind, sender)
-                save(queue=q)
-                return rec["id"], head + qs
-            if rec.get("status") == "unknown":                  # last submit not read back: neither claim it was filed nor resubmit with a new id
-                return rec["id"], f"这个话题上次提交到 {rec['id']} 的结果不明(没读回),我不重复提交"
-            return rec["id"], f"这个话题之前已经{rec.get('said') or '记过排期'},不重复建"
-        gen, rec = gen + 1, {"prev": rec["id"]}                 # item filed by this thread is done but needs fixing again = recurrence: new generation
-    mine = next((it for it in cands if f"{TAG} {root}" in (it.notes or "") and it.id != rec.get("prev")), None)
-    target = mine or by_id.get(str(ans.extra.get("existing") or "").strip()) or by_id.get(rec.get("prev") or "")
-    queued, q = "", ""
-    if target is not None and not (ans.action == "fix" and target.status in ("done", "dropped")):
-        op = "note"
-        out, res = _run(ex, "backlog.note", {"id": target.id, "text": notes[:1800]}, kind, sender, rid(op, target.id))
-        settle(op, target.id, out)
-        iid, said = target.id, f"备注到已有排期 {target.id}({STATUS_CN.get(target.status, '在排队')})"
-        # thread filed an item (marker in notes) but the thread record was not saved (process died after add): re-queue,
-        # never add again (new params under the same request id would be rejected by the executor)
-        if out.status == "succeeded" and target is mine and ans.action == "fix" and target.status == "open":
-            if r := risk(target):
-                q, queued = "risky", f"(涉及「{r}」,要你先授权,没交派活器)"
-            else:
-                q, queued = _queue(ex, target.id, rid, settle, kind, sender)
-    elif ans.action == "fix":
-        op = "add"
-        if target is not None:          # same issue's item is done but needs fixing again = recurrence: file new, point to it in notes
-            notes += f"\nRelated done backlog item: {target.id} (fixed the same class of issue; recurred / incomplete fix)"
-        risky = risk()
-        out, res = _run(ex, "backlog.add", {"title": title, "kind": "bug", "priority": "P1", "expert": str(ctx.get("expert") or "gideon-dev"),
-                                            "acceptance": acc, "notes": notes[:3000], "auto": not risky},
-                        kind, sender, rid(op))
-        settle(op, "", out)
-        iid, said = str(res.get("id") or ""), ""
-        if out.status == "succeeded" and iid:
-            said = f"建了排期 {iid}"
-            if risky:
-                q, queued = "risky", f"(涉及「{risky}」,要你先授权,没交派活器)"
-            else:
-                q, queued = _queue(ex, iid, rid, settle, kind, sender)
-    else:
-        return "", ""
-    if out.status == "unknown":
-        said = f"提交了排期但读回没对上(结果不明),我不重复提交{(',单号可能是 ' + iid) if iid else ''}"
-    elif out.status != "succeeded" or not iid:
-        save()                                                  # record the failure count: next attempt uses a new request id
-        return "", f"这次没记进排期({out.status}{':' + sysbot.short(out.message, 80) if out.message else ''}),再说一次「写排期」我重试"
-    save(id=iid, status=out.status, said=said, op=op, queue=q)
-    return iid, said + queued
+    """-> (item id, plain-language sentence). No fix needed and no item for the same issue -> ("", ""). Runs graph `elsa-file` (`elsaflow`).
+    Already filed / noted in this thread -> return that id (no duplicate); last queueing failed -> re-queue now; an item filed by this thread is
+    done / dropped and needs fixing again = recurrence -> new generation.
+    lookup(id) -> full item: when the item to re-queue is not among candidates (quota / content changed), read it by id to judge risk; unreadable -> do not re-queue."""
+    from feishu_bot import elsaflow       # the nodes import this module back, ⛔ not at module top (circular import)
+    return elsaflow.file(elsaflow.Case(ans, root, question, ctx, cands, ex, kind, sender, shared, lookup))
 
 
 _EV_RE = re.compile(r"^(.*?)「(.*)」:(.*)$", re.S)
@@ -591,38 +505,13 @@ def qwen_tier(prompt: str, chk: Checker, run, reads, read_fn, logs=()) -> tuple[
 def handle(ctx: dict, question: str, *, root: str, thread_text: str, reg, read_fn, ex, kind: str, sender: str, bl, shared: Path,
            run=None, investigate=None, root_dirs: tuple[str, ...] | None = None, services=None, now: datetime | None = None,
            home: Path | None = None, ack=None, cancelled=None, allow_backlog=True) -> str | None:
-    """Investigate + file, -> reply to the owner (three sections + detail). All tiers fail -> `honest` (no filing).
+    """Investigate + file, -> reply to the owner (three sections + detail). Runs graph `elsa-investigate` (`elsaflow`). All tiers fail -> `honest` (no filing).
     Cloud-tier answer without source-log evidence -> reply, but never file / note. cancelled() true (a new message
     arrived in the thread mid-investigation) -> None, no backlog writes at all."""
     from gideon.agents.runner import run_agent
-    run = run or run_agent
-    if ack:                              # cloud tiers may take minutes: acknowledge first
-        ack()
-    src = sources(ctx, services=services, home=home)
-    base_dirs = root_dirs if root_dirs is not None else SA.roots(ctx, home=home)
-    dirs, deny = SA.secret_files(base_dirs)
-    cands = candidates(bl, ctx, root, now)
-    mat, used = material(src, ctx, dirs, deny)
-    chk = SA.checker(ctx, dirs, deny)
-    prompt = QWEN_PROMPT.format(ctx=sysbot.ctx_block(ctx)[:6000], thread=thread_text[:6000], question=question[:600],
-                                material=mat, cands=cands_text(cands))
-    logs = [p for p in src.logs if readable(p, dirs, deny)]     # only require readable source logs (unreadable / secret-blocked ones are not required)
-    ans, why = qwen_tier(prompt, chk, run, src.reads, read_fn, logs)
-    if ans is None:
-        ctx_text = (sysbot.ctx_block(ctx) + f"\n\n【预选来源】\n{src.text()}\n\n【已有的相关排期】\n{cands_text(cands)}" + EXTRA_RULE)
-        tried = f"\n【前一档(本地模型,只看了系统预读的 {len(used)} 份材料)不合格】{why[:1800]}\n"
-        ans = (investigate or SA.investigate)(ctx, ctx_text, thread_text, question, reg=reg, read_fn=read_fn, root_dirs=base_dirs,
-                                              tried=tried, persona=PERSONA, extra_keys=EXTRA_KEYS)
-    if cancelled and cancelled():
-        return None
-    if ans is None:
-        return honest(used, cands)
-    if not allow_backlog:
-        return render(SA.Answer(**{**ans.__dict__, "action": "none"}), "只读调查完成，没有登记排期。",
-                      refs(ans.evidence, home))
-    if not has_log_evidence(ans.evidence, logs):
-        said = "证据里没有这条通知来源日志的原句,先不建排期,再说一次「研究一下根因」我重查"
-        return render(SA.Answer(**{**ans.__dict__, "action": "none"}), said, refs(ans.evidence, home))
-    _, said = file_backlog(ans, root=root, question=question, ctx=ctx, cands=cands, ex=ex, kind=kind, sender=sender, shared=shared,
-                           lookup=lambda i: next((it for it in bl.items() if it.id == i), None))
-    return render(ans, said, refs(ans.evidence, home))
+
+    from feishu_bot import elsaflow
+    return elsaflow.inquire(elsaflow.Inquiry(
+        ctx, question, root, thread_text, reg, read_fn, ex, kind, sender, bl, shared, run=run or run_agent,
+        investigate=investigate or SA.investigate, root_dirs=root_dirs, services=services, now=now, home=home, ack=ack,
+        cancelled=cancelled, allow_backlog=allow_backlog))

@@ -41,9 +41,9 @@ sudo -n -l | grep -F '(root) NOPASSWD: /usr/bin/apt-get install --only-upgrade -
   password; sudo's default env_reset blocks APT_CONFIG injection; the candidate comes from a root-only, signed repo list. `apt-get update` is
   not whitelisted (apt-daily refreshes daily).
 - Residual surface (reviewed and accepted with option B): any process running as the user can run this command directly, bypassing
-  Gideon's severity check / simulation; apt dependency resolution may install / upgrade / remove other packages (gh has no dependencies today);
-  the repo may refresh between simulation and the real run. Tightening (wrapper script / version-pinned shape) is backlog; changing the
-  authorization surface is a new security change needing approval and reinstall.
+  Gideon's severity check / simulation; apt dependency resolution may install / upgrade / remove other packages (gh now has `Depends: git`, read back);
+  the repo may refresh between simulation and the real run. A tightening proposal awaits the owner's decision: `docs/design/host-upgrade-apt-tighten.md`;
+  changing the authorization surface is a new security change needing another reinstall.
 - Gideon side: auto only within the same major (`_check_major`); before upgrading, `apt-get -s` simulates (no root) and sudo is skipped if
   anything besides this package would be installed / upgraded / removed / configured (Conf: other packages pending configuration would run
   their maintainer scripts as root) or the version != candidate; with the file present, `_granted` still has to confirm the entry is active
@@ -51,7 +51,7 @@ sudo -n -l | grep -F '(root) NOPASSWD: /usr/bin/apt-get install --only-upgrade -
   tasks can finish the same day and close with a receipt.
 - dpkg triggers (gh upgrades run `Processing triggers for man-db`) run as root and are not listed by `apt-get -s`: they are part of the command;
   the receipt lists them as `triggers`, not unplanned.
-- Pitfall: the needrestart apt hook may restart services using upgraded libraries; gh has no library dependencies, but evaluate before adding
+- Pitfall: the needrestart apt hook may restart services using upgraded libraries; gh itself is not a library and is unaffected, but evaluate before adding
   other packages (especially libraries / docker.io).
 
 ## Option A (not adopted, kept for reference)

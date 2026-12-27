@@ -59,4 +59,19 @@ hunks may be split -- mixed hunks are one replacement and splitting would hide c
 line. Each batch prompt states "batch i/n" and lists all batch files (`batch_manifest`), asking the model to check cross-batch interfaces.
 Findings are merged into one complete review **only if every batch is valid** (any concerns = concerns); any batch failing / invalid = the
 whole run failed (not saved, nothing cleared, no round counted). Only unsplittable content or more than `MAX_BATCHES` (6) batches is
-truncated. The `_unreviewable` exemption is judged by `_whole_reviewable` (code diff + attachments can't be fully reviewed even in batches).
+truncated. The `_unreviewable` exemption is judged by `_whole_reviewable` (code diff + attachments can't be fully reviewed even in the default number of batches).
+
+### Items beyond the batch cap: `review --all-batches`
+
+When the whole diff exceeds 6 batches (large moves), the default still truncates (cost control); the truncation notice and
+`run_note` (done / defer refusal text) give the way: add `--all-batches` to review everything, one model call per batch. The
+other rules are unchanged (any batch failing voids the whole run; HEAD moving during the review clears and counts nothing).
+An unsplittable single hunk (a large rewrite) becomes a batch of its own under this switch, up to `OVERSIZE_BYTES` (100000
+bytes: the prompt must fit a single command-line argument of agy / claude); larger is still truncated, and the notice says so.
+The file list attached per batch is capped at `MANIFEST_MAX` (bytes). Truncated review records are saved separately
+(`*-truncated.json`) and do not overwrite a complete review. The exemption is still judged with the default batch count: it
+only affects round counting, does not clear blockers, and `--all-batches` changes no default behaviour. Many batches take
+long; run it in the background.
+
+Debt is recorded per branch: for both unreviewed and low items, the single filing entry ⛔ never merges them into another
+branch's debt item (`backlog-dedup.md`).

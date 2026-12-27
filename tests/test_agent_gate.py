@@ -9,7 +9,7 @@ Exceptions only via ALLOW: file -> (reason, backlog id). New code using a model 
 
 A second check (design decision: Gideon's features must not depend on a sibling harness's tooling): runtime code
 referencing that harness's account tools (`codex_auto` / `account-failover` / `account-token` / `claude-token-pull`), the
-`.oauth-token` it pulls, or its repo path (`acme_auto`) -> red. Comments, docstrings, .md and test files don't count; exceptions only via ALLOW_DEV_HARNESS.
+`.oauth-token` it pulls, or its repo path (`dev_harness`) -> red. Comments, docstrings, .md and test files don't count; exceptions only via ALLOW_DEV_HARNESS.
 """
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ SHELL_RE = re.compile(r"^\s*(?:exec\s+)?(?:\"?\$\{?(?:CLAUDE_BIN|CODEX\w*)\}?\"?
 ALLOW = {
     "src/gideon/agents/runner.py": ("the single entry point itself", ""),
     "src/gideon/gateway/llm.py": ("Qwen's OpenAI-compatible client, used only by runner / the gateway", ""),
+    "src/gideon/gateway/plainclient.py": ("client for any OpenAI-compatible model server, used only by the gateway's LLM client", ""),
     "src/gideon/dev/relay.py": ("resumes **dev sessions** with `claude --resume` after rate limits; not using a model for a task", ""),
     "src/gideon/dev/dispatch.py": ("starts `claude -p --agent gideon-dev` **dev sessions** at the repo root (must load the expert definition and rules write gate hooks), "
                                    "not using a model for a task; same as relay", "bl-edd849bc"),
@@ -37,6 +38,12 @@ ALLOW = {
                               "not using a model for a task; same as dispatch / relay", "bl-8d7bf516"),
     "src/gideon/dev/codexdev.py": ("codex engine of dispatch / relay: starts `codex exec` **dev sessions** in a worktree (through all gates in .codex/hooks.json"
                                    "), not using a model for a task; accounts / cooldowns reuse runner tier 2's source of truth; same as dispatch / relay", "bl-6806f897"),
+    "src/gideon/dev/agydev.py": ("agy engine of dispatch / relay / ask: starts `agy --agent <expert> -p` **dev / expert sessions** (through all gates in .agents/hooks.json"
+                                 "), not using a model for a task; slots come from the account pool's agy slots (same as runner's agy tier); same as codexdev", "bl-e7e4d67e"),
+    "src/gideon/agents/agy.py": ("runner's agy tier (read-only consult backend), part of runner itself", "bl-800ee4de"),
+    "src/gideon/agents/claude.py": ("runner's Claude tier, part of runner itself", ""),
+    "src/gideon/agents/codex.py": ("runner's Codex tier, part of runner itself", ""),
+    "src/gideon/agents/openai_api.py": ("runner's openai_api tier (calls the Responses API directly on gifted credit), part of runner itself", "bl-70623a93"),
     "src/gideon/connectors/feishu.py": ("Feishu IM API paths collide with the model API regex; not a model call; model turns go through gateway.agent", "bl-e8ec9010"),
     "services/feishu_bot/test_bot.py": ("tests asserting Feishu IM API paths; not a model call", "bl-e8ec9010"),
 }
@@ -82,6 +89,10 @@ def python_spawns(path: Path) -> list[str]:
                 exe = _exe_of(node)
                 if exe:
                     hits.append(f"line {node.lineno}: spawns {exe}")
+            # looking an agent executable up by name: which("agy", …) / shutil.which("claude")
+            if fname == "which" and node.args and isinstance(node.args[0], ast.Constant) \
+                    and isinstance(node.args[0].value, str) and node.args[0].value in AGENT_EXES:
+                hits.append(f"line {node.lineno}: looks up agent executable {node.args[0].value}")
         # building argv first and handing it to another function: [claude_bin, "-p", …] / ["codex_auto", …]
         if isinstance(node, ast.List) and len(node.elts) >= 2 and _is_agent_ref(node.elts[0]):
             hits.append(f"line {node.lineno}: builds an agent command line")
@@ -94,8 +105,13 @@ def python_spawns(path: Path) -> list[str]:
 
 #: the sibling harness's account tools / the token file it pulls / its repo path (appearing in runtime code = a runtime dependency on that harness)
 DEV_HARNESS_RE = re.compile(r"codex_auto|CODEX_AUTO|account[-_]failover|ACCOUNT_FAILOVER|account-token|claude-token-pull"
-                       r"|\.oauth-token|acme_auto")
-ALLOW_DEV_HARNESS: dict[str, tuple[str, str]] = {}
+                       r"|\.oauth-token|\bdev_harness\b")
+ALLOW_DEV_HARNESS: dict[str, tuple[str, str]] = {
+    # probes of the dev-harness cut-over: they must know the dev-harness directory name to judge "gone = stop following"; nothing inside is read, written or run
+    "src/gideon/devharnesscut.py": ("only uses the directory name to judge whether a path lies inside dev-harness (swscan handoff entry / drills)", "bl-7634eed1"),
+    # orphan judgement in the global Claude checks: keeps the original directory-name exemption, compares path segments only, never reads or calls dev-harness
+    "src/gideon/node/claude_checks/lib/orphanjob.py": ("only uses the directory name to mark the team-repo exemption; remove after retirement", "bl-eada8ae4"),
+}
 
 
 def _docstring_nodes(tree) -> set[int]:
@@ -223,11 +239,11 @@ def test_dev_harness_allowlist_is_real_and_justified():
 def test_dev_harness_detector_catches_samples(tmp_path):
     p = tmp_path / "x.py"
     p.write_text('"""mentioning codex_auto in a docstring does not count."""\nimport shutil\n# account-failover in a comment does not count\n'
-                 'exe = shutil.which("codex_auto")\nP = "/home/k/acme_auto/bin/x"\n'
+                 'exe = shutil.which("codex_auto")\nP = "/home/k/dev_harness/bin/x"\n'
                  'tok = (home / ".claude_all" / ".oauth-token")\nACCOUNT_FAILOVER_BIN = 1\n')
     assert {h.split(":")[0] for h in dev_harness_refs(p)} == {"line 4", "line 5", "line 6", "line 7"}
     q = tmp_path / "y.sh"
-    q.write_text("#!/bin/bash\n# codex_auto in a comment does not count\n~/acme_auto/bin/account-failover switch\n")
+    q.write_text("#!/bin/bash\n# codex_auto in a comment does not count\n~/dev_harness/bin/account-failover switch\n")
     assert [h.split(":")[0] for h in dev_harness_refs(q)] == ["line 3"]
 
 
@@ -237,10 +253,16 @@ def test_detector_catches_samples(tmp_path):
                  'CLAUDE = shutil.which("claude")\nsubprocess.run([CLAUDE, "-p", "x"])\n'
                  '# subprocess.run(["claude"]) in a comment does not count\nname = "claude"\n')
     lines = {h.split(":")[0] for h in python_spawns(p)}
-    assert lines == {"line 2", "line 4"}                            # the comment (line 5) and the plain string (line 6) don't count
+    assert lines == {"line 2", "line 3", "line 4"}                  # comment (line 5) and plain string (line 6) don't count; line 3 looks claude up by name
     q = tmp_path / "y.py"
     q.write_text('X = "/Users/rusty/.local/bin/claude_alex"\ncmd = [self.claude_bin, "-p", "x"]\n')
     assert {h.split(":")[0] for h in python_spawns(q)} == {"line 1", "line 2"}
+    # agy bypass guard: looking agy up by name then spawning it under a variable name that does not look like an agent; [agy_bin, …] counts too
+    a = tmp_path / "a.py"
+    a.write_text('import shutil, subprocess\nexe = shutil.which("agy")\nsubprocess.run([exe, "-p", "x"])\n'
+                 'argv = [self.agy_bin, "--agent", "gideon-dev", "-p", "x"]\nsubprocess.run(["agy", "-p", "x"])\n'
+                 'which("claude", "CLAUDE_BIN")\nwhich("python3", "PY")\n')
+    assert {h.split(":")[0] for h in python_spawns(a)} == {"line 2", "line 4", "line 5", "line 6"}
     assert SHELL_RE.search('#!/bin/bash\n"$CLAUDE_BIN" -p hi\n') and SHELL_RE.search("codex_auto --cwd x\n")
     assert not SHELL_RE.search("echo claude config\n")
 

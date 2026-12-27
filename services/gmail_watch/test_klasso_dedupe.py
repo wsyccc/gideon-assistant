@@ -20,7 +20,7 @@ from services.gmail_watch.test_watch import Env, msg
 KLASSO_FROM = "do-not-reply@notifications.klasso.example"
 MAIL_DATE = "Sat, 7 Nov 2026 20:30:18 +0000"                # Date header in the captured shape
 T_MAIL = datetime(2026, 11, 7, 20, 30, 18, tzinfo=timezone.utc).timestamp()
-CONV = "conv.01M219BGJY65BH2G2M87PT4HB4"                  # conversation id from the mail link
+CONV = "conv.01EXAMPLECONVERSATION00001"                  # conversation id from the mail link
 SENT_K2 = f"sent:{CONV}|person.00000000-0000-4000-8000-000000000002|2026-11-07T20:30:15.637000+00:00"   # same shape as a real seen.json entry
 SENT_OLD = f"sent:{CONV}|person.00000000-0000-4000-8000-000000000002|2026-11-05T23:07:19.949000+00:00"  # same conversation, two days earlier
 BODY = 'Klasso (https://app.klasso.example) "Claire Morgan: Hello K2 Families, Our November newsletter is..." ' \
@@ -720,7 +720,7 @@ def test_deferred_fallback_push_keeps_original_mail():
 K_MID = "<0101000000000000-00000000-0000-4000-8000-000000000000-000000@us-west-2.amazonses.com>"   # Message-ID in the captured shape
 K_DATE = "Tue, 8 Dec 2026 15:17:45 +0000"
 K_T = datetime(2026, 12, 8, 15, 17, 45, tzinfo=timezone.utc).timestamp()
-K_CONV = "conv.01M62568RSJXDCXTR786F4AGFX"
+K_CONV = "conv.01EXAMPLECONVERSATION00005"
 K_TEACHER = "person.00000000-0000-4000-8000-000000000006"
 K_CREATED = "2026-12-08T15:17:42.681000+00:00"                    # createDate of the sent: record in seen.json
 K_BODY = ('(https://app.klasso.example) "Emma Clark: Dear K Families, Thank you so much for the lo..." "Dear K Families, Thank you so much '

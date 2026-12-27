@@ -59,9 +59,9 @@ when done. Dedupe, per-status texts, measured sources and follow-ups (model cura
 
 ## Feishu bot wiring (feishu-bot card)
 
-`bot._handle` passes `deals_question` to `agent.handle`; when Qwen is unavailable `deals_down` answers by querying the
+`Turn.ask` passes `deals_question` to `agent.handle`; when Qwen is unavailable `deals_down` answers by querying the
 store in code. Wiring details (plain-language rewrite / code drill-down / incidental store queries) in
-`deals-kb-gate.md`.
+`deals-kb-gate.md`; when the check fails: `deals-kb-gate-echo.md`.
 
 ## Split out (later work)
 

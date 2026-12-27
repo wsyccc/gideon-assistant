@@ -1,0 +1,70 @@
+# PostgreSQL only for Gideon tests — runs on LAN host 10.0.1.4 (Ubuntu4, alex@10.0.1.4).
+#
+# Purpose: each lane of the full Gideon test run creates its own temp database, pool backup restore checks create one; dropped afterwards, nothing here is worth keeping.
+# Not dev-harness's devharness-pglane (leave that one alone); this container only shares the same image layer with it.
+# Design doc docs/design/test-pg.md; ops entry services/test_pg/ops.py (up / roles / passwd / distribute / cleanup / status / diff).
+#
+# Location: `~/services/gideon-testpg/` on 1.4; this file, conf/pg_hba.conf and bin/cleanup.sh there match the repo byte for byte (checked by `ops.py diff`).
+# Passwords: never in the repo. The postgres superuser password is only in .env in that directory on 1.4 (chmod 600, container init only; TCP is rejected, socket uses trust);
+#       the two business roles' passwords are only in ~/.pgpass on "the machine that uses them" (written by ops.py passwd / distribute); 1.4 stores only scram hashes.
+#
+# Why these values:
+#   · Same image digest as devharness-pglane (PostgreSQL 17.11 bookworm, glibc / en_US.utf8, same major and collation as the NAS's 17.12);
+#     already local on 1.4, no pull. Excluded from watchtower: without label-enable, 1.4's watchtower would restart all containers at night by default.
+#   · 1.4 has only 4 cores and 2.9GB, about 1.8GB free, and also hosts mongo / redis / reverse proxy etc.: hard container limit 640m (same swap value = no swap),
+#     shared_buffers 96MB; max_connections=60 ≥ 12 test databases + 1 restore check database × ~4 connections each (roles also limited, see ops.py ROLES_SQL);
+#     work_mem 4MB and maintenance_work_mem 32MB stop a single sort / index build from eating it all. Measured memory: see the doc.
+#   · fsync / full_page_writes off: all databases are disposable, after a crash just rebuild the cluster (unlike devharness-pglane keeping fsync: its databases span a round,
+#     these are dropped after testing, buying much faster create / migrate on 1.4's spinning disk; if it won't start after a crash, `ops.py up --reset`, see the doc).
+#   · Bound only to LAN address 10.0.1.4 (not 0.0.0.0); the router forwards only 80/443/5010/8443, so this port is not public; pg_hba.conf further admits only friday / server / mac.
+#   · restart: unless-stopped + docker.service enabled on 1.4 ⇒ starts on boot.
+name: gideon-testpg
+services:
+  pg:
+    image: pgvector/pgvector:0.8.6-pg17-bookworm@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f
+    container_name: gideon-testpg
+    restart: unless-stopped
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?ops.py up generates it in .env in this directory (chmod 600)}
+    command:
+      - postgres
+      - -c
+      - hba_file=/etc/gideon/pg_hba.conf
+      - -c
+      - shared_buffers=96MB
+      - -c
+      - max_connections=60
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - effective_cache_size=256MB
+      - -c
+      - wal_buffers=4MB
+      - -c
+      - synchronous_commit=off
+      - -c
+      - fsync=off
+      - -c
+      - full_page_writes=off
+      - -c
+      - autovacuum_max_workers=2
+    ports:
+      - "10.0.1.4:5442:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # mount the directory, not a single file: a single-file bind mount pins the inode, so after tar / an editor replaces the file the container still sees the old one (allow-list edits have no effect)
+      - ./conf:/etc/gideon:ro
+    mem_limit: 640m
+    memswap_limit: 640m
+    shm_size: 128m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "/var/run/postgresql"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  pgdata:

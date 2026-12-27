@@ -27,16 +27,16 @@ another thread, but that fact never reached cross-thread memory.
   picking one.
 - Subject aliases live in `config/school_cache.toml [subject_alias]`; a new specialist class is one config line, no code.
 
-## Off-the-shelf options
+## Off-the-shelf evaluation
 Candidates: ① an off-the-shelf RAG / vector QA (retrieval-only answers; can't read text in images, infer weekdays or
 closures); ② let the model read all announcements each time (slow, expensive, not reviewable); ③ open-source
 calendar / timetable apps (manual entry by parents, don't consume announcements).
 This design: a small in-repo module reusing the school_content cache + imgtext + day_status + convo_fact, plus one
 routine table; the model only extracts and transcribes, everything else is code. Maintenance: no new service; license:
-no new dependency; security: content stays at home (extraction prefers the runner's local Qwen). Decision: build it —
+no new dependency; security: content stays at home (extraction prefers the runner's local Qwen). Conclusion: build it —
 weekday + calendar inference and "family confirmation wins" must be deterministic code.
 
-## Sources of truth and monitoring
+## Source of truth and monitoring
 Truth = Klasso / EXS announcements and the family's own words; the routine table is a copy with evidence pointing back.
 klasso-watch rescans every 15 minutes, refreshing url / content; routine rows don't expire, but new family confirmations
 win, and after an announcement revision (new hash, new caption) harvest re-extracts from the new source and marks
@@ -74,3 +74,4 @@ Registered specialist classes such as library / PE skip this (a calendar line li
 class); explicit EXS / school mentions ("EXS swimming") skip it too — an extracurricular swim class must never stand in
 for a school class. Motivating failure: a question about skating class was answered "no school on weekends, ask the
 family". See `course-find.md`.
+Read-only family-member tier (`family-readonly.md`): `school.routine` only reads the existing routine table, ⛔ no on-the-spot extraction or writes.

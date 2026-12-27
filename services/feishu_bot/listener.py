@@ -7,6 +7,7 @@ The SDK ws connection reconnects on its own; if the process dies pm2 restarts it
 """
 from __future__ import annotations
 
+import importlib
 import json
 import sys
 import threading
@@ -24,6 +25,7 @@ def event_to_dict(data) -> dict:
     m, s = data.event.message, data.event.sender
     return {"message_id": m.message_id, "chat_type": m.chat_type, "chat_id": getattr(m, "chat_id", "") or "", "msg_type": m.message_type,
             "text": _text(m.message_type, m.content), "images": _images(m.message_type, m.content, m.message_id),
+            "files": _files(m.message_type, m.content, m.message_id),
             "thread_id": getattr(m, "thread_id", "") or "",
             "root_id": getattr(m, "root_id", "") or "", "parent_id": getattr(m, "parent_id", "") or "", "sender": (s.sender_id.open_id if s and s.sender_id else ""),
             "union_id": (getattr(s.sender_id, "union_id", "") or "") if s and s.sender_id else "",
@@ -113,17 +115,33 @@ def claim_card(act: dict, burst, claim, put=None):
     """Confirmation cards: if this topic still has buffered / in-process messages (incl. startup replay) -> do not claim yet, reply with a toast.
     Cards are claimed on the callback thread, outside the topic barrier; clicking an old card before a just-sent edit is processed would run the old action. Judged by the card's value.key (topic),
     so other busy topics do not block; check, claim and job enqueue (put) are atomic under the Burst lock -- later same-topic messages must never be enqueued ahead of a claimed card.
-    The one-click kill (mcpgw) and idle cards bypass this. claim() -> (resp, job); -> (resp, job not yet enqueued)."""
+    The one-click kill (mcpgw), idle cards, shared decision cards (ownerdecide), MCP confirm cards (mcpconfirm) and course decision cards (courseclash / coursechg / courseundo)
+    bypass this. claim() -> (resp, job); -> (resp, job not yet enqueued)."""
+    from feishu_bot import clashwire as CW
     v = act.get("value") or {}
-    if v.get("mcpgw") or v.get("idle"):
+    topics = (v.get("key"), v.get("okey")) if v.get("okey") else v.get("key") or None
+    if (v.get("mcpgw") or v.get("idle") or v.get("caldiff") or v.get("ownerdecide") or v.get("mcpconfirm")
+            or any(v.get(k) for k in CW.KEYS)):
         return claim()
+    if v.get("mailpick") or v.get("topicask"):      # topic decision cards use the same queueing (it reads the decision store in the job)
+        # queued behind unprocessed messages of this topic, but claim outside the Burst lock: it reads the decision store and a slow connection ⛔ must not block message intake
+        wait = ({"toast": {"type": "info", "content": CARD_WAIT_TOAST}}, None)
+        ok, _ = burst.when_idle(v.get("key") or None, lambda: None)
+        if not ok:
+            return wait
+        resp, job = claim()
+        if job is None or put is None:
+            return resp, job
+        # new words arrived in the topic during the DB read: let them be processed first (the job has claimed nothing, safe to drop); if idle, enqueue inside the lock, later ones queue behind
+        ok, _ = burst.when_idle(v.get("key") or None, lambda: put(job))
+        return (resp, None) if ok else wait
     def claim_and_put():
         resp, job = claim()
         if job is not None and put is not None and not getattr(job, "urgent", False):
             put(job)
             return resp, None
         return resp, job
-    ok, out = burst.when_idle(v.get("key") or None, claim_and_put)
+    ok, out = burst.when_idle(topics, claim_and_put)
     return out if ok else ({"toast": {"type": "info", "content": CARD_WAIT_TOAST}}, None)
 
 
@@ -172,6 +190,18 @@ def _images(msg_type: str, content: str, message_id: str) -> list[dict]:
         keys = [str(e["image_key"]) for row in _post_rows(content) for e in row
                 if isinstance(e, dict) and e.get("tag") == "img" and e.get("image_key")]
     return [{"mid": message_id, "key": k} for k in keys]
+
+
+def _files(msg_type: str, content: str, message_id: str) -> list[dict]:
+    """File message → [{mid, key, name}] (used as attachments when sending mail)."""
+    if msg_type != "file":
+        return []
+    try:
+        body = json.loads(content or "{}")
+        key, name = str(body.get("file_key") or ""), str(body.get("file_name") or "")
+    except (ValueError, AttributeError):
+        return []
+    return [{"mid": message_id, "key": key, "name": name}] if key else []
 
 
 LLM_BUDGET_S = 600.0     # Wait up to 10 min for Qwen (a tool-using turn measured 34 s; the 90 s default was too tight)
@@ -231,6 +261,9 @@ def replay_orphans(bot_id: str, fs, submit_ev, *, now=None) -> int:
     t = (now or time.time)()
     n, cache = 0, {}
     for m in D.orphaned_marks("feishu-bot", bot=bot_id):
+        if m.get("kind") == "caldiff":               # in-flight markers of mail calendar confirm cards belong to recover_caldiff; ⛔ do not refetch as a Feishu message id
+            Path(m["file"]).unlink(missing_ok=True)
+            continue
         mid = str(m.get("key") or "")
         item, state = None, "skip"
         try:
@@ -314,6 +347,7 @@ def item_to_event(m: dict) -> dict | None:
     content = (m.get("body") or {}).get("content") or "{}"
     return {"message_id": m.get("message_id", ""), "chat_type": m.get("chat_type") or "", "chat_id": m.get("chat_id", "") or "",
             "msg_type": msg_type, "text": _text(msg_type, content), "images": _images(msg_type, content, m.get("message_id", "")),
+            "files": _files(msg_type, content, m.get("message_id", "")),
             "thread_id": m.get("thread_id", "") or "",
             "root_id": m.get("root_id", "") or "", "parent_id": m.get("parent_id", "") or "",
             "sender": s.get("id", ""), "union_id": "",
@@ -348,6 +382,7 @@ def card_event_to_dict(data) -> dict:
     op, ctx, a = e.operator, e.context, e.action
     return {"sender": (op.open_id if op else "") or "", "union_id": (op.union_id if op else "") or "",
             "message_id": (ctx.open_message_id if ctx else "") or "", "value": dict((a.value if a else None) or {}),
+            "chat_id": (getattr(ctx, "open_chat_id", "") if ctx else "") or "",      # course-group cards accept only the registered group
             "event_id": str(getattr(getattr(data, "header", None), "event_id", "") or ""),   # Dedup repeated deliveries
             "event_ms": _int(getattr(getattr(data, "header", None), "create_time", 0))}      # Actual click time (ms)
 
@@ -357,6 +392,7 @@ def run_bot(bot_id: str) -> int:
     import lark_oapi as lark
     from feishu_bot import bot as B
     from feishu_bot import fixsession as FS
+    importlib.import_module("feishu_bot.turnflow")      # compile the graph at process start (compiling after a code swap would read mismatched source)
     from gideon import notifycat
     from gideon.config import registry
     from gideon.connectors.feishu import APP_ID, Feishu, load_secret
@@ -374,20 +410,16 @@ def run_bot(bot_id: str) -> int:
     pool = ThreadPoolExecutor(max_workers=1)
     box: dict = {}
 
-    def work(ev: dict) -> None:
+    def process(ev: dict, bot_fs, executor) -> str:
+        """Hand a batch of events to the bot (shared by both modes): keep the inflight marker while processing (autosync waits on it before swapping code), clear after."""
         mark = None
         try:
             mark = mark_event(ev, bot_id)
         except Exception:  # Marker failure does not affect handling
             pass
         try:
-            if "ex" not in box:
-                box["ex"] = _make_executor(reg)
-            tag = B.handle_event(ev, fs=fs, reg=reg, executor=box["ex"], llm_factory=make_llm,
-                                 state=st, bot_id=bot_id, shared=base, fixer=FS.fix if bot_id == "system" else None)
-            print(f"feishu-bot[{bot_id}]: {ev['message_id']} → {tag}", flush=True)
-        except Exception as e:  # noqa: BLE001
-            print(f"feishu-bot[{bot_id}]: {ev.get('message_id')} handling error {type(e).__name__}", flush=True)
+            return B.handle_event(ev, fs=bot_fs, reg=reg, executor=executor, llm_factory=make_llm,
+                                  state=st, bot_id=bot_id, shared=base, fixer=FS.fix if bot_id == "system" else None)
         finally:
             if mark is not None:
                 mark.unlink(missing_ok=True)
@@ -395,6 +427,17 @@ def run_bot(bot_id: str) -> int:
             if not (c and c()):      # An interrupted batch is folded into the new one, which inherits the markers; each merged message is cleared only after processing
                 for m in ev.get("merged_ids") or [ev.get("message_id", "")]:
                     _clear_pending_mark(bot_id, m)
+
+    def get_ex():                # only called on the worker thread; in single-thread mode the Store belongs to it
+        if "ex" not in box:
+            box["ex"] = _make_executor(reg)
+        return box["ex"]
+
+    def work(ev: dict) -> None:
+        try:
+            print(f"feishu-bot[{bot_id}]: {ev['message_id']} → {process(ev, fs, get_ex())}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"feishu-bot[{bot_id}]: {ev.get('message_id')} handling error {type(e).__name__}", flush=True)
 
     def submit(key: str, merged: dict) -> None:
         def run():
@@ -405,12 +448,27 @@ def run_bot(bot_id: str) -> int:
         pool.submit(run)
 
     from feishu_bot.burst import Burst
-    from feishu_bot.bot import thread_key
-    burst = Burst(submit)
+    from feishu_bot.bot import mark_seen, thread_key
+    from feishu_bot.queued import open_queue
+    # Message queue (only for bots listed in config/msgq.toml): different topics run in parallel, each worker builds its own executor
+    mq = open_queue(bot_id, fs, base, process=process, make_executor=lambda: _fresh_executor(reg),
+                    mark_seen=lambda m: mark_seen(st, m))
+    burst = mq or Burst(submit)
+
+    def submit_job(job, lanes=(), *, exclusive: bool = False) -> None:
+        """Execution after a card claim / startup recovery: queue mode orders by conversation key, confirms are urgent; single-thread mode submits to the pool as is."""
+        if mq:
+            mq.pool.submit_job(job, lanes, exclusive=exclusive)
+        else:
+            pool.submit(job)
+
+    def job_executor():
+        return mq.executor() if mq else get_ex()
 
     def enqueue(e: dict, replay: bool = False) -> None:
         """One entry for received messages and replayed orphans: under the Burst lock, persist the marker first, then buffer --
-        marking and buffering are atomic w.r.t. card claims; replayed old markers were deleted, so they are rebuilt here and a restart during the window can replay again."""
+        marking and buffering are atomic w.r.t. card claims; replayed old markers were deleted, so they are rebuilt here and a restart during the window can replay again.
+        In queue mode an envelope in the DB is already durable; one message id is processed once."""
         def mark() -> None:
             try:
                 mark_event(e, bot_id)      # Persist first, then enqueue
@@ -431,48 +489,55 @@ def run_bot(bot_id: str) -> int:
         enqueue(e)
 
     def on_card(data):
-        """card.action.trigger: ack within 3 s; the real execution on confirm goes to the same single-thread pool."""
+        """card.action.trigger: ack within 3 s; the real execution on confirm goes to the worker pool."""
         from lark_oapi.event.callback.model.p2_card_action_trigger import P2CardActionTriggerResponse
         act = card_event_to_dict(data)
+        v = act.get("value") or {}
+        lanes = tuple(x for x in (v.get("key"), v.get("okey")) if isinstance(x, str))
         try:
-            def get_ex():            # Only called on the worker thread (inside the job), which owns the Store
-                if "ex" not in box:
-                    box["ex"] = _make_executor(reg)
-                return box["ex"]
             resp, job = claim_card(act, burst, lambda: B.handle_card_action(
-                act, fs=fs, reg=reg, executor=get_ex, state=st, bot_id=bot_id, fresh_executor=lambda: _fresh_executor(reg)),
-                pool.submit)
+                act, fs=fs, reg=reg, executor=job_executor, state=st, bot_id=bot_id,
+                fresh_executor=lambda: _fresh_executor(reg), fixer=FS.fix if bot_id == "system" else None),
+                lambda j: submit_job(j, lanes))
         except Exception as e:  # noqa: BLE001
             print(f"feishu-bot[{bot_id}]: card callback error {type(e).__name__}", flush=True)
             # User-facing toast (Chinese by design).
-            resp, job = {"toast": {"type": "error", "content": "处理失败,请稍后再试或回「做」"}}, None
+            resp, job = {"toast": {"type": "error", "content": "处理失败,请稍后再点一次"}}, None
         if job is not None and getattr(job, "urgent", False):   # Public-ingress one-click kill: no queueing
             try:
                 threading.Thread(target=job, daemon=True, name="mcpgw-kill").start()
             except RuntimeError:     # Thread failed to start (resources exhausted): fall back to the worker pool; slower, but it must still shut off
-                pool.submit(job)
+                submit_job(job)
         elif job is not None:
-            pool.submit(job)
+            submit_job(job, lanes)
         return P2CardActionTriggerResponse(resp)
 
     try:
         from feishu_bot.bot import recover_executions
 
-        def get_ex():
-            if "ex" not in box:
-                box["ex"] = _make_executor(reg)
-            return box["ex"]
-
-        def recover():       # Runs on the worker thread (executor / Store belong to it)
+        def recover():       # Runs on the worker thread (executor / Store belong to it); messages are processed only after it
+            if mq:
+                try:
+                    _make_executor(reg)      # collect receipts left by a crash once at startup (per-worker executors no longer do)
+                except Exception as e:
+                    print(f"feishu-bot[{bot_id}]: crash-receipt collection error {type(e).__name__}", flush=True)
             try:
-                k = recover_executions(st, fs=fs, reg=reg, executor=get_ex)
+                k = recover_executions(st, fs=fs, reg=reg, executor=job_executor)
                 if k:
                     print(f"feishu-bot[{bot_id}]: resumed {k} confirmed execution(s)", flush=True)
             except Exception as e:  # noqa: BLE001
                 print(f"feishu-bot[{bot_id}]: recovery error {type(e).__name__}", flush=True)
-        pool.submit(recover)
+            try:
+                k2 = B.recover_caldiff(st, fs=fs, reg=reg, executor=job_executor, bot_id=bot_id)
+                if k2:
+                    print(f"feishu-bot[{bot_id}]: resumed {k2} mail calendar confirm(s)", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"feishu-bot[{bot_id}]: mail calendar confirm recovery error {type(e).__name__}", flush=True)
+        submit_job(recover, exclusive=True)
     except Exception as e:  # noqa: BLE001
         print(f"feishu-bot[{bot_id}]: recovery error {type(e).__name__}", flush=True)
+    if mq:
+        mq.start()          # startup recovery is queued first; only then start claiming
     def recover_kills():         # Public-ingress one-click kill: re-close those with no recorded result after the last ack (skip if resumed after the click)
         try:
             k = B.recover_mcpgw_kills(st, fs=fs, reg=reg, executor=lambda: _fresh_executor(reg), bot_id=bot_id)

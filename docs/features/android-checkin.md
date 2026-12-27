@@ -17,3 +17,4 @@ tests = ["tests/test_connectors.py", "tests/test_deploy.py"]
 - Posted-check: `moments_check` takes a read-only screenshot on the phone and reads it before a phase-1 rerun; posted = success, unknown = no repost + Bark. See knowledge note moments-live-check.
 - The supervisor never writes the main tree: experience goes to `state/experience-notes.md`; after supervise, `quarantine_tree_writes` collects patches and restores the main tree.
 - The phase-2 upload entry is recognized by page title (auto_checkin/AGENT.md #40).
+- Code gate `phoneguard.py` / `guardbin/adb` (the sole entry to the MI 6): read `docs/design/phone-guard.md` before changing.

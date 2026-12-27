@@ -49,3 +49,11 @@ Whether a notification resolves is decided entirely by code, never by the model.
 ## Conversation pushes record a reply pin
 
 Conversation pushes (`run(pin_reply=True)`) pass `{conv_id, teacher, teacher_id}` via the `klasso` argument of `notify.owner_push` into notify_ctx (`reply_target`: recorded only when the whole unit has one real `conv.…` id; teacher = sender of the last new message). "Reply to the teacher for me" in that thread pins the conversation from it; see `docs/design/klasso-reply.md`. Feed / notification pushes record nothing.
+
+## Reconciliation with Gmail notification mails
+
+Messages pushed with full content (per-message text read from the API; preview-only reads are neither recorded nor
+compared) are recorded whole in the shared family-message processing record (ref = conversation id), and Gmail recognizes
+their notification mails by the conversation the mail links to. Before pushing, check whether Gmail has already pushed the
+same message of that conversation from a notification mail as a fallback within the last 36 hours (every message covered;
+ones with images don't count) -> don't push, record unpushed. Gaps and criteria: `docs/design/msg-entry.md`.

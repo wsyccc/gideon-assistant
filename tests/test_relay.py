@@ -229,6 +229,30 @@ def test_no_progress_three_times_blocks(tmp_path, state_dir):
     assert (state_dir / "relay" / SID / "blocked").exists()
 
 
+def test_repeated_text_without_tool_progress_stops_dispatch_resume(tmp_path, state_dir):
+    # Red if: every new reply has a new UUID but no tool call succeeded, yet it keeps continuing up to max_rounds.
+    cfg = tmp_path / "cfg"
+    write_session(cfg, [rec_user(), rec_end()])
+    exe = fake_claude(tmp_path, cfg, repr([[rec_end(f"a{i}")] for i in range(2, 6)]))
+    r = make_relay(tmp_path, cfg, exe, Clock(NOW), extra_env={R.DISPATCH_ENV: SID})
+    results = [r._resume_and_check("idle_ended_2min", f"a{i}") for i in range(1, 4)]
+    assert results == [None, None, "blocked: no tool progress"]
+    assert (tmp_path / "calls").read_text() == "3"
+
+
+def test_codex_failed_tool_is_not_progress(tmp_path):
+    # Red if: a failed Codex command, although it has a tool result, counts as progress.
+    rollout = tmp_path / "rollout.jsonl"
+    rollout.touch()
+    before = R._transcript_position(rollout)
+    payload = {"type": "function_call_output", "output": [{"type": "input_text", "text": "Process exited with code 2\n"}]}
+    rollout.write_text(json.dumps({"type": "response_item", "payload": payload}) + "\n")
+    assert R._tool_progress(rollout, before) is False
+    payload["output"][0]["text"] = "Process exited with code 0\nOutput:\nPast log:\nProcess exited with code 2"
+    rollout.write_text(json.dumps({"type": "response_item", "payload": payload}) + "\n")
+    assert R._tool_progress(rollout, before) is True
+
+
 def test_auth_failure_blocks_without_resume(tmp_path, state_dir):
     cfg = tmp_path / "cfg"
     auth = {"type": "assistant", "uuid": "x", "isApiErrorMessage": True, "apiErrorStatus": 401,

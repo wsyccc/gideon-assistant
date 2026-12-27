@@ -2,8 +2,6 @@
 """Gideon model tier table: DB read/write, cache fallback, edits apply immediately, runner's codex argv always has -m. DB = a throwaway pgdb PG."""
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from gideon.agents import base, modeltiers as MT
@@ -21,7 +19,7 @@ def tbl(pgdb):
 
 def test_seed_values_are_high_capped_and_review_tiers_exist():
     s = MT.seed()
-    assert s["codex.default"].model == "gpt-6-luna" and s["codex.review"].model == "gpt-6.2-sol"
+    assert s["codex.default"].model == "gpt-6.2-sol" and s["codex.review"].model == "gpt-6.2-sol"
     assert s["codex.dev"].model == "gpt-6.2-sol"
     assert {"claude.default", "claude.review", "claude.dev", "qwen.default", "agy.default"} <= set(s)
 
@@ -29,17 +27,17 @@ def test_seed_values_are_high_capped_and_review_tiers_exist():
 def test_file_store_uses_seed_silently(tmp_path):
     warns = []
     mt = MT.ModelTiers(warn=warns.append)            # conftest pins GIDEON_BACKLOG_STORE=file
-    assert mt.get("codex.default").model == "gpt-6-luna" and mt.source == "seed" and not warns
+    assert mt.get("codex.default").model == "gpt-6.2-sol" and mt.source == "seed" and not warns
 
 
 def test_set_roundtrip_audit_notify_and_takes_effect_next_read(tbl):
     # Fails if: set does not write the DB / read back / audit / notify, or the next get still returns the old value
     mt, _, c, name = tbl
     pushed = []
-    assert mt.get("codex.default").model == "gpt-6-luna" and mt.source == "db"      # empty DB -> filled from seeds
+    assert mt.get("codex.default").model == "gpt-6.2-sol" and mt.source == "db"     # empty DB -> seeds written into it
     old, new = mt.set_tier("codex.default", model="gpt-x", effort="low", notify=lambda *a: pushed.append(a))
-    assert old is None and new.model == "gpt-x"
-    assert mt.get("codex.default").model == "gpt-x" and mt.in_db == {"codex.default"}
+    assert old.model == "gpt-6.2-sol" and new.model == "gpt-x"
+    assert mt.get("codex.default").model == "gpt-x" and mt.in_db == set(MT.seed())
     old, new = mt.set_tier("codex.default", model="gpt-y", notify=lambda *a: pushed.append(a))
     assert old.model == "gpt-x" and new.model == "gpt-y" and new.effort == "low"
     assert len(pushed) == 2
@@ -77,17 +75,22 @@ def test_db_unreachable_uses_cache_with_warning_not_global_default(tbl, tmp_path
             raise BD.Unreachable("unreachable")
     bad = MT.ModelTiers(pg=Dead(), warn=warns.append)
     t = bad.get("codex.default")
-    assert t.model == "gpt-cached" and bad.source == "cache" and warns and "cache" in warns[-1]
+    assert t.model == "gpt-cached" and bad.source == "cache" and warns and "using local snapshot (read at " in warns[-1]
 
 
-def test_db_unreachable_no_cache_falls_to_seed_with_warning():
+def test_db_unreachable_without_a_snapshot_gives_no_cloud_model_from_the_repo():
+    # Red if: DB unreadable and no local snapshot, yet repo seeds are substituted (a second set of values); local tiers become unavailable too
     warns = []
     class Dead:
         timeout = 1
         def run(self, sql):
             raise BD.Unreachable("unreachable")
     mt = MT.ModelTiers(pg=Dead(), warn=warns.append)
-    assert mt.get("codex.default").model == "gpt-6-luna" and mt.source == "seed" and warns
+    with pytest.raises(MT.ModelTierError, match="no local snapshot either"):
+        mt.get("codex.default")
+    assert mt.source == "none" and warns and mt.get("qwen.default").model == ""
+    MT._cache_path().write_text('{"fetched_at": 1, "tiers": {}}', encoding="utf-8")   # an old snapshot without local tiers
+    assert mt.get("qwen.default").model == "" and mt.source == "cache"
 
 
 def test_resolve_reads_table_each_call(monkeypatch):
@@ -120,9 +123,18 @@ def test_seed_runtime_tiers_think_high_and_qwen_untouched():
             assert t.effort == "high", name
             assert t.effort in MT.EFFORTS[t.backend], name
             assert "astra" not in t.model.lower(), name
-    assert s["claude.default"].model == "claude-sonnet-5-5" and s["claude.dev"].model == "claude-opus-5-5"
-    assert s["codex.default"].model == "gpt-6-luna" and s["codex.dev"].model == "gpt-6.2-sol"
+    assert s["claude.default"].model == "claude-sonnet-5-6" and s["claude.dev"].model == "claude-sonnet-5-6"
+    assert s["claude.review"].model == "claude-opus-5-6" and s["claude.doctor"].model == "claude-opus-5-6"
+    assert s["codex.default"].model == "gpt-6.2-sol" and s["codex.dev"].model == "gpt-6.2-sol"
     assert s["qwen.default"].effort == "" and runner.THINK_EFFORT == "medium"
+
+
+def test_claude_aliases_resolve_to_5_6():
+    """bl-b7bc457e. Red if: the `sonnet` / `opus` shorthands still map to the previous generation."""
+    from gideon.agents import claude as CL
+    assert CL._normalize_claude_model("sonnet") == "claude-sonnet-5-6"
+    assert CL._normalize_claude_model("Opus") == "claude-opus-5-6"
+    assert CL._normalize_claude_model("claude-opus-5-5") == "claude-opus-5-5"   # an explicit full name is untouched
 
 
 def test_set_rejects_effort_the_backend_does_not_know_and_above_ceiling(tbl):

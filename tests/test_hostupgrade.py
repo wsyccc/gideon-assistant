@@ -255,6 +255,169 @@ def test_dev_harness_owned_dependency_blocks_upgrade():
     assert "apply" not in r.op_names()
 
 
+@pytest.mark.parametrize("pkg", ["node", "node@22", "pm2"])
+def test_dormant_dev_harness_releases_node_and_pm2(monkeypatch, pkg):
+    # nobody upgrades once dev-harness is dormant; if Alex names it, upgrade it like a normal package. Red if: dev_harness_owned ignores dormancy and still refuses
+    monkeypatch.setenv("GIDEON_DEV_HARNESS_DORMANT", "on")
+    assert not H.dev_harness_owned(pkg)
+    r = Rusty(plan(versions=("26.13.0",), to="26.13.1"), applied(after="26.13.1", tail="ok"))
+    res = H.pkg_upgrade({"machine": "rusty", "package": pkg}, Ctx(r))
+    assert res["action"] == "upgraded" and r.op_names() == ["plan", "apply"]
+    assert r.ops[1]["dev_harness_markers"]        # a pinned variable cannot skip rusty's own marker recheck (red: whether to recheck follows the env var)
+
+
+def test_dormant_dev_harness_node_dependency_rides_along(monkeypatch):
+    # while dormant, node as a dependency is judged like any dependency. Red if: still blocked as "upgraded by dev-harness"
+    monkeypatch.setenv("GIDEON_DEV_HARNESS_DORMANT", "on")
+    r = Rusty(plan(versions=("1.0",), to="1.1", deps={"node": dep("26.13.0", "26.13.1")}), applied(after="1.1", tail="ok"))
+    res = H.pkg_upgrade({"machine": "rusty", "package": "yarn"}, Ctx(r))
+    assert res["action"] == "upgraded" and r.ops[1]["expect"] == {"yarn": "1.1", "node": "26.13.1"}
+
+
+def test_dormant_dev_harness_keeps_other_gates_for_node(monkeypatch):
+    # only ownership is released. Red if: while dormant node crosses a major version without allow_major
+    monkeypatch.setenv("GIDEON_DEV_HARNESS_DORMANT", "on")
+    r = Rusty(plan(versions=("26.13.0",), to="27.0.0"))
+    with pytest.raises(BeforeEffectError, match="crosses a major version"):
+        H.pkg_upgrade({"machine": "rusty", "package": "node"}, Ctx(r))
+    assert r.op_names() == ["plan"]
+
+
+def test_drill_switch_does_not_release_node(monkeypatch):
+    # the drill simulates while dev-harness is alive; here it would really upgrade. Red if: is_dormant lacks real=True
+    monkeypatch.setenv("GIDEON_SIM_DEV_HARNESS_GONE", "1")
+    assert H.dev_harness_owned("node") and H.dev_harness_owned("pm2")
+
+
+def test_unreadable_swscan_config_keeps_dev_harness_owned(monkeypatch, tmp_path):
+    # unreadable = treated as awake. Red if: releases on config read failure / raises another exception (not a refusal before acting)
+    monkeypatch.setenv("GIDEON_DEV_HARNESS_DORMANT", "on")
+    bad = tmp_path / "swscan.toml"
+    bad.write_text("[devharness\n", encoding="utf-8")
+    for path in (bad, tmp_path / "missing.toml"):
+        monkeypatch.setattr(H, "SWSCAN", path)
+        r = Rusty(plan())
+        with pytest.raises(BeforeEffectError, match="dev-harness"):
+            H.pkg_upgrade({"machine": "rusty", "package": "node"}, Ctx(r))
+        assert r.ops == []
+
+
+def test_dev_harness_waking_during_plan_stops_before_apply(monkeypatch):
+    # plan includes brew update and takes minutes. Red if: dormancy checked only at entry, so apply runs although dev-harness woke meanwhile
+    monkeypatch.setenv("GIDEON_DEV_HARNESS_DORMANT", "on")
+
+    class Wakes(Rusty):
+        def __call__(self, *a, **kw):
+            monkeypatch.setenv("GIDEON_DEV_HARNESS_DORMANT", "off")
+            return super().__call__(*a, **kw)
+
+    r = Wakes(plan(versions=("26.13.0",), to="26.13.1"), applied(after="26.13.1"))
+    with pytest.raises(BeforeEffectError, match="dev-harness"):
+        H.pkg_upgrade({"machine": "rusty", "package": "node"}, Ctx(r))
+    assert r.op_names() == ["plan"] and not H.held_file().exists()
+
+
+def test_dev_harness_waking_during_plan_stops_dependency_upgrade(monkeypatch):
+    # Red if: only target packages are rechecked before apply, so node is upgraded along although dev-harness woke meanwhile
+    monkeypatch.setenv("GIDEON_DEV_HARNESS_DORMANT", "on")
+    seen = []
+    real = H._dep_problems
+
+    def wake_after_dep_check(deps):
+        out = real(deps)
+        seen.append(out)
+        monkeypatch.setenv("GIDEON_DEV_HARNESS_DORMANT", "off")
+        return out
+
+    monkeypatch.setattr(H, "_dep_problems", wake_after_dep_check)
+    r = Rusty(plan(versions=("1.0",), to="1.1", deps={"node": dep("26.13.0", "26.13.1")}), applied(after="1.1"))
+    with pytest.raises(BeforeEffectError, match="node is not upgraded here"):
+        H.pkg_upgrade({"machine": "rusty", "package": "yarn"}, Ctx(r))
+    assert seen == [[]] and r.op_names() == ["plan"]
+
+
+def test_wrong_typed_swscan_field_keeps_dev_harness_owned(monkeypatch, tmp_path):
+    # valid TOML, wrong types. Red if: AttributeError escapes (executor records unknown although nothing was done)
+    bad = tmp_path / "swscan.toml"
+    bad.write_text("handoff = true\n", encoding="utf-8")
+    monkeypatch.setattr(H, "SWSCAN", bad)
+    r = Rusty(plan())
+    with pytest.raises(BeforeEffectError, match="dev-harness"):
+        H.pkg_upgrade({"machine": "rusty", "package": "node"}, Ctx(r))
+    assert r.ops == []
+
+
+@pytest.mark.parametrize("switch,sent", [(False, True), (True, False)])
+def test_marker_only_dormancy_asks_rusty_to_recheck(monkeypatch, tmp_path, switch, sent):
+    # dormancy judged by marker only: pass the path to rusty to recheck; with the manual switch on the marker does not count. Red if: path not passed / passed with the switch on (rusty vetoes the manual switch)
+    monkeypatch.delenv("GIDEON_DEV_HARNESS_DORMANT", raising=False)
+    mark = tmp_path / "dormancy.json"
+    mark.write_text('{"dormant": true}', encoding="utf-8")
+    cfg = tmp_path / "swscan.toml"
+    cfg.write_text(f"[devharness]\ndormant = {str(switch).lower()}\nmarker_files = [{json.dumps(str(mark))}]\n", encoding="utf-8")
+    monkeypatch.setattr(H, "SWSCAN", cfg)
+    r = Rusty(plan(versions=("26.13.0",), to="26.13.1"), applied(after="26.13.1", tail="ok"))
+    H.pkg_upgrade({"machine": "rusty", "package": "node"}, Ctx(r))
+    assert r.ops[1].get("dev_harness_markers") == ([str(mark)] if sent else None)
+    r = Rusty(plan(), applied(), read())              # upgrades unrelated to node / pm2 carry none
+    H.pkg_upgrade({"machine": "rusty", "package": "gh"}, Ctx(r))
+    assert "dev_harness_markers" not in r.ops[1]
+
+
+def test_swscan_config_lost_during_plan_is_before_effect(monkeypatch, tmp_path):
+    # Red if: a failed second config read surfaces as another exception (executor records unknown), or releases anyway
+    monkeypatch.setenv("GIDEON_DEV_HARNESS_DORMANT", "on")
+
+    class Loses(Rusty):
+        def __call__(self, *a, **kw):
+            monkeypatch.setattr(H, "SWSCAN", tmp_path / "gone.toml")
+            return super().__call__(*a, **kw)
+
+    r = Loses(plan(versions=("26.13.0",), to="26.13.1"))
+    with pytest.raises(BeforeEffectError, match="can't tell"):
+        H.pkg_upgrade({"machine": "rusty", "package": "node"}, Ctx(r))
+    assert r.op_names() == ["plan"] and not H.held_file().exists()
+
+
+def test_dev_harness_waking_during_plan_wins_over_manual_brew_advice(monkeypatch):
+    # Red if: the source-build "ask Alex to run brew upgrade node" comes before the ownership recheck
+    monkeypatch.setenv("GIDEON_DEV_HARNESS_DORMANT", "on")
+
+    class Wakes(Rusty):
+        def __call__(self, *a, **kw):
+            monkeypatch.setenv("GIDEON_DEV_HARNESS_DORMANT", "off")
+            return super().__call__(*a, **kw)
+
+    r = Wakes({**plan(versions=("26.13.0",), to="26.13.1"), "source": ["node"]})
+    with pytest.raises(BeforeEffectError, match="is not upgraded here"):
+        H.pkg_upgrade({"machine": "rusty", "package": "node"}, Ctx(r))
+
+
+@pytest.mark.parametrize("name,content,refused", [
+    ("dormancy.json", '{"dormant": false}', True), ("dormancy.json", '{"dormant": "true"}', True),
+    ("dormancy.json", "{broken", True), ("other.json", '{"dormant": true}', True),
+    ("dormancy.json", '{"dormant": true}', False), ("dormancy.json", None, True),
+])
+def test_node_apply_requires_local_dormant_marker(tmp_path, monkeypatch, name, content, refused):
+    # server's marker is stale while rusty already woke (or unreadable). Red if: brew starts without reading the local marker / releases when unreadable
+    m = node()
+    mark = tmp_path / name
+    if content is not None:
+        mark.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(m.tempfile, "tempdir", str(tmp_path))
+    called = []
+
+    def popen(argv, **kw):
+        called.append(argv)
+        return FakeProc(kw["stdout"], "", 0)
+
+    table = {"-axo": (0, "", ""), "outdated --json=v2": outdated(("gh", "2.102.0", "2.105.0")), "deps gh": (0, "", ""),
+             "deps --installed gh": (0, "", ""), "list --": (0, "", "")}
+    res = m.apply({"op": "apply", "pkg": "gh", "expect": {"gh": "2.105.0"}, "dev_harness_markers": [str(mark)]},
+                  popen=popen, brew="/b", run=fake_sh(table, []))
+    assert ("dev-harness" in res.get("changed", "")) is refused and bool(called) is not refused
+
+
 def test_busy_dependency_blocks_upgrade():
     # Fails if: only the target is checked for in-use, and a busy dependency (tmux) is upgraded along
     busy = [{"pkgs": ["tmux"], "why": "tmux session open", "cmd": ["pgrep", "-lx", "tmux"], "rc": 0, "out": "777 tmux"}]

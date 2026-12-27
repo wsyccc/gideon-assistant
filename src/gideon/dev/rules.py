@@ -18,8 +18,10 @@ Write gate (`gideon-dev hook pre-write`): before writing a repo file, AGENTS.md,
 the path rules matching that file must have been read. "Read" = a receipt (`.rules-gate/<session>.json`, recording file
 sha256; a changed rule must be re-read). Receipt sources: Claude's Read tool on that file (PostToolUse), or any agent
 running `bin/gideon-dev rules read … --session <session>` / `bin/gideon-dev context --files … --session <session>`. The
-required list also includes matching feature cards (features.py) and open backlog items attached to those cards
-(backlog.py `cards` field): before changing a piece of code, see what unresolved issues are still attached to it.
+required list also includes matching feature cards (features.py).
+The required pack holds only rules and feature cards (gate slimming): open backlog items attached to those cards
+(backlog.py `cards` field) ⛔ are no longer required reading (dozens per card made one rule change require reading
+dozens of files); the `context` pack only ends with their count and how to look (`open_backlog_hint`), no blocking.
 """
 from __future__ import annotations
 
@@ -38,6 +40,8 @@ ALWAYS_READ = ("AGENTS.md", "REVIEW_GUIDE.md")
 TRIGGERS = ("global", "path")
 ENFORCEMENTS = ("machine", "judgment")
 GATE_DIR = ".rules-gate"
+PRE_EDIT = "pre-edit:"             # receipt prefix marking "read the then-current version right before writing" (hooks._note_fresh_before_edit)
+HINT_IDS = 6                       # max ids listed per card in the open-backlog hint
 INDEX_START, INDEX_END = "<!-- rules:global:start -->", "<!-- rules:global:end -->"
 
 
@@ -114,9 +118,10 @@ def load_rules(root: Path | None = None) -> list[Rule]:
     return rules
 
 
-def required_for(root: Path, rules: list[Rule], rel_files: list[str], *, with_backlog: bool = True,
+def required_for(root: Path, rules: list[Rule], rel_files: list[str], *,
                  cards: list | None = None) -> list[tuple[str, str]]:
-    """Files that must be read before writing these files -> [(relpath, why)]. with_backlog=False skips attached backlog items (for budget stats; avoids scanning backlog files)."""
+    """Files that must be read before writing these files -> [(relpath, why)]: AGENTS / REVIEW_GUIDE, global rules, matching path rules, matching feature cards.
+    ⛔ Open backlog items attached to the cards are not included (see `open_backlog_hint`)."""
     need: dict[str, str] = {}
     for f in ALWAYS_READ:
         need[f] = "required reading for every session before writing code"
@@ -128,14 +133,27 @@ def required_for(root: Path, rules: list[Rule], rel_files: list[str], *, with_ba
             if r.matches(rel):
                 need[str(r.path)] = f"{r.id} (because you are changing {rel})"
     cards = F.load_cards(root) if cards is None else cards      # budget stats load once and pass it in; don't re-read and re-parse per file
-    from . import backlog as BL          # backlog-card linkage; reads only the local cache, never connects to the DB here
     for rel in rel_files:
         for c in F.cards_for(cards, rel):
             need.setdefault(c.path, f"feature card {c.id} (because you are changing {rel})")
-            for it in (BL.open_items_for_card(root, c.id) if with_backlog else ()):      # returns only items whose local cache file really exists; no need to re-check here
-                rel_cache = str(BL.DIR / f"{it.id}.toml")
-                need.setdefault(rel_cache, f"backlog {it.id} {it.status} (feature card {c.id} still open: {it.title})")
     return list(need.items())
+
+
+def open_backlog_hint(root: Path, rel_files: list[str], cards: list | None = None) -> str:
+    """Matching cards still have open backlog items → a one-line hint (count + how to look); none → "". Hint only, not required reading, not blocking.
+    Reads only the local cache (backlog.open_items_for_card), never connects to the DB."""
+    from . import backlog as BL
+    cards = F.load_cards(root) if cards is None else cards
+    ids = dict.fromkeys(c.id for rel in rel_files for c in F.cards_for(cards, rel))
+    hits = []
+    for cid in ids:
+        items = BL.open_items_for_card(root, cid)
+        if items:
+            shown = " ".join(it.id for it in items[:HINT_IDS]) + (" …" if len(items) > HINT_IDS else "")
+            hits.append(f"{cid}: {len(items)} ({shown})")
+    if not hits:
+        return ""
+    return "Open backlog items on these cards (not required reading; `bin/gideon-dev backlog show <id>` as needed): " + "; ".join(hits)
 
 
 def sha(p: Path) -> str:

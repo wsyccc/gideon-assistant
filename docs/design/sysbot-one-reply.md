@@ -2,6 +2,7 @@
 
 Split out of `sysbot-agent.md` (one-page limit).
 
+Flow diagram of each step: `sysbot-fix-flow.md`.
 Problem: when an investigation decided a fix was needed, the bot first sent the diagnosis (ending "handing it to a fix session") and then `run_fix`'s "scheduled" message. The second message was not in the three-part format, so the plain-language rewrite turned it into an unrelated summary, dropping the backlog id and contradicting the first message; "fix session" was also misread as the main session. The backlog title had been taken from the start of the thread text, which was the `bot.GUARD` prompt prefix. Now:
 
 - At most two messages per problem: when the fixer will run, first send the fixed raw short line `sysbot.ACK` (not rewritten), then **one** final reply. With no fixer configured, only one message.

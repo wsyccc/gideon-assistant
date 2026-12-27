@@ -453,7 +453,7 @@ def test_owner_push_passes_mail_param_to_deliver(monkeypatch):
     assert calls[0][1]["mail"] == {"from_addr": "m@x.com"}
 
 
-SS_CONV = "conv.01M3SYH8EBDD76BBW2KA4NJNQ4"
+SS_CONV = "conv.01EXAMPLECONVERSATION00003"
 SS_TID = "person.00000000-0000-4000-8000-000000000002"
 
 

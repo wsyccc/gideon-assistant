@@ -29,6 +29,8 @@ bin/gideon say "家里网络有没有异常"
 
 Onboarding rules and copy: the `onboard` card / `docs/design/onboard.md`.
 
+Nodes and flow chart: `say-graph.md` (graph `say`).
+
 ## Why add n-grams, and why weight 0 (`say.py::_ngrams` / `search_terms`)
 
 `catalog_aliases.expand()` splits on spaces; natural sentences ("家里网络有没有异常", "any home network issues?") have none, so they barely match any catalog row.
@@ -89,9 +91,7 @@ Fields: `ok`, `text`, `expert`, `degraded` (enum at the top of `say.py`), `candi
 
 ## Known limits
 
-- Candidate dedup / ordering comes from `catalog.CatalogDb.search()`'s weighting; its pitfalls (brand words vs concept words) also
-  affect the candidate list, see the `catalog` card.
+- Candidate ordering comes from `catalog.CatalogDb.search()`; its pitfalls apply (`catalog` card).
 - n-grams only cover contiguous Chinese runs; with embedded English product names ("Tesla 电量", Tesla battery) the English part goes through `expand()`'s space splitting.
-- `live_snapshots` only queries capabilities without required params (e.g. `ha.entity_state` needs `entity_id`, which cannot be filled safely); for such
-  questions the expert can only honestly say it could not check, which does not mean the capability is missing.
+- `live_snapshots` only queries capabilities without required params (not `ha.entity_state`); for others the expert says it couldn't check.
 - No relay idle watchdog: a single synchronous Q&A round; a timeout reports "state unknown, no automatic retry", not a long session.

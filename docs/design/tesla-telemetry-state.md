@@ -48,3 +48,13 @@ connection's DISCONNECTED, so the car kept pushing data on the new connection (b
   new connection ~15 s later → recovered.
 - **Deploy**: `ha_entities.py <VIN>` → HA `/config/include/tesla_mqtt.yaml` (back up first) → core check → `input_text.reload`
   → `automation.reload` → `mqtt.reload` (entity-only changes need just the last one).
+
+## Charge state / charge port
+
+`DetailedChargeState` / `ChargePortDoorOpen` used to report every 300s, so a quick unplug + replug lost the Disconnected / port-closed in between and the charging reminder fired on the old session.
+
+- **Cost**: `DetailedChargeState` changes only 4–6 times per plug cycle and `ChargePortDoorOpen` twice; 1s (send on change) adds about 10 messages per cycle, negligible;
+  the car only pushes on change — no polling, **no waking the car** (asleep it pushes nothing and sends the latest values on wake).
+- **Unchanged**: `ACChargingEnergyIn` (continuous increments; 1s would mean one per 0.1 kWh, 100+ per 3 hours) stays 300s + 0.1 kWh threshold; its reset is the reminder's second new-session signal, visible within 5 minutes.
+- Apply: `ft_config.py post` (telemetry config only) → read back with `get`; synced=false while the car sleeps, true once awake.
+- Replay: `tests/test_tesla_fleet_telemetry.py::test_charge_state_and_port_report_on_change_1221_replay` (300s loses Disconnected = red, 1s = green).

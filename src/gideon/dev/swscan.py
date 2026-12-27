@@ -12,6 +12,9 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
+from .. import devharnesscut
+from .swscan_company import COMPANY_OWNERS, drop_company
+
 CONFIG = Path(__file__).resolve().parents[3] / "config" / "swscan.toml"
 SKIP = {"node_modules", ".git", ".cache", "Library", ".npm", ".cargo", ".rustup", "site-packages", "__pycache__",
         "venv-backups"}   # venv-backups = dead pre-upgrade copies nobody imports; reporting them is noise
@@ -153,7 +156,12 @@ def scan(home: Path, cfg: dict | None = None, fetch=osv_http, run=None, get=None
     cfg = cfg or load_config()
     envs = []
     osv_state = {"name": "OSV", "ok": True, "error": ""}
+    dormant = devharnesscut.is_dormant(cfg)
+    skipped = 0
     for e in discover_envs(home):
+        if dormant and owner_of(e, cfg) in COMPANY_OWNERS:   # dormant: no OSV lookup for company envs (no names / versions sent out; a failed query is not counted against the source)
+            skipped += 1
+            continue
         pk = packages(e)
         hits, st = osv_check(pk, fetch)
         if not st["ok"]:
@@ -167,10 +175,13 @@ def scan(home: Path, cfg: dict | None = None, fetch=osv_http, run=None, get=None
     sources = [{"name": "static(config/swscan.toml)", "ok": True, "error": ""}, osv_state] + sw["sources"]
     rep = {"envs": envs, "software": sw["components"], "ca_certificates": sw["ca_certificates"], "sources": sources,
            "bad_sources": [s["name"] for s in sources if not s["ok"]]}
+    rep = drop_company(rep, cfg)   # dormant company repos are not scanned: drop before enrich (filtered earlier too; this catches strays)
+    if dormant:
+        rep["company_skipped"] = rep.get("company_skipped", 0) + skipped + sw.get("company_skipped", 0)
     if get is not None:
         from .swscan_src import enrich
         enrich(rep, get)
-    for e in envs:
+    for e in rep["envs"]:
         e.pop("pkgs", None)
     return rep
 

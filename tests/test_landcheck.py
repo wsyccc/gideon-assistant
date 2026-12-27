@@ -6,6 +6,7 @@ content, the rest empty placeholders); no network, this repo's git state untouch
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -20,11 +21,14 @@ from gideon.dev import gen as G
 from gideon.dev import landcheck as LC
 
 EXPERT = "gideon-ha"
+#: Turn off git auto maintenance (bl-ff780f65): from git 2.54, commit / fetch / pull start `git maintenance run --auto --detach`,
+#: which samples objects/17 to estimate loose objects (2 x 256 > the threshold of 100) and repacks and deletes them in the background;
+#: the clone right after loses objects mid-copy (failed to copy file / unable to read tree) -> the whole module ERRORs. Depends on content hashes, not the change under test.
+#: Injected via GIT_CONFIG_COUNT (beats repo config, so cloned repos get it too).
+NO_AUTO_MAINT = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
+                 "GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0"}
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
-           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
-           # No detached auto-gc / auto-maintenance: a background repack racing the next local clone loses objects.
-           "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "gc.auto", "GIT_CONFIG_VALUE_0": "0",
-           "GIT_CONFIG_KEY_1": "maintenance.auto", "GIT_CONFIG_VALUE_1": "false"}
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", **NO_AUTO_MAINT}
 REAL = ("docs/features/", "config/", ".claude/agents/", ".agents/agents/", "rules/", "src/gideon/connectors/")
 
 
@@ -50,6 +54,26 @@ def _repo_files(src: Path) -> list[str]:
     return out
 
 
+def _blobs_in_17(n: int) -> list[bytes]:
+    """n blobs whose hashes all start with 17 (git only samples objects/17 to estimate loose objects)."""
+    out, i = [], 0
+    while len(out) < n:
+        body = f"landseed-17-{i}\n".encode()
+        if hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest().startswith("17"):
+            out.append(body)
+        i += 1
+    return out
+
+
+def _plant_loose_17(work: Path) -> None:
+    """Put 2 loose objects into the seed repo's objects/17 (not in any tree, tested content unaffected): pins a seed that triggers
+    background auto maintenance instead of relying on content hashes — drop NO_AUTO_MAINT from GIT_ENV and this module reddens on git >= 2.54 (bl-ff780f65)."""
+    for body in _blobs_in_17(2):
+        subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=work, input=body, check=True,
+                       capture_output=True, env={**os.environ, **GIT_ENV})
+    assert len(list((work / ".git" / "objects" / "17").iterdir())) >= 2
+
+
 @pytest.fixture(scope="module")
 def seed(tmp_path_factory) -> Path:
     """Build a seed bare repo from this repo's tracked file paths (once); cards / registries / generated files have real content, the rest empty placeholders."""
@@ -62,6 +86,7 @@ def seed(tmp_path_factory) -> Path:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes((src / rel).read_bytes() if rel.startswith(REAL) else b"")
     sh("init", "-q", "-b", "main", str(work), cwd=top)
+    _plant_loose_17(work)
     sh("add", "-A", cwd=work)
     sh("commit", "-qm", "seed", cwd=work)
     sh("clone", "-q", "--bare", str(work), str(top / "seed.git"), cwd=top)
@@ -527,3 +552,24 @@ def test_one_generation_loads_cards_once(monkeypatch):
     assert len(loads) == 1 and G._CARD_CACHE == []
     G.generate(C.REPO_ROOT, check=True)
     assert len(loads) == 2 and G._CARD_CACHE == []
+
+
+def _commit_spawns_maintenance(tmp: Path, env: dict[str, str]) -> bool:
+    """Commit in a new repo with 2 loose objects in objects/17 and check GIT_TRACE for `git maintenance run --auto`."""
+    work = tmp / "r"
+    run = {**os.environ, **env}
+    subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True, capture_output=True, env=run)
+    _plant_loose_17(work)
+    (work / "a").write_text("a\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=work, check=True, capture_output=True, env=run)
+    p = subprocess.run(["git", "commit", "-qm", "x"], cwd=work, check=True, capture_output=True, text=True,
+                       env={**run, "GIT_TRACE": "1"})
+    return "maintenance run" in p.stderr
+
+
+def test_fixture_git_env_keeps_auto_maintenance_off(tmp_path):
+    """bl-ff780f65: the fixture's git must not start background auto maintenance (it repacks and deletes loose objects while a later clone copies them -> module ERROR).
+    Control: without NO_AUTO_MAINT the same operation starts maintenance (so this is detectable); drop NO_AUTO_MAINT from GIT_ENV -> red."""
+    bare = {k: v for k, v in GIT_ENV.items() if k not in NO_AUTO_MAINT}
+    assert _commit_spawns_maintenance(tmp_path / "control", bare)
+    assert not _commit_spawns_maintenance(tmp_path / "fixed", GIT_ENV)

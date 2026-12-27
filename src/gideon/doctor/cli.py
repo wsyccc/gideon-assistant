@@ -6,6 +6,7 @@ plus the scheduled-step entry point.
   local call ledger and today's usage;
 - `run [--real] [--case ID]`: scheduled step (server cron passes --real; without it = dry-run: classify / call models /
   validate and print, but never send to Feishu / file items / edit cases);
+- `facts --mid M`: send / receive facts (read before concluding); `post --mid M --text T [--corrects OLD_MSG] [--real]`: post a correction into the original thread;
 - `trigger --source S --text T [--mid MSG_ID] [--bot system|elsa]`: hand a Gideon failure to doctor, manually or from
   another service.
 """
@@ -41,6 +42,14 @@ def build() -> argparse.ArgumentParser:
     x.add_argument("--mid", required=True)
     x.add_argument("--thread-id", required=True)
     x.add_argument("--bot", default="elsa", choices=("elsa",))
+    x = sub.add_parser("facts", help="read before concluding: which bot received it, all thread messages, routing log, pending items and receipts (read-only, run on the host running the bot)")
+    x.add_argument("--mid", required=True, help="message id of the asker's sentence")
+    x = sub.add_parser("post", help="post a correction into the original thread (the only entry from a session; checked by code before sending, without --real only prints)")
+    x.add_argument("--mid", required=True, help="message id of the asker's sentence")
+    x.add_argument("--text", required=True)
+    x.add_argument("--corrects", default="", help="id of the doctor message to correct (when review overturns its conclusion)")
+    x.add_argument("--bot", default="", choices=("", "elsa", "system"), help="default = the bot that received the sentence")
+    x.add_argument("--real", action="store_true")
     return ap
 
 
@@ -74,6 +83,16 @@ def main(argv=None) -> int:
             print(json.dumps(r, ensure_ascii=False))
         print(f"cloud used today {len(S.cloud_cases_on(S.day(time.time())))} / {R.MAX_PER_DAY} cases")
         return 0
+    if a.verb == "facts":
+        from . import facts as FX
+        d = R.readonly_deps()
+        print(FX.collect(a.mid, fs_for=d.fs_for, feishu_dir=d.feishu_dir, log_dir=d.log_dir).text())
+        return 0
+    if a.verb == "post":
+        from .say import post
+        rc, line = post(a.mid, a.text, R.readonly_deps(), corrects=a.corrects, bot=a.bot, real=a.real)
+        print(line)
+        return rc
     if a.verb == "run":
         return R.main_tick(a.real, a.case)
     if a.verb == "trigger":

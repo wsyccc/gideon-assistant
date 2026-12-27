@@ -22,6 +22,8 @@ FILE_AT = 5
 LEDGER_DIR = ".rules-gate/deny-ledger"
 _SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _TARGET_MAX = 160
+_LINE_BREAKS = ("\x85", "\u2028", "\u2029")
+FULL_MAX = 2000                    # full-command cap for replay (the 160-char cut left most blocks impossible to replay)
 
 #: Gate identification: fixed fragment of the block message -> gate id (matched in order, specific before broad). The
 #: message constants live in each gate module; tests/test_denyledger.py uses the real messages to lock "every gate is recognized, none falls to other".
@@ -55,8 +57,8 @@ def classify(message: str) -> tuple[str, str]:
     return OTHER, "unrecognized gate"
 
 
-def target_of(data: dict, cwd_rel: Callable[[str], str | None] | None = None) -> str:
-    """Target of the block from the hook input: file path / command / Agent description / ending the turn."""
+def target_of(data: dict, cwd_rel: Callable[[str], str | None] | None = None, *, limit: int = _TARGET_MAX) -> str:
+    """Target of the block from the hook input: file path / command / Agent description / ending the turn. limit: command cut length (FULL_MAX for replay)."""
     ti = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
     for k in ("file_path", "notebook_path", "absolute_path"):
         if ti.get(k):
@@ -64,9 +66,13 @@ def target_of(data: dict, cwd_rel: Callable[[str], str | None] | None = None) ->
             return (cwd_rel(p) if cwd_rel else None) or p
     c = ti.get("command")
     if c:
+        from .mainsession import redact
         s = " ".join(map(str, c)) if isinstance(c, list) else str(c)
+        s = redact(s, limit=len(s) + 1)    # redact before cutting: a cut between a password and @ / before a private key END would leak
+        if limit > _TARGET_MAX:        # replay: keep newlines / whitespace as is, only cut length
+            return s if len(s) <= limit else s[:limit] + "…"
         s = " ".join(s.split())
-        return s if len(s) <= _TARGET_MAX else s[:_TARGET_MAX] + "…"
+        return s if len(s) <= limit else s[:limit] + "…"
     if ti.get("description") or ti.get("prompt"):
         return "agent: " + str(ti.get("description") or ti.get("prompt"))[:_TARGET_MAX]
     if data.get("hook_event_name") == "Stop" or "stop_hook_active" in data:
@@ -95,8 +101,11 @@ def entries(root: Path, session: str) -> list[dict]:
 def _append(root: Path, session: str, rec: dict) -> None:
     f = _ledger_file(root, session)
     f.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(rec, ensure_ascii=False)
+    for ch in _LINE_BREAKS:          # line breaks splitlines() knows (the ones json doesn't escape): written raw they would split a line on read
+        line = line.replace(ch, f"\\u{ord(ch):04x}")
     with f.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        fh.write(line + "\n")
 
 
 #: filer(title, acceptance, notes) -> backlog id; injection point (fake in tests, default_filer in hooks).
@@ -105,10 +114,13 @@ Filer = Callable[[str, list[str], str], str]
 
 def default_filer(root: Path) -> Filer:
     def file(title: str, acceptance: list[str], notes: str) -> str:
+        from ..coord import filing
         from . import backlog as B
         bl = B.Backlog(root)
-        it = bl.add(title, kind="bug", priority="P2", expert="gideon-dev", acceptance=acceptance, notes=notes)
-        return it.id + (f"({bl.notice})" if bl.notice else "")
+        m = re.search(r"gate ([\w.\-]+),", notes)     # one open item per gate's gap (unrecognized gates are not merged this way)
+        it = filing.file(bl, title, kind="bug", priority="P2", expert="gideon-dev", acceptance=acceptance, notes=notes,
+                         source=f"gate {m[1]}," if m and m[1] != OTHER else "")
+        return it.id + ("" if it.created else " (already filed; note added)") + (f" ({bl.notice})" if bl.notice else "")
     return file
 
 
@@ -123,13 +135,28 @@ def stop_text(label: str, n: int) -> str:
 
 
 def on_deny(root: Path, session: str, event: str, message: str, target: str, *,
-            filer: Filer | None = None, now: str | None = None) -> str:
-    """Record one block; return escalation text to append to the block message (empty below STOP_AT)."""
+            filer: Filer | None = None, now: str | None = None, full: str = "", cwd: str = "",
+            cmd: bool | None = None) -> str:
+    """Record one block; return escalation text to append to the block message (empty below STOP_AT).
+    full: the whole command (redacted, <= FULL_MAX, longer ones cut with "…"), recorded only if it differs from target; cwd: directory the hook judged;
+    cmd: whether the target is a command — `bin/gideon-dev gate replay` re-judges with these. target / full are redacted first
+    (`mainsession.redact`: secret-shaped values become ***), since the ledger is synced to the NAS by logship."""
+    from .mainsession import redact
     gid, label = classify(message)
     at = now or datetime.now(timezone.utc).isoformat(timespec="seconds")
     first = (message.strip().splitlines() or [""])[0][:_TARGET_MAX]
-    _append(root, session, {"type": "deny", "at": at, "session": session, "event": event, "gate": gid,
-                            "target": target, "message": first})
+    target = redact(target, limit=_TARGET_MAX + 1)
+    rec = {"type": "deny", "at": at, "session": session, "event": event, "gate": gid, "target": target, "message": first}
+    full = redact(full, limit=len(full) + 1) if full else ""     # caller's full command: redact before cutting, so redaction can't eat the "…"
+    if len(full) > FULL_MAX:
+        full = full[:FULL_MAX] + "…"
+    if full and full != target:
+        rec["full"] = full
+    if cwd:
+        rec["cwd"] = str(cwd)[:_TARGET_MAX]
+    if cmd is not None:
+        rec["cmd"] = bool(cmd)
+    _append(root, session, rec)
     if not _SID_RE.match(session or ""):
         return ""                          # unrecognized session: different sessions would be counted together, so record only, no escalation
     recs = [r for r in entries(root, session) if r.get("gate") == gid]

@@ -54,6 +54,8 @@ fallback for those cases.
 
 ## Known limits
 
+- Both items go through the item-creation duplicate check (`backlog-dedup.md`): if an open item already covers it, a note is added and the old id reported, ⛔ without changing its auto-dispatch switch.
+  The code-change item ⛔ is never merged into another expert's item.
 - With an empty candidate set (the request touches no domain capability, e.g. a pure Gideon tooling change)
   `needs_ops` can only be `false` — the model has no way to invent an expert. Deliberate: better a single
   `kind=feature` item than a config task for a domain that does not exist.

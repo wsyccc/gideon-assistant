@@ -1,16 +1,16 @@
-# Gideon's own model tier table: holds only the schema and the first-run seed values.
-# Source of truth = table gideon.model_tier in the gideon DB on the NAS (every runner call on every host reads it; local cache <state dir>/agents/models-cache.json).
-# Fully separate from dev-harness's tier table / ~/.codex/config.toml: no imports, no writes to their store.
-# To change a value: bin/gideon-dev models set <tier> --model M [--effort E] (read back after write, audited, owner notified). Do not edit here (this is only a fallback when the DB lacks a tier).
-# Tier = <backend>.<purpose>; default = normal calls, review = strong-model review (dev-review / high-tier review / coordinator analysis / fix sessions); dev = dispatched dev sessions.
-# Policy: every cloud reasoning tier is permanently capped at high (no xhigh / max); astra is never used.
-# Coding = claude-opus-5-5 high -> gemini-4-neon high; codex max gpt-6.2-sol high (chores gpt-6-luna high);
-# claude max claude-opus-5-5 high; gemini max gemini-4-neon high; the runtime workhorse is still local Qwen4 on friday.
-# Allowed effort: codex none/minimal/low/medium/high, claude low/medium/high, agy low/medium/high (modeltiers.EFFORTS; models set rejects others).
+# "Structure + initial seed" of Gideon's model tiers (only used for initialisation).
+# Model and reasoning effort have one source of truth = gideon.model_tier in the NAS gideon DB: every machine reads it on each call, falling back to the local snapshot
+# (<state dir>/agents/models-cache.json, saved on each successful DB read). Values here are written once, only **when the DB lacks that tier**;
+# ⛔ editing this does not change models (no effect on tiers already in the DB). To change: `bin/gideon-dev models set <tier> --model M [--effort E]` or the HA panel.
+# What is in use now: `bin/gideon-dev models show` / `models panel`. Tier levels and engine order: docs/design/model-panel.md.
+# tier = <backend>.<purpose>; default = ordinary calls, review = strong-model review (dev-review / high-tier review / coordinator analysis / fix sessions),
+# dev = dev sessions started by dispatch, doctor = the correction expert.
+# Business rule (code in modeltiers): cloud reasoning permanently capped at high (no xhigh / max), never astra.
+# effort values: codex none/minimal/low/medium/high, claude low/medium/high, agy low/medium/high (modeltiers.EFFORTS).
 
 [tier."codex.default"]
 backend = "codex"
-model = "gpt-6-luna"
+model = "gpt-6.2-sol"
 effort = "high"
 
 [tier."codex.review"]
@@ -18,24 +18,24 @@ backend = "codex"
 model = "gpt-6.2-sol"
 effort = "high"
 
-[tier."codex.dev"]           # dispatched Codex dev sessions: both codex exec and exec resume pass -m (max gpt-6.2-sol high)
+[tier."codex.dev"]           # dispatch's Codex dev sessions: codex exec first round / exec resume both pass -m
 backend = "codex"
 model = "gpt-6.2-sol"
 effort = "high"
 
 [tier."claude.default"]
 backend = "claude"
-model = "claude-sonnet-5-5"
+model = "claude-sonnet-5-6"
 effort = "high"
 
 [tier."claude.review"]
 backend = "claude"
-model = "claude-opus-5-5"
+model = "claude-opus-5-6"
 effort = "high"
 
 [tier."claude.dev"]          # dispatched dev sessions: both claude -p and --resume pass --model (permanently capped at high)
 backend = "claude"
-model = "claude-opus-5-5"
+model = "claude-sonnet-5-6"
 effort = "high"
 
 [tier."qwen.default"]
@@ -43,13 +43,23 @@ backend = "qwen"
 model = ""        # empty = gateway default (~/.config/gideon/gateway.toml); the local thinking level is still set by the caller / runner.think_for
 effort = ""
 
-[tier."agy.default"]          # agy read-only consult backend (consult chain Codex -> agy -> Claude). Max gemini-4-neon high
+[tier."agy.default"]          # agy ordinary calls (started with consulting, then joined the main chain qwen → codex → agy → claude)
 backend = "agy"
 model = "gemini-4-neon-high"  # the model name carries its thinking level; effort stays empty (no --effort)
 effort = ""
 
-# gideon-doctor (error-fixing expert): chain codex-sol 6.2 high -> neon 4 high -> opus 5.5 high.
-# Chain doctor.run.CHAIN = codex -> agy -> claude, each reading <backend>.doctor; no Qwen (weak-signal rechecks use local qwen.default).
+[tier."agy.review"]           # strong-model review (dev-review / high-tier review / coordinator analysis; REVIEW_CHAIN codex → agy → claude).
+backend = "agy"               # the model name carries its effort, capped at -high; ⛔ carbon
+model = "gemini-4-neon-high"
+effort = ""
+
+[tier."agy.dev"]              # agy dev / expert sessions of dispatch / ask
+backend = "agy"               # the model name carries its effort, leave effort empty (agy rejects a second --effort)
+model = "gemini-helium-medium"
+effort = ""
+
+# gideon-doctor correction expert: chain doctor.run.CHAIN = codex → agy → claude, all three read <backend>.doctor;
+# no Qwen (weak-signal review uses local qwen.default).
 [tier."codex.doctor"]
 backend = "codex"
 model = "gpt-6.2-sol"
@@ -62,5 +72,5 @@ effort = ""
 
 [tier."claude.doctor"]
 backend = "claude"
-model = "claude-opus-5-5"
+model = "claude-opus-5-6"
 effort = "high"

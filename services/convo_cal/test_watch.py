@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import sys
 from datetime import date
+
+import pytest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -347,7 +349,7 @@ def _spool_renamed(tmp_path):
                                 "text": "Hi! Let me know about December."},
                                {"id": "msg.2", "sender": "Mia's Dad", "sender_id": "person.us-alex", "created": "2026-11-10T21:00:00",
                                 "text": "We can't make it on December 5th, please cancel that lesson."}], d=tmp_path)
-    return W.klasso_threads({**CONF, "contact": [{**CONF["contact"][0], "klasso_names": ["Ms. Lee"]}]}, d=tmp_path)[0]
+    return W.klasso_threads({**CONF, "contact": [{**CONF["contact"][0], "klasso_ids": ["person.lee"]}]}, d=tmp_path)[0]
 
 
 def test_klasso_side_by_person_id_not_display_name(tmp_path):
@@ -361,15 +363,14 @@ def test_klasso_side_by_person_id_not_display_name(tmp_path):
 
 
 def test_klasso_side_unregistered_or_lookalike_is_unsure():
-    # Fails if: without self_ids a stranger counts as "them" (a renamed us becomes them); a name like ours with an unregistered id counts as them / us
-    # only Alex registered: Sam renamed ("Mia's Mom") must not count as their announcement
-    sn, ids, tch = ["alex", "sam"], {"person.us-alex"}, ["ms. lee"]
-    assert W.klasso_side("Ms. Lee", "person.lee", sn, set(), tch) == "?"            # our ids not registered: nobody can be identified
-    assert W.klasso_side("Alex Smith", "person.other", sn, ids, tch) == "?"         # looks like us, id not registered (impersonation)
-    assert W.klasso_side("Ms. Lee", "", sn, ids, tch) == "?"                        # no id
-    assert W.klasso_side("Mia's Mom", "person.us-sam", sn, ids, tch) == "?"     # unregistered us, renamed: not a registered teacher
-    assert W.klasso_side("Whoever", "person.us-alex", sn, ids, tch) == "us"
-    assert W.klasso_side("Ms. Lee", "person.lee", sn, ids, tch) == "them"
+    # Red if: an unregistered account counts as them (a renamed us / a parent posing as a teacher becomes them); a name like ours with an unregistered id counts as them / us
+    ids, tch = {"person.us-alex"}, {"person.lee"}
+    assert W.klasso_side("person.other", ids, tch) == "?"                    # unregistered account (whatever its name)
+    assert W.klasso_side("", ids, tch) == "?"                                # no id
+    assert W.klasso_side("person.lee", ids, set()) == "?"                    # no teacher id registered: nobody can be identified
+    assert W.klasso_side("person.us-alex", ids, tch) == "us"
+    assert W.klasso_side("person.us-alex", ids, ids) == "us"                # filled in on both sides: counts as us (⛔ our own proposal as an announcement)
+    assert W.klasso_side("person.lee", set(), tch) == "them"
 
 
 def test_cancel_finds_occurrence_moved_far_away():
@@ -489,3 +490,189 @@ def test_bcc_to_contact_is_real_conversation():
     h = W.IM.parse_headers(b"From: W <alex@example.com>\r\nTo: alex@example.com\r\nBcc: teacher.jamie@example.org\r\n\r\n")
     assert W.to_self_only(h) is False
     assert W.to_self_only({**h, "cc": []}) is True
+
+
+# ---------------------------------------------------------------- unified entry for family messages
+
+class FakeImapById(FakeImap):
+    """Search by Message-ID: only HEADER Message-ID "<101@x>" is accepted."""
+    def uid(self, cmd, *args):
+        if cmd == "SEARCH" and args[1:3] == ("HEADER", "Message-ID"):
+            self.searched = args[3]
+            return "OK", [b"101" if args[3] == '"<101@x>"' else b""]
+        return super().uid(cmd, *args)
+
+
+def test_thread_for_message_by_message_id_only_for_contacts():
+    # Red if: the Gmail mail's thread is not found (the entry graph's conversation-calendar branch cannot run); non-teacher mail is threaded too; a Message-ID with quotes / spaces goes into the IMAP command as is
+    c = FakeImapById()
+    th = W.thread_for_message(c, "<101@x>", "teacher.jamie@example.org", CONF)
+    assert th["key"] == "gmail:777" and [m["side"] for m in th["msgs"]] == ["them", "us"] and c.searched == '"<101@x>"'
+    assert W.thread_for_message(FakeImapById(), "<101@x>", "stranger@x.com", CONF) is None
+    assert W.thread_for_message(FakeImapById(), '<a" OR ALL "b>', "teacher.jamie@example.org", CONF) is None
+
+
+def test_waits_for_gmail_on_fresh_teacher_mail_then_gives_up():
+    # Red if: a new teacher mail is judged and pushed before Gmail has seen it (the Gmail round pushes its summary again = two); or waits forever when Gmail is down (the calendar change goes untold)
+    from gideon.msgentry import ledger as L
+    from datetime import datetime as _dt
+    e = Env()
+    th = thread()
+    sent = _dt.strptime(th["msgs"][0]["when"], "%Y-%m-%d %H:%M").replace(tzinfo=T.K.TZ).timestamp()
+    lg = L.memory_ledger()
+    run = lambda now: W.run(threads=[th], st=e.st, conf=CONF, today=TODAY, classify=e.classify, read_events=lambda d, days=15: list(e.events),
+                            execute=e.execute, push=e.push, save=lambda: None, write=True, ledger=lg, now_ts=now)
+    assert run(sent + 600) == 0 and e.prompts == [] and e.pushes == []
+    with lg() as led:
+        led.mark("gmail.msg:<m1>", "seen", by="gmail-watch")             # Gmail saw it (muted / ad): no need to wait
+    assert run(sent + 700) == 0 and len(e.pushes) == 1
+    e2, lg2 = Env(), L.memory_ledger()
+    assert W.run(threads=[thread()], st=e2.st, conf=CONF, today=TODAY, classify=e2.classify, read_events=lambda d, days=15: list(e2.events),
+                 execute=e2.execute, push=e2.push, save=lambda: None, write=True, ledger=lg2,
+                 now_ts=sent + W.GMAIL_WAIT_MIN * 60 + 1) == 0 and len(e2.pushes) == 1
+
+
+def test_own_calendar_write_recorded_and_thread_marked_said():
+    # Red if: a change written by the conversation calendar is not in the shared ledger (caldiff treats it as external); convo-said not recorded after telling (Gmail pushes the summary again)
+    from gideon.msgentry import ledger as L
+    e, lg = Env(), L.memory_ledger()
+    W.run(threads=[thread()], st=e.st, conf=CONF, today=TODAY, classify=e.classify, read_events=lambda d, days=15: list(e.events),
+          execute=e.execute, push=e.push, save=lambda: None, write=True, ledger=lg)
+    with lg() as led:
+        (own,) = led.own()
+        assert own["op"] == "cancel" and own["day"] == "2026-12-05" and own["rid"].startswith("convo-cancel-") and "Makeup lesson" in own["source"]
+        assert led.status("gmail.msg:<m1>") == "convo-said" and led.find(["gmail.thread:1000000000000000001"])
+
+
+def test_thread_for_message_needs_exact_message_id_in_thread():
+    # Red if: IMAP HEADER search matches substrings, and the thread holding "<101@x>" found for "<10@x>" is taken as it (judging / editing the calendar with another thread)
+    class Loose(FakeImapById):
+        def uid(self, cmd, *args):
+            if cmd == "SEARCH" and args[1:3] == ("HEADER", "Message-ID"):
+                return "OK", [b"101"]
+            return super().uid(cmd, *args)
+    assert W.thread_for_message(Loose(), "<10@x>", "teacher.jamie@example.org", CONF) is None
+    assert W.thread_for_message(Loose(), "<101@x>", "teacher.jamie@example.org", CONF)["key"] == "gmail:777"
+
+
+def test_future_dated_mail_does_not_make_cron_wait():
+    # Red if: a teacher mail with a future Date header (wrong clock / zone) keeps the scheduled round waiting for Gmail (now - ts negative, forever < cap)
+    from gideon.msgentry import ledger as L
+    from datetime import datetime as _dt
+    e, th = Env(), thread()
+    sent = _dt.strptime(th["msgs"][0]["when"], "%Y-%m-%d %H:%M").replace(tzinfo=T.K.TZ).timestamp()
+    assert W.run(threads=[th], st=e.st, conf=CONF, today=TODAY, classify=e.classify, read_events=lambda d, days=15: list(e.events),
+                 execute=e.execute, push=e.push, save=lambda: None, write=True, ledger=L.memory_ledger(), now_ts=sent - 7200) == 0
+    assert len(e.pushes) == 1
+
+
+def test_note_days_only_items_actually_handled():
+    # Red if: dates of past / not-ours / withdrawn-never-written items are also given to caldiff as "handled by conversation calendar" → other changes that day are dropped unasked
+    past = {**CANCEL, "date": "2026-11-01", "summary_zh": "11 月 1 日的早过去了"}
+    gone = {**CANCEL, "status": "withdrawn", "date": "2026-12-19", "summary_zh": "撤了的 12-19"}
+    other = {**CANCEL, "kind": "new", "date": "2026-12-12", "new_date": "2026-12-12", "new_start": "10:00", "summary_zh": "对方宣布的新活动"}
+    e = Env({"items": [gone, CANCEL, past, other]})                              # withdrawn item first: nothing has been written yet then
+    th = thread()
+    assert W.process(th, e.st, CONF, TODAY, classify=e.classify, read_events=lambda d, days=15: list(e.events),
+                     execute=e.execute, write=True)
+    assert e.st["threads"][th["key"]]["note"]["days"] == ["2026-12-05"]
+
+
+def test_on_write_failure_keeps_note_and_create_date_falls_back():
+    # Red if: own_cal raises after a successful calendar write (ledger lock busy) → note not saved, calendar changed and nobody told; a make-up with only date, no new_date, leaves own_cal without a date
+    from gideon.msgentry import ledger as L
+    e, th = Env(), thread()
+    saved = []
+
+    def boom(*a):
+        raise L.LedgerBusy("锁忙")
+    assert W.process(th, e.st, CONF, TODAY, classify=e.classify, read_events=lambda d, days=15: list(e.events),
+                     execute=e.execute, write=True, save=lambda: saved.append(list(e.st["threads"][th["key"]]["note"]["done"])),
+                     on_write=boom)
+    assert e.st["threads"][th["key"]]["note"]["done"] and saved and saved[-1]
+    lg = L.memory_ledger()
+    W.own_writer(lg)({"op": "create", "line": "补课", "params": {}}, "rid-1", th, {"date": date(2026, 12, 20), "new_date": None})
+    with lg() as led:
+        assert led.own()[0]["day"] == "2026-12-20"
+
+
+def test_cron_outbox_saved_before_entry_records_said():
+    # Red if: the scheduled round tells the entry graph "pushed" after only putting the notice in the in-memory outbox → crash after recording convo-said, outbox not saved, Gmail thinks it was said → notice lost
+    from contextlib import contextmanager
+    from gideon.msgentry import ledger as L
+    e, inner, saved = Env(), L.memory_ledger(), []
+
+    @contextmanager
+    def lg():
+        with inner() as led:
+            def mark(*a, **k):
+                raise RuntimeError("crashed while recording")
+            led.mark = mark
+            yield led
+    with pytest.raises(RuntimeError):
+        W.run(threads=[thread()], st=e.st, conf=CONF, today=TODAY, classify=e.classify, read_events=lambda d, days=15: list(e.events),
+              execute=e.execute, push=e.push, save=lambda: saved.append(len(e.st["outbox"])), write=True, ledger=lg)
+    assert saved and saved[-1] == 1
+
+
+def test_failed_write_still_retrying_not_counted_as_handled_day():
+    # Red if: a failed calendar write (will retry, nobody told) counts as "handled by conversation calendar" → caldiff drops that day's confirm item although the calendar was not changed
+    e = Env()
+    e.exec_status = "failed"
+    th = thread()
+    W.process(th, e.st, CONF, TODAY, classify=e.classify, read_events=lambda d, days=15: list(e.events), execute=e.execute, write=True)
+    assert e.st["threads"][th["key"]]["note"]["days"] == []
+
+
+def test_confirmed_makeup_clashing_mia_schedule_is_held_not_written():
+    # A make-up both sides agreed goes through the clash-check subgraph first; clashes with Mia's existing plans → not written, ask once (decided on the card), the same reason asked only once;
+    # the card carries this write (same request_id; when Alex picks "add anyway" the card writes it, later re-judging is a replay).
+    # Red if: written despite the clash / asked every round / the card's request_id differs from this service's (two events)
+    e = Env({"items": [CONFIRMED]})
+    seen = []
+
+    def gate(new, today):
+        seen.append(new)
+        return {"verdict": "held", "ask": "cx-1", "clashes": [{"old_title": "After school"}]}
+    W.run(threads=[thread(("them", T.OK))], st=e.st, conf=CONF, today=TODAY, classify=e.classify,
+          read_events=lambda d, days=15: list(e.events), execute=e.execute, push=e.push, save=lambda: None, write=True, conflict=gate)
+    assert e.calls == [] and "After school" in e.pushes[0][1] and "冲突卡" in e.pushes[0][1] and "私信" not in e.pushes[0][1]
+    assert seen[0]["slots"] == [{"start": "2026-11-27T13:45:00", "end": "2026-11-27T14:15:00"}]
+    assert seen[0]["ops"][0]["rid"].startswith("convo-new-") and seen[0]["ops"][0]["cap"] == "calendar.create_event"
+    W.run(threads=[thread(("them", T.OK), ("them", "see you"))], st=e.st, conf=CONF, today=TODAY, classify=e.classify,
+          read_events=lambda d, days=15: list(e.events), execute=e.execute, push=e.push, save=lambda: None, write=True, conflict=gate)
+    assert e.calls == [] and len(e.pushes) == 1
+
+
+def test_confirmed_makeup_cleared_by_conflict_check_is_written_with_same_rid():
+    # Red if: no clash (or Alex chose add anyway) yet not written / request_id changed
+    e = Env({"items": [CONFIRMED]})
+    seen = []
+
+    def gate(new, today):
+        seen.append(new)
+        return {"verdict": "clear"}
+    W.run(threads=[thread(("them", T.OK))], st=e.st, conf=CONF, today=TODAY, classify=e.classify,
+          read_events=lambda d, days=15: list(e.events), execute=e.execute, push=e.push, save=lambda: None, write=True, conflict=gate)
+    assert [c[0] for c in e.calls] == ["calendar.create_event"] and e.calls[0][2] == seen[0]["ops"][0]["rid"]
+
+
+def test_conflict_card_not_sent_is_retried_not_marked_asked():
+    # Red if (dev-review round 1): clash found but the card was not sent (unsent) yet recorded as "asked" with its signature → nobody is ever asked about this item and it is never written
+    e = Env({"items": [CONFIRMED]})
+    th = thread(("them", T.OK))
+    gate = lambda new, today: {"verdict": "held", "unsent": True, "clashes": [{"old_title": "After school"}]}
+    complete = W.process(th, e.st, CONF, TODAY, classify=e.classify, read_events=lambda d, days=15: list(e.events),
+                         execute=e.execute, write=True, conflict=gate)
+    assert complete is False and e.calls == []
+    items = (e.st["threads"].get(th["key"]) or {}).get("items") or {}
+    assert not any(v.get("status") == "ask" for v in items.values())
+
+
+def test_conflict_identity_has_no_retry_suffix():
+    # Red (dev-review round 3): clash identity uses the write rid with -r<n> → after a failed write and retry the same class gets another clash card
+    seen = []
+    p = {"cap": "calendar.create_event", "rid": "convo-new-abc", "line": "x",
+         "params": {"title": "补课", "date": "2026-11-27", "start": "13:45", "duration_min": 30}}
+    W._clash(p, "convo-new-abc-r2", {"contact": {"label": "老师"}}, lambda new, today: seen.append(new) or {"verdict": "clear"}, TODAY)
+    assert seen[0]["key"] == "convo-new-abc" and seen[0]["ops"][0]["rid"] == "convo-new-abc-r2"

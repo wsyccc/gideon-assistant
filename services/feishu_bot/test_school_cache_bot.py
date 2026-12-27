@@ -9,9 +9,12 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 T = importlib.import_module("feishu_bot.test_bot")
+DA = importlib.import_module("feishu_bot.deepanswer")
 FakeLlm, FakeEx, ev, run, reg, call = T.FakeLlm, T.FakeEx, T.ev, T.run, T.reg, T.call
 from feishu_bot import bot as B  # noqa: E402
 
@@ -108,3 +111,75 @@ def test_klasso_search_falling_back_to_old_cache_is_not_a_live_check(reg, tmp_pa
     tag, fs, _ = run(ev("我怎么看到老师说改时间了", mid="om_2"), reg, llm, ex=ex, tmp=tmp_path)
     assert "没能实时查" in fs.replies[-1][1]
     assert "om_root" in json.loads((tmp_path / "cache_threads.json").read_text())
+
+
+def test_deep_answer_built_on_cache_is_recorded(reg, tmp_path, monkeypatch):
+    # Red if: the local tier did not use the cache but the deep answer did -> topic not noted, the next doubting message won't force a live lookup
+    monkeypatch.setattr(B.SCACHE, "prefetch_block", lambda text, **kw: "")
+
+    def deep(question, ctx, reply, calls, **k):
+        out = DA.Answered("书展 11 月 5 日。")
+        out.from_cache = True
+        return out
+    monkeypatch.setattr(B, "DEEP_AGENT", deep)
+    llm = FakeLlm({"content": "不确定。"}, {"content": "不确定。"}, {"content": "不确定。"})
+    tag, fs, ex = run(ev("书展是什么时候"), reg, llm, tmp=tmp_path)
+    assert tag == "replied" and "11 月 5 日" in fs.replies[-1][1] and "school.cache_search" not in [c[0] for c in ex.calls]
+    assert "om_root" in json.loads((tmp_path / "cache_threads.json").read_text())
+
+
+def _cached_deep(question, ctx, reply, calls, **k):
+    out = DA.Answered("书展 11 月 5 日。")
+    out.from_cache = True
+    return out
+
+
+class _DownLlm:
+    def chat(self, *a, **k):
+        from gideon.gateway.llm import LLMUnavailable
+        raise LLMUnavailable("down")
+
+
+@pytest.mark.parametrize("client_fails", [False, True])
+def test_local_model_down_deep_answer_from_cache_is_recorded(reg, tmp_path, monkeypatch, client_fails):
+    # Red if: local model unavailable (while answering / client can't even be built) -> fallback deep answer from cache, topic not noted (the next doubt won't force live)
+    monkeypatch.setattr(B.SCACHE, "prefetch_block", lambda text, **kw: "")
+    monkeypatch.setattr(B, "DEEP_AGENT", _cached_deep)
+
+    def factory():
+        if client_fails:
+            _DownLlm().chat()
+        return _DownLlm()
+    fs = T.FakeFs()
+    B.handle_event(ev("学校书展是什么时候"), fs=fs, reg=reg, executor=FakeEx(reg), llm_factory=factory, state=tmp_path)
+    assert "11 月 5 日" in fs.replies[-1][1]
+    assert "om_root" in json.loads((tmp_path / "cache_threads.json").read_text())
+
+
+def test_cached_deep_answer_not_recorded_when_send_fails(reg, tmp_path, monkeypatch):
+    # Red if: topic noted before the send -> an answer the parent never saw treated as "the previous reply"
+    monkeypatch.setattr(B.SCACHE, "prefetch_block", lambda text, **kw: "")
+    monkeypatch.setattr(B, "DEEP_AGENT", _cached_deep)
+
+    class Broken(T.FakeFs):
+        def reply_text(self, mid, text, *, key, in_thread=True):
+            raise RuntimeError("feishu down")
+    try:
+        B.handle_event(ev("学校书展是什么时候"), fs=Broken(), reg=reg, executor=FakeEx(reg), llm_factory=_DownLlm, state=tmp_path)
+    except RuntimeError:
+        pass
+    path = tmp_path / "cache_threads.json"
+    assert not path.exists() or "om_root" not in json.loads(path.read_text())
+
+
+def test_repeat_reask_drops_deep_cache_flag(monkeypatch):
+    # Red if: after the cache deep answer is replaced by a live re-answer for repetition, the topic is still noted as cache
+    from types import SimpleNamespace as N
+
+    from feishu_bot import turnanswer as TA
+    fresh = N(text="实时查到改到 11 月 12 日", calls=[], mail_unread=False, unsure=False, degraded="")
+    turn = N(brief=None, course=None, system=False, held=[], llm_down=False, mail_fix=None, superseded=lambda: False,
+             repeated=lambda t: t == "旧答案", text="旧答案", prompt_ctx="", base_llm=object(), turn_meta={},
+             ask=lambda *a, **k: fresh, r=N(calls=[]), ev={"text": "书展呢"}, deep_found={"cache": True})
+    TA.repeat_gate(turn)
+    assert turn.text == fresh.text and not turn.deep_found.get("cache")

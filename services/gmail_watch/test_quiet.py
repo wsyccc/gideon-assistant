@@ -11,7 +11,7 @@ from services.gmail_watch.test_watch import CONF, TODAY, Env, W, msg
 
 # ---- mute list / preference muting / weekly reminder
 WS = "noreply@broker.example"
-CONF2 = {**CONF, "mute": {"domains": ["bclaconnect.ca"], "names": ["Newsy"], "addresses": []},
+CONF2 = {**CONF, "mute": {"domains": ["association.example"], "names": ["Newsy"], "addresses": []},
          "preference": [{"text": "ExampleBroker 每周二定投成功的成交确认不用推"}],
          "preference_exceptions": {"keywords": ["failed", "declined", "insufficient", "unsuccessful", "失败"]},
          "expect": [{"name": "ws", "domain": "broker.example", "weekday": 1, "remind_weekday": 2, "remind_hour": 7, "title": "没看到成交确认"}]}
@@ -27,7 +27,7 @@ def test_mute_list_skips_before_model_and_before_child(tmp_path):
     p = tmp_path / "s.json"
     e = Env({1: msg("<1@x>")})
     run2(e, p)
-    e.conn.mails[2] = msg("<2@x>", frm="do-not-reply@bclaconnect.ca", subj="CBC")
+    e.conn.mails[2] = msg("<2@x>", frm="do-not-reply@association.example", subj="CBC")
     assert run2(e, p) == 0 and e.pushes == [] and e.prompts == [] and "<2@x>" in W.load_state(p)["seen"]
 
 

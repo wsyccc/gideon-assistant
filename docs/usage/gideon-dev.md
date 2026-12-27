@@ -84,23 +84,53 @@
 
 ## gmail.send_reply
 - Summary: Send an English email reply (Alex OKs)
-- Purpose: When Alex asks you to reply to an email. The draft is shown to Alex verbatim and sent only after he replies 「做」 (do it); Alex only. Before drafting, read the thread and his past replies with gmail.read_thread.
+- Purpose: When Alex asks you to reply to an email. The draft is shown to Alex verbatim and sent only after he clicks the confirm card; Alex only. Before drafting, read the thread and his past replies with gmail.read_thread.
 - Asks: 「帮我回 Jamie,周三可以」(tell Jamie Wednesday works)「回这封邮件说我们选 B」(reply that we pick B)
-- Params: to = one recipient (original sender for a reply); body = full English text (<=1500 chars); subject = omit for replies (auto Re: subject), only for new mail; in_reply_to = original Message-ID, omitted = this person's latest message.
+- Params: to = one recipient (original sender for a reply); body = full English text (<=1500 chars); subject = omit for replies (auto Re: subject), only for new mail; in_reply_to = original Message-ID, omitted = this person's latest message; attachments = built by the system from images Alex sent, ⛔ never fill.
   e.g. {"to":"jamie@example.com","body":"Hi Jamie, Wednesday works for us. Thanks, Alex","in_reply_to":"<abc@mail.gmail.com>"}
-- Returns: to / subject / message_id (this mail) / in_reply_to / thread (threaded or not); already_sent: true = sent before, not resent. Recipients verified from Sent.
-- Pitfalls: ⛔ no bulk / CC; recipient must be in the original thread; no prior contact and no subject = not sent; Sam's 「做」 doesn't count; unclear after sending ⛔ don't retry, read back first; never invent dates / options.
+- Returns: to / subject / message_id (this mail) / in_reply_to / thread (threaded or not); already_sent: true = sent before, not resent. Recipients verified from Sent. unknown + pending=true = handed off, not readable back yet; rechecked within 1h and reported in this thread: say "sent, verifying", ⛔ don't call again.
+- Pitfalls: ⛔ no bulk / CC; recipient must be in the original thread; no prior contact and no subject = not sent; Sam's click doesn't count; unclear after sending ⛔ don't retry, read back first; never invent dates / options.
 - Related: gideon-dev/gmail-smtp-send-reply-readback, gideon-dev/elsa-mail-reply-code-pins-target
+
+## gmail.send
+- Summary: Send mail from Alex's box (sent on card click)
+- Purpose: The mail-compose flow lands here when Alex / Sam says "send X an email" in Feishu; ⛔ don't call it from chat (the flow supplies recipients / body / attachments; direct calls are refused).
+- Asks: 「给我另一个邮箱发封中文邮件,附上这张图」(mail my other address in Chinese with this picture)「发给 a@x.com,抄送 b@y.com,说周三见」(send to a@x.com, cc b@y.com, say see you Wednesday)
+- Params: to / cc = comma-separated addresses (10 total max); subject, body = full text; in_reply_to = Message-ID of the mail to thread on (omit for new mail); attachments = names saved by the system from Feishu images / files, ⛔ never fill.
+  e.g. (dev test, to yourself only): {"to":"alex.alt@example.com","subject":"test","body":"Hello, …"}
+- Returns: to / cc / subject / message_id / attachments (count); verify's subject_ok / to_ok / cc_ok / attachments_ok read the Gmail Sent copy; refused = rejected addresses (result unknown, ⛔ don't resend).
+- Pitfalls: only Alex's click counts (Sam's cards go to Alex's DM); unclear after sending ⛔ don't call again; vs gmail.send_reply: same thread, one recipient, images only, Alex's DM = send_reply, else this. See docs/design/gmail-send.md.
+- Related: gideon-dev/gmail-smtp-send-reply-readback
+
+## gmail.search
+- Summary: Find old mail and recipients by content (Alex only)
+- Purpose: "Find that email about …", or sending mail to someone named without an address. Always start here for old mail: 「物业 / strata / 公寓」 (property manager / strata / condo) are content clues, ⛔ not sender addresses.
+- Asks: 「找下 strata 说天花板掉皮那封」(find the strata mail about the peeling ceiling)「给 Strata 那个邮件发封邮件」(mail the Strata address)
+- Params: topic = subject keywords (mail is mostly English, give English synonyms); terms = names / organizations / roles; sender = a full address he said or a mail showed, ⛔ no guessing; after / before = dates; hint_ids come from code.
+  e.g. {"terms":"Strata","topic":"ceiling, plaster, peeling"}
+- Returns: mails[] = hits (subject / sender / date / message_id / snippet; report_to = contact named in a noreply mail). Read the original by message_id and check subject, property and matter before answering. candidates[] = for sending: to = address, message_id goes to in_reply_to, confident=false = let him pick. note = why nothing hit, relay as is.
+- Pitfalls: empty mails only means these words missed, try others, ⛔ never say no such mail; similar topics may be another property, check snippet / original; sender_miss=true = that address missed; noreply isn't a recipient; error = search unavailable, not absent.
+- Related: gideon-dev/elsa-compose-mail-finds-recipient
 
 ## gmail.read_thread
 - Summary: Read a Gmail thread + past replies
 - Purpose: "What does this email say", and reading the original / Alex's tone before gmail.send_reply. For follow-ups in Gmail notification threads, read the original before answering. Alex only.
 - Asks: 「这封信让我选什么」(what does this email ask me to pick)「Jamie 上一封说的时间是几点」(what time did Jamie say)「帮我回这封」(reply to this; read first)
-- Params: message_id = original Message-ID (mail.message_id from the notification card, preferred); address = sender email, reads their latest message when there's no message_id; before = unix seconds, with address only messages before it count.
+- Params: message_id = original Message-ID (mail.message_id from the notification card, preferred); address = sender email (only a full address he said or you looked up, else gmail.search first), reads their latest message when there's no message_id; before = unix seconds, with address only earlier messages count; contact = contact email named in a notice's body that you'll write to, past-reply tone taken from it.
   e.g. {"message_id":"<abc@mail.gmail.com>"}; {"address":"jamie@example.com","before":"1762800000"}
 - Returns: found=false + reason = not found; complete=false + incomplete = the target mail wasn't fully read, ⛔ treat as unread. messages[] with from / alex / subject / date / text / payment; later = newer messages; style = past replies; reply gives to / in_reply_to / subject.
 - Pitfalls: give message_id or address; both given but sender mismatch = found=false; quotes are stripped from bodies; payment is extracted by code, ⛔ don't guess which card.
 - Related: gideon-dev/elsa-notify-followup-reads-original-mail, gideon-dev/elsa-mail-reply-code-pins-target
+
+## gmail.course_notices
+- Summary: List course closure / holiday mails (Alex only)
+- Purpose: "Is ballet off for Christmas", "what does EDC's mail say about holidays". The family calendar doesn't mean the provider isn't closed, check both. Use this, ⛔ don't read threads one by one.
+- Asks: 「圣诞节芭蕾课停吗」(is ballet off at Christmas)「EDC 有发放假邮件吗」(did EDC mail about holidays)
+- Params: course = course or provider name (required); days = lookback (default 120).
+  e.g. {"course":"芭蕾"}; {"course":"EDC","days":200}
+- Returns: hint = conclusion built by code, say it as is; notices[] with date / subject / topics / lines (original sentences); winter_notice=false and complete=true = no Christmas closure mail yet; complete=false = not all read, ⛔ don't say there is none.
+- Pitfalls: only providers with registered sender addresses, others are refused. No notice doesn't mean class runs: say "no notice yet".
+- Related: gideon-dev/gmail-course-mail-via-platform-sender
 
 ## school.klasso_reply
 - Summary: Reply to a teacher in Klasso (Alex OKs)
@@ -109,7 +139,7 @@
 - Params: body = full text (usually English, <=1500 chars, per Alex's intent); conv_id / teacher / teacher_id are filled by code from the notification, anything you pass is replaced; may be omitted.
   e.g. {"body":"Hi Ms. Morgan,\n\nThanks for letting us know.\n\nBest,\nAlex"}
 - Returns: held = awaiting confirmation (not sent). After running: succeeded = my latest message in the conversation reads back equal to the text; teacher = recipient; via_direct = announcement routed to the 1:1; already_sent = sent before, not resent.
-- Pitfalls: outside a Klasso teacher thread (DM / other notifications) it's refused: ⛔ don't promise to send; ask Alex to send in Klasso with copyable text; announcements without a 1:1 can't be answered; Sam's 「发」 doesn't count; unknown = sent but not read back, ⛔ don't retry, ask Alex to check Klasso; ⛔ never say "sent" while held.
+- Pitfalls: outside a Klasso teacher thread (DM / other notifications) it's refused: ⛔ don't promise to send; ask Alex to send in Klasso with copyable text; announcements without a 1:1 can't be answered; Sam's approval doesn't count; unknown = sent but not read back, ⛔ don't retry, ask Alex to check Klasso; ⛔ never say "sent" while held.
 - Related: gideon-dev/klasso-send-composer-readback, gideon-calendar/klasso-cdp-scraping
 
 ## backlog.list
@@ -119,7 +149,7 @@
 - Params: priority = only P0 / P1 / P2 / P3 (omitted = all); status = only open / doing / blocked (omitted = all three).
   e.g. {}; {"priority":"P0","status":"blocked"}
 - Returns: text = grouped text (【P1】 N items, each line "n. id status[·自动] title", 自动 = auto); ids = backlog ids in number order; total = count after filtering (may exceed what's listed). 「没有在办的排期。」 (no open items) = truly none.
-- Pitfalls: only open / doing / blocked; done / dropped via backlog.show; P0 fully listed, others max 12 per group, 「…另有 N 条没列」 (N more not listed) means more exist; titles over 46 chars truncated; ⛔ never invent numbers, they map only to this call's ids.
+- Pitfalls: only open / doing / blocked; done / dropped via backlog.show; P0 fully listed, others max 12 per group, 「…另有 N 条没列」 (N more not listed) means more exist (find with backlog.search); titles over 46 chars truncated; ⛔ never invent numbers, they map only to this call's ids.
 - Related: gideon-dev/coordinator-bot
 
 ## backlog.show
@@ -133,14 +163,25 @@
 - Related: gideon-dev/backlog-get-full-scan-poisoned-by-unrelated-row
 
 ## backlog.add
-- Summary: Create a backlog item (Alex approved)
-- Purpose: Create only after Alex explicitly says to record / dispatch it; ⛔ never without his confirmation. Dispatching needs a separate queue.add. Alex only. When Alex says "investigate the root cause / file it" in a notification thread, the code's investigation tier files it itself and replies with the id; don't create a second one.
+- Summary: Create a backlog item, deduped first (Alex approved)
+- Purpose: Create only after Alex says to record / dispatch it; ⛔ never without his confirmation. One call per matter, ⛔ don't split; an open item for the same matter gets a note instead. Dispatching needs queue.add. Alex only. For "investigate the root cause / file it" in a notification thread, code files it; don't add another.
 - Asks: 「把这个记成排期」(file this)「就这样派吧」(dispatch it like that)「写个 bug 单」(file a bug)
-- Params: title (required, truncated over 150 chars); kind = feature / bug / chore / idea / ops (default feature); priority = P0..P3 (default P1); expert = domain expert (default gideon-dev, aliases accepted, unknown returns the registry to choose from); acceptance = criteria, separated by semicolons or newlines; notes = Alex's words and evidence; auto = auto-dispatchable (default false).
-  e.g. {"title":"Auto-retry stuck dispatches","kind":"bug","priority":"P1","acceptance":"Redispatch after 10 min stuck; with tests","notes":"Alex's words: …"}
-- Returns: id = new backlog id (report it to Alex); title / auto echoed. The executor reads back that it exists with status=open; mismatch = unclear.
-- Pitfalls: ⛔ unclear outcome, don't rerun (creates duplicates), check backlog.list; empty title refused; wrong expert: pick from the returned registry; notes should quote Alex, not just summarize.
-- Related: gideon-dev/backlog-readback-not-get, gideon-dev/coordinator-bot
+- Params: title (required, truncated over 150 chars); kind = feature / bug / chore / idea / ops (default feature); priority = P0..P3 (default P1); expert = domain expert (default gideon-dev, aliases accepted); acceptance = criteria, split by semicolons or newlines; notes = 「Alex 原话:「…」」 (Alex's words) plus evidence, dedup relies on it; auto = auto-dispatchable (default false); distinct_from = ids Alex says are a different matter.
+  e.g. {"title":"Auto-retry stuck dispatches","kind":"bug","notes":"Alex 原话:「…」"}
+- Returns: id (must tell Alex); created = false means an existing item was reused and noted: follow message, ⛔ don't say it's new; message may name similar ids.
+- Pitfalls: ⛔ unclear outcome, don't rerun, check backlog.search; wrong expert: pick from the returned registry, don't guess; notes must quote Alex.
+- Related: gideon-dev/backlog-readback-not-get, gideon-dev/backlog-single-entry-dedup
+
+## backlog.search
+- Summary: Search open items by keyword / id (read only)
+- Purpose: "Is that filed / what's its id", dropping duplicates, or checking before filing. backlog.list shows only part of each group with cut titles; find items here. Alex only.
+- Asks: 「Gmail 搜索那张单号是多少」(id of the Gmail search item)「有没有关于邮件附件的排期」(anything filed on mail attachments)
+- Params: q = keywords (space separated, required), also item / thread ids; with_done = true includes recently finished ones.
+  e.g. {"q":"Gmail search"}; {"q":"noreply","with_done":true}
+- Returns: text = one line per item "id priority status full title"; ids; total (more than listed: add words). All-words matches first; any-word matches only if none.
+- Pitfalls: no hit only means these words missed; try others, ⛔ don't claim it was never filed.
+- Related: gideon-dev/backlog-single-entry-dedup
+
 
 ## backlog.note
 - Summary: Add a note to a backlog item
@@ -186,7 +227,7 @@
 - Summary: Append items to the dispatch queue
 - Purpose: When Alex says "dispatch 1, 2, 3 / dispatch bl-x"; map numbers to ids via the last backlog.list ids. Specific position: queue.insert_after. Alex only.
 - Asks: 「1、2、3 去派吧」(dispatch 1, 2, 3)「把 bl-x 派了」(dispatch bl-x)「这两条都排上」(queue both)
-- Params: ids = backlog ids, one or more (space or comma separated, bl- + 8 hex only).
+- Params: ids = backlog ids, one or more (space or comma separated, bl- + 8 hex only); only_open = true takes only ones still open (for decision cards, omit in chat).
   e.g. {"ids":"bl-1a2b3c4d"}; {"ids":"bl-1a2b3c4d, bl-5e6f7a8b"}
 - Returns: queued[] = actually queued; skipped{} = not queued + reason (done / dropped, not found, or involves public exposure / car control / spending / login authorization, which need Alex first). The executor reads back order.txt.
 - Pitfalls: items already queued move to the end; report every skipped item to Alex, ⛔ never route around authorization classes; non-auto items are switched to auto; read-back mismatch = unclear, ⛔ don't rerun.
@@ -231,3 +272,43 @@
 - Returns: running = dispatcher running; paused = auto-dispatch paused; current / current_title = item in progress (empty = idle); blocked[] = ids parked by the dispatcher (stuck / failed verification, not auto-picked); queue_len; recent[] = last 5 "id result" (verified / unverified / blocked / refused etc.).
 - Pitfalls: blocked is the dispatcher's mark and may differ from backlog status, see backlog.show for why; recent has only 5; ⛔ running=false only means no process right now, don't call it broken.
 - Related: gideon-dev/dispatch-park-shared-table-union, gideon-dev/dispatch-summary-card
+
+## notify.owner_decide
+- Summary: Send a do / don't card (do queues the item)
+- Purpose: Shared tooling (dev-harness upgrade patrol) calls it from code via bin/gideon-owner-dm decide when Alex must decide. If Alex already said to do it in chat, just act, ⛔ no card. Only an existing Gideon backlog item can be decided.
+- Asks: mostly code; 「node 跨主版本升级发张卡给我拍板」(card me to decide the node major upgrade)
+- Params: backlog = item id (required, open / blocked); title / body = card title and body (required, raw Markdown); source = caller; on_do = queue (default, do = queue.add) / note (do = just record); real = dev sessions only.
+  e.g. {"backlog":"bl-1234abcd","title":"node 22→24 needs you","body":"Major version…","source":"dev-harness"}
+- Returns: ask_id (bin/gideon-owner-dm status --ask shows state / choice / result); message_id = card; existing = same request already sent.
+- Pitfalls: done / dropped items or risky words (public / spending / car control) are refused; server only; unknown = card may be out, ⛔ don't recall; only Alex's click counts; item changed after sending = old card won't run (resend).
+- Related: gideon-dev/owner-dm-shared-relay
+
+## login.capture
+- Summary: Store a site login (Alex says "X is logged in")
+- Purpose: For 「知识星球登好了」-style messages. The system takes the registered cookie from friday's ego browser, stores it, reads it back, probes once. The Feishu entries call it from code, no confirm card. Not for how-to-log-in or login failures. Alex only.
+- Asks: 「知识星球登好了」(Zsxq is logged in)「美卡101 我重新登了」(I logged into 美卡101 again)「按你说的登了」(logged in as you said, after an expiry reminder)
+- Params: source = source id (required, only zsxq = 知识星球 now; take it from thread context, unsure = ask Alex).
+  e.g. {"source":"zsxq"}
+- Returns: message = plain reply for Alex (connected, expiry date); sha16 = first 16 of the sha256; expires_on; probe_ok (false: saved, message says why the probe failed); changed = false = already stored.
+- Pitfalls: not logged in / wrong account = failed 「没找到登录 cookie」 (no login cookie): relay it, ask him to scan in friday's ego; ⛔ never ask for cookie / F12 / commands; value never in replies or logs; unknown ⛔ don't recall, check later; needs ego://flags/#allow-ego-node-cdp-cookie-reads.
+- Related: gideon-dev/site-login-ego-capture
+
+## mcpgw.confirm_request
+- Summary: Confirm card for public MCP writes (gateway only)
+- Purpose: Called only by the public MCP gateway. In chat use the write capability itself (it holds for confirmation), ⛔ not this.
+- Asks: none, Alex never asks for it; for "the mail I asked for from the car" use mcpgw.confirm_status.
+- Params: tool = MCP tool name (confirm class only, e.g. backlog_add); args = JSON string of its arguments; client = OAuth client id; family = that authorization (filled by the gateway); real = dev sessions only.
+  e.g. {"tool":"backlog_add","args":"{\"title\":\"…\"}"}
+- Returns: task_id (mc-…) and message_id = card sent, ⛔ not done.
+- Pitfalls: bad arguments, a calendar event that can't be found, or over 5000 chars = refused, no card; unclear ⛔ don't resend (two cards).
+- Related: gideon-dev/mcp-owner-profile-confirm-cards
+
+## mcpgw.confirm_status
+- Summary: Check where an MCP confirm task stands (read only)
+- Purpose: Alex asks whether something requested from the car / ChatGPT is done, and there's a task id.
+- Asks: 「任务 mc-1a2b3c4d5e6f 做了没」(is task mc-… done)
+- Params: task_id = mc- + 12 hex.
+  e.g. {"task_id":"mc-1a2b3c4d5e6f"}
+- Returns: status = waiting_for_confirmation / running / succeeded / cancelled / not_executed (expired, entry off, target changed) / expired / unknown (⛔ don't redo); action = category; detail = reason or result.
+- Pitfalls: no title search, ids only; wrong id returns "no such task id".
+- Related: gideon-dev/mcp-owner-profile-confirm-cards

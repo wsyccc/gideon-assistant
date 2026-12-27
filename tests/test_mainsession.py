@@ -134,3 +134,11 @@ def test_main_git_commit_grants_token_in_target_repo(root, monkeypatch):
     subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
     _pre_bash(monkeypatch, {**MAIN, "cwd": str(root), "tool_input": {"command": "git commit -m x"}})
     assert MS.has_commit_grant(root.resolve(), "main-1")
+
+
+def test_main_session_is_told_to_record_model_mistakes():
+    # red if: the main session preamble loses the "record wrong model answers in the mistake book" line, or dev sessions get it too
+    from gideon.dev import hooks
+    hint = "- Alex points out a wrong model answer →"            # match the hint line: dev sessions carry progress.md, which may mention the command name
+    assert hint in hooks.session_context(dev=False)
+    assert hint not in hooks.session_context()

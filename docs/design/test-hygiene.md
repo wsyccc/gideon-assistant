@@ -8,14 +8,13 @@
 
 ## Why
 
-- **Test hygiene**: `tests/conftest.py` already installs the network seal (sockets only to loopback; no ssh/curl/psql etc.) and gives every test a
-  `tmp_path` state dir (`_gideon_test_env`, autouse). New tests **can bypass this without noticing**: bare `os.environ[...]` edits (without
+- **Test hygiene**: the repo-root `conftest.py` installs the network seal for `tests/` and `services/` and gives every test a
+  `tmp_path` state dir. New tests **can bypass this without noticing**: bare `os.environ[...]` edits (without
   `monkeypatch`, not guaranteed to be restored, leaking into later cases on the same worker), hard-coded absolute paths as write targets (no
   `tmp_path`, unaffected by `TMPDIR`, possibly writing into the real `~/.local/state/gideon`). Both are typical "well-meaning agent took a wrong
   turn" shapes, worth a static lint that goes red while the test is being written rather than after state is polluted.
-- **Lock the seal's legs**: the socket / psql legs of `conftest.py` used to be **only tested indirectly** (`test_outbound_seal_blocks_ssh` covers
-  ssh via `subprocess.Popen`; `test_seal_still_blocks_psql_to_real_hosts` lives in `test_backlog_db.py`). Direct regression locks for both are
-  gathered in `test_test_hygiene.py`, so breaking `guarded_connect`/`BLOCKED_CMDS` in `conftest.py` blows up in this one file.
+- `test_test_hygiene.py` checks the socket and psql blocks directly. `services/test_outbound_seal.py` checks in the services subtree
+  that SSH and similar commands are blocked before the process starts.
 - **Doc default parity**: the lesson (quoted in the `docdefaults.py` docstring) -- "docs can say four different things without complaint; a parity
   lock can't". Gideon's docs are still small, but `--nudge-idle-min` defaulting to 20, `AgentTask.tools` defaulting to `none`, and file mode when
   `GIDEON_BACKLOG_STORE` is unset are restated across four docs (`docs/design/dispatch.md`, `docs/design/agents-usage.md`,
@@ -27,7 +26,7 @@
 authoritative check is always a mutation test (`bin/gideon-dev mutate` or a manual edit).
 
 1. `raw_env_mutations(src) -> list[int]`: line numbers of `os.environ[...] = …`, `os.environ.pop(...)`, `del os.environ[...]`, `os.putenv/unsetenv(...)`
-   -- none go through `monkeypatch` and aren't guaranteed to be restored. Correct: `monkeypatch.setenv/delenv` (as conftest's `_gideon_test_env` does).
+   -- none go through `monkeypatch` and aren't guaranteed to be restored. Correct: `monkeypatch.setenv/delenv` (as `_isolated_test_env` in the root `conftest.py` does).
 2. `hardcoded_write_paths(src) -> list[int]`: calls that really write to the filesystem with a **literal absolute path** (`open("/…", "w"/"a"/"x"/...)`,
    `Path("/…").write_text/write_bytes/mkdir(...)`, `os.makedirs("/…")`, `os.mkdir("/…")`, `tempfile.mkdtemp(dir="/…")`,
    `tempfile.NamedTemporaryFile(dir="/…")`). Covers both consequences: not using `tmp_path`/`TMPDIR` (leftovers, cross-test pollution) and the worse
@@ -40,7 +39,7 @@ authoritative check is always a mutation test (`bin/gideon-dev mutate` or a manu
    `knowledge/gideon-dev/test-subprocess-env-spread-must-pin-path-too.md`.
 4. All three support the escape hatch `# testhygiene: ok(<real reason>)` (same or previous line); the reason must be clear and is spot-checked.
 5. **Network-seal regression locks** (direct calls, not AST) in `test_test_hygiene.py`:
-   - assert `conftest.BLOCKED_CMDS` is a superset of `{"ssh","scp","rsync","curl","wget","psql","claude","codex"}`;
+   - assert `tests.outbound.BLOCKED_CMDS` is a superset of `{"ssh","scp","rsync","curl","wget","psql","claude","codex"}`;
    - actually create a `socket.socket()` to a non-loopback address and assert `OutboundBlocked` (locking the `guarded_connect` leg);
    - actually run `subprocess.Popen(["psql", ...])` against a unix socket outside the temp dir and assert `OutboundBlocked`.
 
@@ -81,3 +80,9 @@ class DefaultSpec(NamedTuple):
 - No `<mode> -> <value>` mapping leg -- Gideon has no such multi-tier config yet.
 - The registry lists only keys confirmed to drift and actually restated in docs, not every env key (that's `envreg.py`'s job, which covers
   "does a new env key have deployment notes", not "are doc defaults right").
+
+## Test seal and temporary environment
+
+- `tests/outbound.py` blocks non-loopback connections and direct external commands; business exception handlers can't swallow it.
+- `psql` is allowed to a temporary Unix socket; `PGHOSTADDR` / `PGSERVICE` overrides are blocked.
+- Fixtures clear Git repo env vars and isolate state, PM2, account pool and mistake-book paths. PM2 uses fake `deploy._pm2_jlist` / `_restart_pm2`.

@@ -17,10 +17,13 @@ id = "friday"
 name = "Friday"
 ip = "10.0.1.9"
 status = "active"
-roles = ["Qwen inference (local model host)", "dedicated ego browser", "dev-harness autodev (hands off)"]
+roles = ["Gideon development: coding / full tests / pre-push / dispatch sessions", "Qwen inference (local model host)", "dedicated ego browser", "dev-harness autodev (hands off)"]
 ssh = "friday"
 usage_metrics = true        # usage exporter collects hosts.<id>.* (CPU/memory/storage/temperature) over ssh
 probe_ports = [22]
+dev_clone = true
+scratch_root = "/Volumes/Models/gideon"   # main disk holds software only: dispatch worktrees / session TMPDIR / pytest / caches / artefacts go here; not mounted = stop dispatching, ⛔ no fallback to the main disk (dev/scratch.py)
+dispatcher = true    # where the dispatcher runs (exactly one machine); moved from server 12-15, switching back = move this line to server + dispatch move-to, see docs/design/dispatch-friday.md
 
 [[machine]]
 id = "rusty"
@@ -29,7 +32,7 @@ ip = "10.0.1.8"
 status = "active"
 ssh = "rusty"
 usage_metrics = true
-roles = ["work pods and PR-QA (priority)", "personal temporary worker"]
+roles = ["work pods and PR-QA (priority)", "personal temporary worker", "personal project session archive (check-in project)"]
 probe_ports = [22]
 
 [[machine]]
@@ -38,10 +41,9 @@ name = "server (Ubuntu 3.8G)"
 ip = "10.0.1.6"
 status = "active"
 ssh = "server-remote"
-roles = ["work board and resident components", "Bark notifications", "home network sweeps"]
+roles = ["gateway: Feishu bots / MCP / notification intake / small scheduled jobs", "work board and resident components", "Bark notifications", "home network sweeps", "development ability kept (can become the dispatch host again)"]
 probe_ports = [22]
 dev_clone = true
-dispatcher = true    # where the dispatcher runs (exactly one machine); moving to friday was evaluated and rejected, see docs/design/dispatch-friday.md
 
 [[machine]]
 id = "ubuntu4"
@@ -49,8 +51,8 @@ name = "Ubuntu4 (Unraid VM)"
 ip = "10.0.1.4"
 status = "active"
 ssh = "alex@10.0.1.4"
-roles = ["Nginx Proxy Manager", "MongoDB", "Redis", "Watchtower"]
-probe_ports = [22, 81]
+roles = ["Nginx Proxy Manager", "MongoDB", "Redis", "Watchtower", "test-only PostgreSQL (gideon-testpg :5442, temp DBs for the full test suite / account pool backup restore checks; docs/design/test-pg.md)"]
+probe_ports = [22, 81, 5442]
 
 [[machine]]
 id = "nas"

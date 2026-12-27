@@ -13,10 +13,12 @@ vulnerabilities"). autofix is always false; high-severity findings are pushed to
 steps (finding.steps)."""
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import re
 import shlex
+import time
 from pathlib import Path
 
 from . import swscan as SW
@@ -34,12 +36,20 @@ ROUTER_CMD = "/bin/sh -c 'nvram get buildno; echo ==E; nvram get extendno; echo 
 # The log dir is root:adm 0750 and the ssh user is in adm; unreadable = origins unknown = not auto.
 # Do not use `[ -f ] &&` (the whole command returns rc=1 when the file is missing).
 UU_LOG = "/var/log/unattended-upgrades/unattended-upgrades.log"
+UU_LOG_TAIL = 300   # one run is about 5-15 lines, 2-4 runs a day: 300 lines cover the past few days
 UU_CMD = ("echo '==UU'; apt-config dump APT::Periodic 2>/dev/null; apt-config dump Unattended-Upgrade 2>/dev/null; "
           "echo timer=$(systemctl is-enabled apt-daily-upgrade.timer 2>/dev/null)/$(systemctl is-active apt-daily-upgrade.timer 2>/dev/null); "
           "if h=$(apt-mark showhold 2>/dev/null); then echo hold=$h; else echo hold-failed; fi; "
           f"grep -h 'Allowed origins are' {UU_LOG} 2>/dev/null | tail -1; "
           f"grep -h -E 'Packages that will be upgraded|No packages found|All upgrades installed|ERROR|upgrades failed' {UU_LOG} 2>/dev/null | tail -1; "
-          "if [ -f /var/run/reboot-required ]; then echo reboot-required; fi")
+          "if [ -f /var/run/reboot-required ]; then echo reboot-required; fi; "
+          # allowed origins come from the **current config** (Allowed-Origins / Origins-Pattern use ${distro_codename}, expanded with the local codename);
+          # next / last trigger time of the timer (date -d to epoch; not called when empty / n/a, else `date -d ""` returns today 00:00);
+          # log tail is prefixed `uulog: ` (kept apart from the "last run" criteria above); reasons are extracted from it if still not installed after a round.
+          "echo codename=$(lsb_release -cs 2>/dev/null || (. /etc/os-release; echo $VERSION_CODENAME)); echo tz=$(date +%z); "
+          "for p in NextElapseUSecRealtime LastTriggerUSec; do v=$(systemctl show -p $p --value apt-daily-upgrade.timer 2>/dev/null); "
+          "s=; case \"$v\" in ''|n/a) ;; *) s=$(date -d \"$v\" +%s 2>/dev/null);; esac; echo \"$p=$s\"; done; "
+          f"tail -n {UU_LOG_TAIL} {UU_LOG} 2>/dev/null | sed 's/^/uulog: /'")
 # `upg_rc=` records apt list's own exit code (later commands mask it in the overall rc); non-zero = listing failed, never "no pending security updates".
 LINUX_CMD = ("dpkg-query -W -f '${Package} ${Version}\\n'; echo '==DOCKER'; docker ps --format '{{.Names}}\\t{{.Image}}' 2>/dev/null; "
              "echo '==UPG'; apt list --upgradable 2>/dev/null; echo \"upg_rc=$?\"; " + UU_CMD)
@@ -83,21 +93,50 @@ def _need(secs: dict, *names: str) -> str | None:
 _UU_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ (\w+) (.+)$")
 
 
+def config_allowed(text: str, codename: str) -> list[str] | None:
+    """Allowed origins of the current config → suite (archive) names. Allowed-Origins is "origin:archive"; Origins-Pattern uses a= / archive= / suite=
+    (codename= only counts by codename). ${distro_codename} expands to the local codename; no codename / no entry = None (fall back to the log).
+    Compares suite names only, not origin (apt list gives only the suite): a third-party source with the same suite name counts as allowed (known limit, docs/design/swscan.md)."""
+    if not codename:
+        return None
+    out: list[str] = []
+    for v in re.findall(r'^Unattended-Upgrade::Allowed-Origins:: "([^"]*)";', text, re.M):
+        v = v.replace("${distro_codename}", codename)
+        if ":" in v:
+            out.append(v.rsplit(":", 1)[1])
+    for v in re.findall(r'^Unattended-Upgrade::Origins-Pattern:: "([^"]*)";', text, re.M):
+        kv = dict(x.split("=", 1) for x in v.replace("${distro_codename}", codename).split(",") if "=" in x)
+        a = next((kv[k] for k in ("a", "archive", "suite") if kv.get(k)), "") or next((kv[k] for k in ("n", "codename") if kv.get(k)), "")
+        if a:
+            out.append(a)
+    return out or None
+
+
+def _epoch(text: str, key: str) -> float | None:
+    m = re.search(rf"^{key}=(\d+)$", text, re.M)
+    return float(m.group(1)) if m else None
+
+
 def parse_unattended(text: str) -> dict:
-    """UU section -> {enabled, why, interval, timer, last, allowed, hold, blacklist, whitelist, reboot}.
-    The host auto-installs (enabled) only if all hold: APT::Periodic readable; Enable switch not "0";
-    Unattended-Upgrade interval not "0" / empty ("1" / "2" / "always" all count); timer enabled + active; hold list
-    readable; last run's allowed origins readable; last run's result is "All upgrades installed / No packages found"
-    (failure = failure; only "Packages that will be upgraded" without a result = not finished).
-    `why` names the first missing condition. Per-package origin / hold / black/whitelist checks are in apt_steps.
-    `why` texts end up in the owner-facing steps line, so they are Chinese by design."""
+    """UU section → {enabled, why, interval, timer, last, allowed, hold, blacklist, whitelist, reboot, next, last_trigger, log}.
+    The host auto-installs (enabled) only if all hold: APT::Periodic readable; Enable switch not "0"; Unattended-Upgrade interval not "0" / empty
+    ("1" / "2" / "always" all count); timer enabled + active; hold list readable; allowed origins readable (current config Allowed-Origins / Origins-Pattern
+    expanded with the local codename first, the expanded ones in the last run's log only if unreadable); last run's result is
+    "All upgrades installed / No packages found" (failure = failure; only "Packages that will be upgraded" without a result = not finished).
+    `why` names the first missing condition. Per-package origin / hold / black/whitelist checks are in apt_steps. `why` texts end up in the owner-facing steps line: Chinese by design.
+    next / last_trigger = next / last trigger of apt-daily-upgrade.timer (epoch, None if unreadable); last_at = time of the latest result sentence (epoch,
+    converted with the host's time zone; = unattended really finished a run; a timer trigger with the interval not up / still running has none); log = log tail (for uu_reason)."""
     per = dict(re.findall(r'^APT::Periodic::([\w-]+) "([^"]*)";', text, re.M))
     lists = {k: re.findall(rf'^Unattended-Upgrade::Package-{k}:: "([^"]*)";', text, re.M) for k in ("Blacklist", "Whitelist")}
     m = re.search(r"^timer=([^/\s]*)/(\S*)", text, re.M)
     en, act = (m.group(1), m.group(2)) if m else ("", "")
     m = re.search(r"^hold=(.*)$", text, re.M)
     hold = m.group(1).split() if m else None
-    allowed, last, state = None, "", ""
+    m = re.search(r"^codename=(\S*)$", text, re.M)
+    cfg_allowed = config_allowed(text, m.group(1) if m else "")
+    allowed, last, state, last_at = None, "", "", None
+    m = re.search(r"^tz=([+-])(\d\d)(\d\d)$", text, re.M)   # log times are host-local; unreadable zone = UTC
+    off = (1 if not m or m.group(1) == "+" else -1) * (int(m.group(2)) * 3600 + int(m.group(3)) * 60 if m else 0)
     for ln in text.splitlines():
         if not (r := _UU_LINE.match(ln.strip())):
             continue
@@ -105,22 +144,54 @@ def parse_unattended(text: str) -> dict:
         if msg.startswith("Allowed origins are:"):
             allowed = re.findall(r"a=([^,\s]+)", msg)
             continue
-        st = ("failed" if r.group(2) == "ERROR" or "upgrades failed" in msg else
-              "planned" if msg.startswith("Packages that will be upgraded") else
-              "done" if msg.startswith(("All upgrades installed", "No packages found")) else "")
+        st = _uu_state(r.group(2), msg)
         if st:   # only these result sentences count as "the last run's result"
             last, state = f"{r.group(1)} {msg[:100]}", st
+            last_at = calendar.timegm(time.strptime(r.group(1), "%Y-%m-%d %H:%M:%S")) - off
+    if cfg_allowed is not None:
+        allowed = cfg_allowed
     iv = per.get("Unattended-Upgrade", "0")
     checks = ((not per, "读不到 APT::Periodic 配置"), (per.get("Enable", "1") == "0", "APT::Periodic::Enable 关了"),
               (iv in ("", "0"), "APT::Periodic::Unattended-Upgrade 没开"),
               (en not in ("enabled", "enabled-runtime") or act != "active", f"apt-daily-upgrade.timer 是 {en or '?'}/{act or '?'}"),
-              (hold is None, "读不到 apt-mark hold 清单"), (allowed is None, "读不到最近一跑放行的源"),
+              (hold is None, "读不到 apt-mark hold 清单"), (allowed is None, "读不到放行的源(配置和最近一跑日志都没有)"),
               (state == "failed", "最近一次自动装失败"), (state == "planned", "最近一跑只有安装计划、没有装完的结果"),
               (state == "", "读不到最近一跑的结果"))
     why = next((w for bad, w in checks if bad), "")
     return {"enabled": not why, "why": why, "interval": iv, "timer": f"{en}/{act}", "last": last, "allowed": allowed or [],
+            "allowed_from": "config" if cfg_allowed is not None else "log",
             "hold": hold or [], "blacklist": lists["Blacklist"], "whitelist": lists["Whitelist"],
-            "reboot": re.search(r"^reboot-required$", text, re.M) is not None}
+            "reboot": re.search(r"^reboot-required$", text, re.M) is not None,
+            "last_at": last_at, "next": _epoch(text, "NextElapseUSecRealtime"), "last_trigger": _epoch(text, "LastTriggerUSec"),
+            "log": [ln[7:] for ln in text.splitlines() if ln.startswith("uulog: ")]}
+
+
+def _uu_state(level: str, msg: str) -> str:
+    return ("failed" if level == "ERROR" or "upgrades failed" in msg else
+            "planned" if msg.startswith("Packages that will be upgraded") else
+            "done" if msg.startswith(("All upgrades installed", "No packages found")) else "")
+
+
+def uu_reason(pkg: str, uu: dict) -> str:
+    """When still not installed after a round, extract the reason from the unattended-upgrades log tail: the latest run with a result sentence, its result,
+    lines mentioning the package (kept back / conffile / dependency…) and WARNING / ERROR lines; no log = say it can't be read."""
+    runs: list[list[tuple[str, str, str]]] = []
+    for ln in uu.get("log", []):
+        if not (r := _UU_LINE.match(ln.strip())):
+            continue
+        if "Starting unattended upgrades script" in r.group(3) or not runs:
+            runs.append([])
+        runs[-1].append((r.group(1)[:16], r.group(2), r.group(3).strip()))
+    run = next((x for x in reversed(runs) if any(_uu_state(lv, msg) for _, lv, msg in x)), None)
+    if not run:
+        return "读不到 unattended-upgrades 日志里最近一跑的结果" + (f"(上次:{uu['last']})" if uu.get("last") else "")
+    word = re.compile(rf"(?<![\w.+-]){re.escape(pkg)}(?![\w.+-])")
+    res = next(f"{t} {msg[:90]}" for t, lv, msg in reversed(run) if _uu_state(lv, msg))
+    extra = [msg[:120] for _, lv, msg in run if (word.search(msg) and not msg.startswith("Packages that will be upgraded"))
+             or lv in ("WARNING", "ERROR")][:2]
+    planned = any(msg.startswith("Packages that will be upgraded") and word.search(msg) for _, _, msg in run)
+    return (f"自动更新 {res}" + ("(它在那一跑的安装计划里,但没装上)" if planned else "(那一跑没把它算作可自动装的包)")
+            + "".join(f";日志:{x}" for x in extra))
 
 
 def upg_suites(text: str) -> dict[str, list[str]]:
@@ -140,9 +211,14 @@ def _matches(pkg: str, pats: list[str]) -> bool:
     return False
 
 
-def apt_steps(hid: str, pkg: str, uu: dict, suites: list[str]) -> tuple[str, str]:
-    """Who upgrades an apt -security package + one human-readable sentence (host, package, full command).
-    suites = suites of the package's candidate version. Returns (who, steps). Owner-facing push text: Chinese by design."""
+def when(ts: float | None) -> str:
+    """epoch → "12-18 06:09 UTC"; unreadable → 「下一轮」."""
+    return time.strftime("%m-%d %H:%M UTC", time.gmtime(ts)) if ts else "下一轮"
+
+
+def apt_steps(hid: str, pkg: str, uu: dict, suites: list[str]) -> tuple[str, str, str]:
+    """Who upgrades an apt -security package + one human-readable sentence (host, package, full command). suites = suites of the package's candidate version.
+    Returns (who, steps, why): who = 「自动升」 (unattended will install, fleet waits a round first) / 「要 Alex」; why = why it won't auto-install. Owner-facing push text: Chinese by design."""
     cmd = f"在 {hid} 上跑:sudo apt-get install --only-upgrade {shlex.quote(pkg)}"
     note = ((f"(上次:{uu['last']})" if uu.get("last") else "")
             + (";该机待重启(有已装的更新要重启才生效)" if uu.get("reboot") else ""))
@@ -154,8 +230,19 @@ def apt_steps(hid: str, pkg: str, uu: dict, suites: list[str]) -> tuple[str, str
         (bool(uu.get("whitelist")) and not _matches(pkg, uu["whitelist"]), "这个包不在 unattended 白名单里")) if bad), "")
     if not why:
         every = "每天" if uu.get("interval") in ("1", "always") else f"每 {uu.get('interval')} 天"
-        return "自动升", f"自动升:{hid} 的 unattended-upgrades {every}自动装 -security 更新{note};过了一个周期还在再手动 —— {cmd}"
-    return "要 Alex", f"{hid} 的 unattended-upgrades 不会自动装它({why}){note};{cmd}"
+        return ("自动升", f"等系统自动更新:{hid} 的 unattended-upgrades {every}自动装 -security 更新(下次约 {when(uu.get('next'))}){note};"
+                f"过了一轮还没装上再提醒你手动装 —— {cmd}", "")
+    return "要 Alex", f"{hid} 的 unattended-upgrades 不会自动装它({why}){note};{cmd}", why
+
+
+def annotate_apt(hid: str, comp: dict, uu: dict) -> None:
+    """Write who / steps / why / uu (next / last trigger, why not installed) onto the high-severity findings of an apt "pending security update" component;
+    shared by the remote list (scan_remote) and server itself (swscan_fleet.scan_host). uu = parse_unattended + suites."""
+    for f in comp.get("findings", []):
+        if f["severity"] in ("critical", "high"):
+            f["who"], f["steps"], f["why"] = apt_steps(hid, f["package"], uu, uu.get("suites", {}).get(f["package"], []))
+            f["uu"] = {"next": uu.get("next"), "last_trigger": uu.get("last_trigger"), "interval": uu.get("interval"), "last_at": uu.get("last_at"),
+                       "reason": uu.get("reasons", {}).get(f["package"]) or uu_reason(f["package"], uu)}
 
 
 def inv_linux(out: str) -> list[dict]:
@@ -286,8 +373,8 @@ def scan_remote(m: dict, run, cfg: dict, fetch=SW.osv_http) -> dict:
         for f in c["findings"]:
             if f["severity"] in ("critical", "high"):
                 f["steps"] = STEPS.get(c["kind"], "")
-                if c["kind"] == "apt" and uu is not None:   # pending security update: state host, package and who upgrades it
-                    f["who"], f["steps"] = apt_steps(m["id"], f["package"], uu, uu["suites"].get(f["package"], []))
+        if c["kind"] == "apt" and uu is not None:   # pending security update: state host, package and who upgrades it
+            annotate_apt(m["id"], c, uu)
         c.pop("_latest", None)
         c.pop("_update", None)
     return {"envs": [], "software": comps, "ca_certificates": [], "sources": sources,

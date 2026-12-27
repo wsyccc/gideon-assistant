@@ -30,7 +30,7 @@ def msgs(*extra):
 
 CONTACT = {"key": "piano-jamie", "label": "钢琴 Jamie", "keywords": ["钢琴", "piano"], "new_title": "钢琴补课", "duration_min": 30}
 LOC = "6160 Willow Lane #120, Example City, BC V0X 1A1, Canada"
-PIANO_1205 = {"summary": "钢琴课", "start": "2026-12-05T17:15:00-07:00", "end": "2026-12-05T17:45:00-07:00", "uid": "1C5BC1E3-6E67-44A0-85C1-5000DCCB8246",
+PIANO_1205 = {"summary": "钢琴课", "start": "2026-12-05T17:15:00-07:00", "end": "2026-12-05T17:45:00-07:00", "uid": "00000000-0000-4000-8000-0000000000B1",
               "recurrence_id": "2026-12-06 00:15:00+00:00", "location": LOC}
 PIANO_1128 = {**PIANO_1205, "start": "2026-11-28T17:15:00-07:00", "end": "2026-11-28T17:45:00-07:00", "recurrence_id": "2026-11-29 00:15:00+00:00"}
 SCHOOL_1127 = {"summary": "EXS 钢琴展演", "start": "2026-11-27T08:25:00-07:00", "end": "2026-11-27T14:40:00-07:00", "uid": "gideon-schoolday-exs-mth-2026",

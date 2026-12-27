@@ -2,7 +2,8 @@
 """System bot "fix session": Gideon investigates and fixes problems itself instead of only filing a backlog item.
 
 The owner replies "修" (fix) in a system thread → start an agent session with main-session-level tools (via the runner;
-strong Claude model first, auto account switch on rate limit → Codex): ssh to machines, `bin/gideon-dev backlog / dispatch`,
+strong Claude model first, auto account switch on rate limit → agy → Codex; once Claude stops at month end its empty slot
+is skipped = agy → Codex, the same order as dev-session ops): ssh to machines, `bin/gideon-dev backlog / dispatch`,
 the ego browser (`feishu_bot.egotool`), logs; find the root cause, fix it, read it back.
 **Code** validates the result into four fixed states before replying in the thread (three-part reply): fixed (fixed and
 read back) / need_code (code change needed → code files a backlog item for gideon-dev) / need_alex (only the owner can do
@@ -17,7 +18,7 @@ from dataclasses import dataclass
 from gideon.config import REPO_ROOT
 
 STATES = ("fixed", "need_code", "need_alex", "unresolved")
-CHAIN = ("claude", "codex")          # Strong Claude model first, Codex on rate limit; no Qwen (it lacks the ssh / browser tool set)
+CHAIN = ("claude", "agy", "codex")   # Strong Claude model first → agy → Codex; no Qwen (it lacks the ssh / browser tool set)
 TIMEOUT_S = 1800
 
 # Prompt for the fix session (Chinese by design: its JSON fields are shown verbatim to the family owner).
@@ -104,6 +105,6 @@ def fix(ctx_text: str, thread_text: str, alex_text: str, *, run=None, intro: str
     from gideon.agents.runner import AgentTask, run_agent
     task = AgentTask(name="fix-session", expect="json", required_keys=("status", "conclusion"), tools="device",
                      timeout_sec=TIMEOUT_S, tier="review", max_claude_attempts=4,
-                     prompt=PROMPT.format(intro=intro or INTRO, repo=REPO_ROOT, ctx=ctx_text[:8000], thread=thread_text[:8000], alex=alex_text[:600]))
+                     prompt=PROMPT.format(intro=intro or INTRO, repo=REPO_ROOT, ctx=ctx_text[:8000], thread=thread_text[:8000], alex=alex_text[:2000]))   # the passage approved on the button card (1500) must arrive whole
     res = (run or run_agent)(task, chain=CHAIN)
     return parse(res.data or {}) if res.ok else None

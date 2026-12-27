@@ -204,7 +204,7 @@ def test_listener_falls_back_to_pool_if_thread_cannot_start():
     # red if: urgent thread fails to start and this kill is lost
     src = (Path(__file__).parent / "listener.py").read_text()
     i = src.index('name="mcpgw-kill").start()')
-    assert "except RuntimeError" in src[i:i + 200] and "pool.submit(job)" in src[i:i + 300]
+    assert "except RuntimeError" in src[i:i + 200] and "submit_job(job)" in src[i:i + 300]      # same entry for single-thread / queue modes
 
 
 class FailEx(FakeEx):
@@ -404,3 +404,17 @@ def test_legacy_fractional_card_ts_same_ms_does_not_mask_failure(reg, tmp_path):
     act = {"sender": "ou_x", "union_id": ALEX_UNION, "message_id": "om_old", "value": {"mcpgw": "kill"}, "event_ms": 1_000_000}
     B.handle_card_action(act, fs=fs, reg=r, executor=FailEx(r, "boom"), state=tmp_path, bot_id="system", now=lambda: 1000.5)[1]()
     assert fs.updates and "已关闭" not in fs.updates[-1][1]["header"]["title"]["content"]
+
+
+def test_confirm_card_button_routes_to_mcp_confirm_with_owner_flag(reg, tmp_path, monkeypatch):
+    # Red if: the confirm card button is not wired (click says expired) / non-Alex counts as owner / Elsa's side accepts it too (the card goes only to the system bot)
+    from gideon.mcpgw import confirm as CF
+    r = sysreg(reg)
+    got = []
+    monkeypatch.setattr(CF, "handle_action", lambda v, **kw: got.append((v["choice"], kw["is_owner"], kw["message_id"])) or ({"toast": {}}, None))
+    act = {"sender": "ou_x", "union_id": ALEX_UNION, "message_id": "om_c", "value": {"mcpconfirm": "mc-0123456789ab", "choice": "do"}}
+    for union in (ALEX_UNION, "on_sam"):
+        B.handle_card_action({**act, "union_id": union}, fs=CardFs(), reg=r, executor=FakeEx(r), state=tmp_path, bot_id="system")
+    assert got == [("do", True, "om_c"), ("do", False, "om_c")]
+    B.handle_card_action(act, fs=CardFs(), reg=r, executor=FakeEx(r), state=tmp_path, bot_id="elsa")
+    assert len(got) == 2

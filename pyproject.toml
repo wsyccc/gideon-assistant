@@ -20,7 +20,7 @@ gideon-dev = "gideon.dev.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-gideon = ["py.typed", "modelorders.json"]
+gideon = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "services"]

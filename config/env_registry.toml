@@ -35,6 +35,13 @@ if_unset = "(Default) falls back to CLAUDE_CODE_SESSION_ID, then 'manual' or an 
 manual_steps = "No third-party console steps; export in Codex / Qwen wiring scripts as needed, optional"
 
 [[entry]]
+key = "GIDEON_DISPATCH_SESSION"
+purpose = "Session id dispatch gives managed child sessions. The account pool can use it when issuing a ticket to record the owner's dispatch session, for traceability of reclaim records"
+example = "11111111-2222-3333-4444-555555555555"
+if_unset = "Ordinary sessions have no dispatch session id by default. The pool still decides when to reclaim by the ticket holder's process identity"
+manual_steps = "None. dispatch passes it to managed sessions automatically"
+
+[[entry]]
 key = "ADB"
 purpose = "Existing convention of the check-in automation (services/android_checkin/auto_checkin/autocheckin/adb.py): path to the adb binary when it is not on PATH. The gideon-android collector of the expert capability catalog (`connectors/android.py::adb_packages`) reuses the same convention to list installed apps; not a new key"
 example = "/home/alex/opt/platform-tools/adb"
@@ -127,10 +134,17 @@ manual_steps = "None; set by the launcher process"
 
 [[entry]]
 key = "GIDEON_DEV_ENGINE"
-purpose = "Default CLI for dev sessions started by dispatch / tick (logic in src/gideon/dev/devengine.py): auto / claude / codex; CLI --engine wins"
-example = "codex"
-if_unset = "(Default) auto: if every managed Claude account is >= 90% of its weekly quota or all are cooling down -> codex, otherwise claude; unknown values also mean auto"
+purpose = "Default CLI for dev sessions started by dispatch / tick / ask (dev / expert) (logic in src/gideon/dev/devengine.py): auto / agy / codex / claude; CLI --engine wins"
+example = "agy"
+if_unset = "(Default) auto: agy → codex → claude (agy primary since 12-09; ops items agy → claude; next vendor when the quota runs out); unknown values also mean auto"
 manual_steps = "No third-party console steps; to temporarily force one engine, set it in the server dispatch-queue environment (env in services.toml) and remove it afterwards"
+
+[[entry]]
+key = "GIDEON_AGY_HOME"
+purpose = "agy application directory (session DB conversations/<session id>.db is under it); relay / dispatch use it to find session files and recent activity when watching agy dev sessions (src/gideon/dev/agydev.py)"
+example = "/home/alex/.gemini/antigravity-cli"
+if_unset = "(Default) ~/.gemini/antigravity-cli (where agy 1.5.x really puts it); if agy moves it and this is unset → relay can't find the session file and only waits, never resumes"
+manual_steps = "None; tests point it at a temp dir"
 
 [[entry]]
 key = "GIDEON_DEV_CRED"
@@ -161,39 +175,18 @@ if_unset = "(Normally absent) the common dir is found via <git dir>/commondir, s
 manual_steps = "No third-party console steps; no manual setup, not needed for deployment"
 
 [[entry]]
-key = "MODEL_ACCOUNTS_LEDGER_DIR"
-purpose = "Local pending-ledger queue dir of the account pool (model_accounts v0.6.2): points at the shared dir already served by a registered flush job on the same machine; Gideon appends to it safely and concurrently without its own flush job"
-example = "/Users/alex/Work/Auto/acme_auto/state/model-accounts-ledger"
-if_unset = "The pool writes under the Gideon host root at state/model-accounts-ledger/; without a separate ledger flush, observations stay local; recommended in ~/.config/gideon/model-accounts.env"
-manual_steps = "On each machine write MODEL_ACCOUNTS_LEDGER_DIR=<local shared dir> into ~/.config/gideon/model-accounts.env"
+key = "MODEL_ACCOUNTS_REGISTRY"
+purpose = "Path of the account pool registry: poolclient finds the pool API address in fleet.machines.friday.mcp_http (Gideon does not import model_accounts)"
+example = "/home/alex/.config/model-accounts/registry.json"
+if_unset = "Reads ~/.config/model-accounts/registry.json (fleet convention, pulled to each host by the pool's registry-pull); if absent and GIDEON_POOL_MCP_URL unset → the pool address is not found and every pool path counts as unreachable"
+manual_steps = "None; the pool's registry-pull puts each host's registry at the default path, nothing to set"
 
 [[entry]]
-key = "MODEL_ACCOUNTS_CALIBRATION_DIR"
-purpose = "Daily estimate-calibration summaries and correction factors dir of the account pool (model_accounts v0.6.2): points at the local shared copy synced from the server's daily calibration output; Gideon runs no calibration of its own"
-example = "/Users/alex/Work/Auto/acme_auto/state/model-accounts-calibration"
-if_unset = "Pool estimates get no correction factor, and the Claude Code calib-gate blocks when it hits an estimate call; recommended in ~/.config/gideon/model-accounts.env"
-manual_steps = "On each machine write MODEL_ACCOUNTS_CALIBRATION_DIR=<local shared dir> into ~/.config/gideon/model-accounts.env"
-
-[[entry]]
-key = "GIDEON_MODEL_ACCOUNTS_ENV"
-purpose = "Path override for the Gideon account-pool shared env file (poolhost.py); mainly so test fixtures can point it at a missing file to seal tests"
-example = "/home/alex/.config/gideon/model-accounts.env"
-if_unset = "Defaults to ~/.config/gideon/model-accounts.env"
-manual_steps = "None; set only for tests or temporary overrides"
-
-[[entry]]
-key = "GIDEON_MODEL_ORDERS_FILE"
-purpose = "Path override for the Gideon model-order definition file (poolpick.py); default is src/gideon/modelorders.json in the repo"
-example = "/tmp/modelorders.json"
-if_unset = "Uses src/gideon/modelorders.json in the repo"
-manual_steps = "None; set only for tests or isolated worktree drills"
-
-[[entry]]
-key = "GIDEON_CLAUDE_ACCOUNTS"
-purpose = "Explicit override of the Gideon Claude subscription account order (agents/claude.py / dev/devengine.py); comma separated"
-example = "claude_all,claude"
-if_unset = "Falls back to the pool ACCOUNT_ORDER (model_accounts.balance.env_order)"
-manual_steps = "None; defaults to the pool ACCOUNT_ORDER"
+key = "GIDEON_ENGINE_PREFS"
+purpose = "Override of the engine order preference file (agents/enginepref.py); default config/engine_prefs.toml in the repo (Claude-first window + dispatch / ask engine order)"
+example = "/tmp/engine_prefs.toml"
+if_unset = "Reads config/engine_prefs.toml in the repo"
+manual_steps = "None; set only in tests or isolated drills"
 
 [[entry]]
 key = "GIDEON_CODEX_ACCOUNTS"
@@ -201,34 +194,6 @@ purpose = "Explicit override of the Gideon Codex subscription account order (age
 example = "codex,codex_a,codex_b"
 if_unset = "Falls back to the pool default order from codexauto.parse_accounts"
 manual_steps = "None; defaults to the pool order"
-
-[[entry]]
-key = "DEV_HARNESS_PG_HOST"
-purpose = "Host override for the pool host slot's pgcli connection to the devharness DB on the Synology (poolhost.py)"
-example = "10.0.1.5"
-if_unset = "Uses the default 10.0.1.5"
-manual_steps = "None; set only for tests or if the Synology IP changes"
-
-[[entry]]
-key = "DEV_HARNESS_PG_PORT"
-purpose = "Port override for the pool host slot's pgcli connection to the devharness DB on the Synology (poolhost.py)"
-example = "5433"
-if_unset = "Uses the default 5433"
-manual_steps = "None; set only for tests"
-
-[[entry]]
-key = "DEV_HARNESS_PG_DB"
-purpose = "Database-name override for the pool host slot's pgcli connection to the devharness DB on the Synology (poolhost.py)"
-example = "devharness"
-if_unset = "Uses the default devharness"
-manual_steps = "None; set only for tests"
-
-[[entry]]
-key = "DEV_HARNESS_PG_USER"
-purpose = "Role-name override for the pool host slot's pgcli connection to the devharness DB on the Synology (poolhost.py; the pool tokenstore sets dev_harness_token automatically)"
-example = "dev_harness_token"
-if_unset = "Uses the default dev_harness_token"
-manual_steps = "None; passed automatically by the pool tokenstore"
 
 [[entry]]
 key = "GIDEON_MISTAKEBOOK_PATH"
@@ -250,3 +215,45 @@ purpose = "Master switch for mistake-book collection (1 = bypass writes at zero 
 example = "1"
 if_unset = "Enabled by default"
 manual_steps = "None; production leaves it unset, i.e. enabled"
+
+[[entry]]
+key = "GIDEON_POOL_MCP_URL"
+purpose = "Override of the pool MCP address (agents/poolclient.py): unset = read bind / port / path of fleet.machines.friday.mcp_http in the registry; ⛔ the address is never hard-coded"
+example = "http://10.0.1.9:8766/mcp"
+if_unset = "Reads ~/.config/model-accounts/registry.json (sent to each host by friday's fleet-push); no such entry in the registry = PoolError, accounts / dashboard can't be read (no fallback to old local code)"
+manual_steps = "None; set only in tests or as an override while friday changes address"
+
+[[entry]]
+key = "GIDEON_POOL_MCP_KEY_FILE"
+purpose = "Path of the pool MCP Bearer key file (agents/poolclient.py; content = friday ~/.config/model-accounts/mcp.key, 0600, ⛔ never in logs / repo)"
+example = "/home/alex/.config/model-accounts/mcp.key"
+if_unset = "mcp_http.key_file in the registry → ~/.config/model-accounts/mcp.key; file missing / empty = PoolAuthError (no retry)"
+manual_steps = "Put a 0600 key file on each calling host (server / friday have it); when friday rotates the key, update every host"
+
+[[entry]]
+key = "GIDEON_SIM_DEV_HARNESS_GONE"
+purpose = "dev-harness retirement drill switch for 12-31 (devharnesscut.py): =1 simulates the devharness DB being unreachable, the dev_harness/ directory missing and the swscan handoff entry retired; read-only drills only, ⛔ deletes and stops nothing of dev-harness"
+example = "1"
+if_unset = "(Normally unset) no simulation, really connects to the devharness DB / looks at disk; the handoff entry retires by the retire_after date in config/swscan.toml [handoff]"
+manual_steps = "None; drill = bin/gideon-dev devharness-drill (starts a child process with the switch itself)"
+
+[[entry]]
+key = "GIDEON_DEV_HARNESS_DORMANT"
+purpose = "Pins \"is dev-harness dormant\" (devharnesscut.dormant_reason): on = always dormant (swscan does not call the handoff entry, Gideon upgrades node / pm2, company repos not scanned or reported); off = always awake; tests / drills only"
+example = "off"
+if_unset = "(Normally unset) judged from the drill switch / config/swscan.toml [handoff] retire_after / [devharness] dormant / dev-harness's deploy/dormancy.json"
+manual_steps = "None; normally not set by hand, dormancy is triggered by dev-harness's bin/devharness-dormant on or the swscan.toml switch"
+
+[[entry]]
+key = "GIDEON_SCRATCH_ROOT"
+purpose = "External-disk location (dev/scratch.py): the dispatcher sets it for dispatch sessions and their children (= scratch_root in machines.toml) so children honour \"the main disk holds software only\"; off = explicitly disabled (test isolation only)"
+example = "/Volumes/Models/gideon"
+if_unset = "Taken from scratch_root of the current machine in config/machines.toml; a machine without scratch_root = unrestricted, behaves as before"
+manual_steps = "No third-party console steps; no need to set by hand, friday has scratch_root in machines.toml; for the external disk the python running the dispatcher needs Full Disk Access / removable volumes permission (System Settings → Privacy & Security, Alex clicks it on friday)"
+
+[[entry]]
+key = "CLAUDE_CONFIG_DIR"
+purpose = "Claude Code's own config directory variable; the global check (waitpath) uses it to find the tools of the current session's expert card and decide which way of stopping background tasks to suggest"
+example = "/Users/alex/.claude_all"
+if_unset = "Looks for the card under the default ~/.claude; if not found, suggests both ways; does not affect whether it blocks"
+manual_steps = "None, Claude Code / launch scripts set it, no manual setup"

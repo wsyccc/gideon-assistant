@@ -18,17 +18,23 @@ import tempfile
 from pathlib import Path
 
 from .. import config as C
+from . import scratch as SC
 
 
 def probe(file: str, find: str, replace: str, test: str, root: Path | None = None) -> tuple[int, str]:
     root = root or C.REPO_ROOT
+    art = SC.artifact_dir("mutate")       # friday: output on the external disk (main disk holds software only); other machines = system temp dir
+    if art is not None and not (st := SC.probe(art.parent.parent)).ok:    # probe first (with timeout): a stuck / unmounted disk must not trap mkdir, ⛔ no fallback to the main disk
+        return 2, f"external disk {art.parent.parent} unusable ({st.line()}), not running mutate (⛔ no fallback to writing on the main disk)"
     src = (root / file).read_text(encoding="utf-8")
     n = src.count(find)
     if n != 1:
         return 2, f"--find occurs {n} times in {file}; it must occur exactly once"
     files = subprocess.run(["git", "-C", str(root), "ls-files", "-co", "--exclude-standard"], capture_output=True,
                            text=True, check=True).stdout.splitlines()
-    with tempfile.TemporaryDirectory(prefix="gideon-mutate-") as td:
+    if art is not None:
+        art.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="gideon-mutate-", dir=art) as td:
         tmp = Path(td)
         for f in files:
             s = root / f

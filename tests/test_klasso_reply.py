@@ -23,9 +23,9 @@ NOW = datetime(2026, 11, 17, 9, 0, tzinfo=ZoneInfo("America/Vancouver"))
 ME = "person.00000000-0000-4000-8000-000000000001"
 CLAIRE = "person.00000000-0000-4000-8000-000000000002"
 AGNES = "person.00000000-0000-4000-8000-000000000003"
-ANN = "conv.01M7KQP9BV8SACMW9AADBTQ753"        # Claire's announcement (canReply = false)
-DM = "conv.01M3SYH8EBDD76BBW2KA4NJNQ4"         # Alex <-> Claire 1:1
-GROUP = "conv.01M4SAZ75XJMA90KZ8SMQR0GW7"      # Alex + Claire + Grace
+ANN = "conv.01EXAMPLECONVERSATION00006"        # Claire's announcement (canReply = false)
+DM = "conv.01EXAMPLECONVERSATION00003"         # Alex <-> Claire 1:1
+GROUP = "conv.01EXAMPLECONVERSATION00004"      # Alex + Claire + Grace
 BODY = "Hi Ms. Morgan,\n\nThanks for letting us know. Mia will be ready.\n\nBest,\nAlex"
 
 
@@ -323,10 +323,12 @@ def test_truncated_member_list_is_not_direct(world, tmp_path):
 
 def test_new_teacher_message_resets_duplicate_check(world, tmp_path):
     # Fails if: the teacher wrote again, and Alex confirming the same reply is skipped as "already sent"
-    assert run(ex(tmp_path), {"conv_id": DM, "body": "Sounds good, thanks!"}, rid="a").status == "succeeded"
-    world.convs[DM]["msgs"].append({"id": "msg.t2", "a": CLAIRE, "t": "Also, please bring a hat.", "c": "2099-01-01T00:00:00+00:00"})
+    # (the last one was sent by Alex in Klasso itself; a same-conversation same-text send by Gideon is blocked for 24h by the send record)
+    t = datetime.now(timezone.utc).timestamp()
+    world.convs[DM]["msgs"] += [{"id": "msg.mine1", "a": ME, "t": "Sounds good, thanks!", "c": _iso(t - 120)},
+                                {"id": "msg.t2", "a": CLAIRE, "t": "Also, please bring a hat.", "c": _iso(t - 60)}]
     o = run(ex(tmp_path), {"conv_id": DM, "body": "Sounds good, thanks!"}, rid="b")
-    assert o.status == "succeeded" and o.receipt.result["already_sent"] is False and world.clicks == 2
+    assert o.status == "succeeded" and o.receipt.result["already_sent"] is False and world.clicks == 1
 
 
 def test_rehearse_and_errors_never_clear_foreign_draft(world, tmp_path, monkeypatch):
@@ -436,9 +438,8 @@ def test_unknown_marker_released_when_message_shows_up(world, tmp_path):
     assert o.status == "succeeded" and o.receipt.result["already_sent"] is True and world.clicks == 1
 
 
-def test_unknown_marker_expires_and_teacher_reply_resets(world, tmp_path):
-    # Fails if: the marker ignores the 24h window / still blocks when the last message is visible and the teacher wrote after it (a new reply) /
-    # or a marker written without any teacher message is released once one shows up
+def test_unknown_marker_expires_but_teacher_reply_does_not_release(world, tmp_path):
+    # Fails if: the marker ignores the 24h window / is released because an identical message is visible and the teacher wrote after it (cannot tell whether that one came from the last Send)
     world.convs[DM]["msgs"].insert(0, {"id": "msg.t0", "a": CLAIRE, "t": "Hello", "c": "2026-09-30T19:00:00+00:00"})
     world.click_noop = True                                                           # click did nothing -> no readback = unknown
     e = ex(tmp_path)
@@ -452,21 +453,11 @@ def test_unknown_marker_expires_and_teacher_reply_resets(world, tmp_path):
     assert run(e, {"conv_id": DM, "body": "Noted"}, rid="c").status == "unknown"
     world.click_noop = False
     ts = R._pending_load()[-1]["ts"]
-    # That one did go out, the API showed it late; a teacher message after it = a new reply (evidence: both Klasso createDates)
+    # An identical message shows and the teacher wrote after it: it may have been sent elsewhere before Send, and the last one has not shown after the teacher's -> block
     world.convs[DM]["msgs"] += [{"id": "msg.lateNoted", "a": ME, "t": "Noted", "c": _iso(ts + 1)},
                                 {"id": "msg.t2", "a": CLAIRE, "t": "Any update?", "c": _iso(ts + 60)}]
-    assert run(e, {"conv_id": DM, "body": "Noted"}, rid="d").status == "succeeded" and world.clicks == 4
-    world.click_noop = True                                                           # no other_at recorded (no teacher message / legacy marker) -> undecidable, block
-    assert run(e, {"conv_id": DM, "body": "Ok"}, rid="e").status == "unknown"
-    world.click_noop = False
-    items = R._pending_load()
-    items[-1]["other_at"] = None
-    R._pending_save(items)
-    ts = items[-1]["ts"]
-    world.convs[DM]["msgs"] += [{"id": "msg.lateOk", "a": ME, "t": "Ok", "c": _iso(ts + 1)},      # that one is visible, teacher after it:
-                                {"id": "msg.t3", "a": CLAIRE, "t": "Thanks", "c": _iso(ts + 60)}]  # only the empty other_at blocks this
-    o = run(e, {"conv_id": DM, "body": "Ok"}, rid="f")
-    assert o.status == "failed" and "结果不明" in o.message and world.clicks == 5
+    o = run(e, {"conv_id": DM, "body": "Noted"}, rid="d")
+    assert o.status == "failed" and "结果不明" in o.message and world.clicks == 3
 
 
 def test_unreadable_marker_file_fails_closed(world, tmp_path):
@@ -477,17 +468,24 @@ def test_unreadable_marker_file_fails_closed(world, tmp_path):
     assert o.status == "failed" and "发两遍" in o.message and world.clicks == 0
 
 
-def test_success_clears_only_its_own_marker(world, tmp_path):
-    # Fails if: a confirmed readback does not delete this run's marker (later identical text wrongly blocked) / a read-only check of an old message deletes another run's unknown marker
+def test_success_keeps_record_without_plain_text(world, tmp_path):
+    # Fails if: a confirmed readback deletes this run's record (cannot tell whether that identical message is from this send; deleting may double send) / a read-only check of an old message
+    # touches another run's record / the record stores the plain text (every send stays 24h)
     e = ex(tmp_path)
-    assert run(e, {"conv_id": DM, "body": BODY}, rid="a").status == "succeeded" and R._pending_load() == []
+    assert run(e, {"conv_id": DM, "body": BODY}, rid="a").status == "succeeded" and len(R._pending_load()) == 1
     world.click_noop = True
     assert run(e, {"conv_id": DM, "body": "Thank you!"}, rid="b").status == "unknown"
     world.click_noop = False
+    before = R.pending_path().read_text(encoding="utf-8")
+    assert "Mia" not in before and "Thank you" not in before and len(R._pending_load()) == 2
     ok, _ = R.readback(DM, "msg.old", "Thank you!")                                  # the older identical message
-    assert ok is True and len(R._pending_load()) == 1
+    assert ok is True and R.pending_path().read_text(encoding="utf-8") == before
     o = run(e, {"conv_id": DM, "body": "Thank you!"}, rid="c")
     assert o.status == "failed" and "结果不明" in o.message and world.clicks == 2
+    world.convs[DM]["msgs"].append({"id": "msg.t2", "a": CLAIRE, "t": "Also, please bring a hat.",
+                                    "c": _iso(datetime.now(timezone.utc).timestamp())})
+    o = run(e, {"conv_id": DM, "body": BODY}, rid="d")                               # the teacher wrote again, still no click on the same text within 24h
+    assert o.status == "failed" and "24 小时内只点一次" in o.message and world.clicks == 2
 
 
 def test_marker_teacher_reset_uses_klasso_clock_only(world, tmp_path):
@@ -532,17 +530,16 @@ def test_teacher_message_between_read_and_send_keeps_marker(world, tmp_path, mon
     assert run(e, {"conv_id": DM, "body": BODY}, rid="a").status == "unknown"
     world.click_noop = False
     mark = R._pending_load()[-1]
-    assert mark["other_at"] is not None and mark["other_at"] < R._epoch(world.convs[DM]["msgs"][-1]["c"])
     o = run(e, {"conv_id": DM, "body": BODY}, rid="b")
     assert o.status == "failed" and "结果不明" in o.message and world.clicks == 1
     # The last message is not visible: however many teacher messages follow, none proves it is later (other texts from Alex don't count either): block (cost: rephrase / send manually)
     world.convs[DM]["msgs"] += [{"id": "msg.other", "a": ME, "t": "I'll check with Mia.", "c": _iso(mark["ts"] + 30)},
                                 {"id": "msg.t2", "a": CLAIRE, "t": "Any update?", "c": _iso(mark["ts"] + 3600)}]
     assert run(e, {"conv_id": DM, "body": BODY}, rid="c").status == "failed" and world.clicks == 1
-    # The last message did go out and showed late (between the teacher's two) -> teacher t2 is later = a new reply, release
+    # The identical message shows late (between the teacher's two) and teacher t2 is later: cannot tell whether it came from the last Send -> still block
     world.convs[DM]["msgs"].append({"id": "msg.late", "a": ME, "t": BODY, "c": _iso(mark["ts"] + 1)})
     o = run(e, {"conv_id": DM, "body": BODY}, rid="d")
-    assert o.status == "succeeded" and o.receipt.result["already_sent"] is False and world.clicks == 2
+    assert o.status == "failed" and "结果不明" in o.message and world.clicks == 1
 
 
 def test_teacher_message_shown_late_does_not_release_marker(world, tmp_path):
@@ -569,7 +566,6 @@ def test_reply_already_there_before_marker_is_not_proof(world, tmp_path, monkeyp
     e = ex(tmp_path)
     assert run(e, {"conv_id": DM, "body": BODY}, rid="a").status == "unknown"
     world.click_noop = False
-    assert "msg.mine0" in R._pending_load()[-1]["before_ids"]
     o = run(e, {"conv_id": DM, "body": BODY}, rid="b")
     assert o.status == "failed" and "结果不明" in o.message and world.clicks == 1
 
@@ -588,26 +584,33 @@ def test_older_same_text_message_paged_in_is_not_proof(world, tmp_path, monkeypa
     assert o.status == "failed" and "结果不明" in o.message and world.clicks == 1
 
 
-def test_marker_without_before_ids_never_released(world, tmp_path):
-    # Fails if: legacy markers (no before_ids) still use identical messages in the conversation as evidence -> cannot tell which was ours, may misidentify = double send; must block
+def test_marker_from_older_version_still_blocks(world, tmp_path):
+    # Fails if: a marker written by an older version (plain-text key, with other_at / before_ids) is not recognized when read (only fingerprints are compared) /
+    # or the old criterion still releases on identical messages in the conversation -> possible double send; old markers block all the same, and the next record write turns the plain text into a fingerprint
     _marker_world(world)
     world.click_noop = True
     e = ex(tmp_path)
     assert run(e, {"conv_id": DM, "body": BODY}, rid="a").status == "unknown"
     world.click_noop = False
     items = R._pending_load()
-    del items[-1]["before_ids"]
+    del items[-1]["sha"]
+    items[-1].update(key=R.text_key(BODY), other_at=R._epoch("2026-09-30T19:00:00+00:00"), before_ids=["msg.old"])
     R._pending_save(items)
     ts = items[-1]["ts"]
     world.convs[DM]["msgs"] += [{"id": "msg.late", "a": ME, "t": BODY, "c": _iso(ts + 1)},
                                 {"id": "msg.t2", "a": CLAIRE, "t": "Any update?", "c": _iso(ts + 60)}]
     o = run(e, {"conv_id": DM, "body": BODY}, rid="b")
     assert o.status == "failed" and "结果不明" in o.message and world.clicks == 1
+    world.box[DM] = ""
+    assert run(e, {"conv_id": DM, "body": "Noted"}, rid="c").status == "succeeded"     # writing the next record turns the old plain text into a fingerprint
+    assert "Mia" not in R.pending_path().read_text(encoding="utf-8")
+    assert run(e, {"conv_id": DM, "body": BODY}, rid="d").status == "failed" and world.clicks == 2
 
 
 def test_new_announcement_before_click_keeps_marker(world, tmp_path, monkeypatch):
     # Fails if: announcement redirected to 1:1, the teacher posts a new announcement between reading and Send; on re-confirm after an unknown outcome
-    # the new announcement counts as "teacher wrote again" and releases the same text = possible double send; only an announcement after the late-shown message is a new round
+    # the new announcement counts as "teacher wrote again" and releases the same text = possible double send; an announcement after the late-shown message (dedupe takes it as already sent) is blocked too
+    # (cannot tell whether that one came from the last Send)
     _teacher_before_click(monkeypatch, world, conv=ANN)
     world.click_noop = True
     e = ex(tmp_path)
@@ -621,4 +624,61 @@ def test_new_announcement_before_click_keeps_marker(world, tmp_path, monkeypatch
     assert o.status == "succeeded" and o.receipt.result["already_sent"] is True and world.clicks == 1
     world.convs[ANN]["msgs"].append({"id": "msg.ann3", "a": CLAIRE, "t": "One more update", "c": _iso(ts + 60)})
     o = run(e, {"conv_id": ANN, "body": BODY}, rid="d")
-    assert o.status == "succeeded" and o.receipt.result["already_sent"] is False and world.clicks == 2
+    assert o.status == "failed" and "结果不明" in o.message and world.clicks == 1
+
+
+# ---------------------------------------------------------------- same text: cannot tell which one came from the last Send
+
+def _same_text_then_teacher_before_click(monkeypatch, world, teacher_conv: str = DM):
+    """After reading the conversation and before clicking Send (when _prepare checks the Send button last): I send the same text O elsewhere (phone), then the teacher
+    posts M in teacher_conv -- neither shows in the pre-send read (API delay / sent after reading)."""
+    orig = FakeBrowser.send_enabled
+
+    def send_enabled(self):
+        if not any(m["id"] == "msg.O" for m in world.convs[DM]["msgs"]):
+            t = datetime.now(timezone.utc).timestamp()
+            world.convs[DM]["msgs"].append({"id": "msg.O", "a": ME, "t": BODY, "c": _iso(t - 2)})
+            world.convs[teacher_conv]["msgs"].append({"id": "msg.M", "a": CLAIRE, "t": "Oh, and bring a hat.", "c": _iso(t - 1)})
+        return orig(self)
+    monkeypatch.setattr(FakeBrowser, "send_enabled", send_enabled)
+
+
+def test_same_text_sent_before_click_is_not_taken_as_last_send(world, tmp_path, monkeypatch):
+    # Fails if: "the message from the last Send" is identified only by same text + not in before_ids + later than other_at -> after an old teacher message,
+    # an identical O sent elsewhere before Send (not shown in the pre-send read) and then the teacher's M, this Send ends unknown and does not show; when Alex re-confirms (new request_id)
+    # O is taken for the last one and M is later = released as "teacher wrote again" -> this one actually went out after M and just has not shown = double send
+    _marker_world(world)
+    _same_text_then_teacher_before_click(monkeypatch, world)
+    world.click_raises = True
+    e = ex(tmp_path)
+    assert run(e, {"conv_id": DM, "body": BODY}, rid="a").status == "unknown"
+    world.click_raises = False
+    o = run(e, {"conv_id": DM, "body": BODY}, rid="b")
+    assert o.status == "failed" and "结果不明" in o.message and world.clicks == 1
+
+
+def test_readback_success_keeps_send_record(world, tmp_path, monkeypatch):
+    # Fails if: readback accepts "a new same-text message absent before sending, not earlier than Send - SENT_SLACK" -> O sent elsewhere before Send
+    # (teacher's M after it) is taken for this send and the record is deleted on success; this one actually went out after M and has not shown, and on re-confirm dedupe only looks after M = double send
+    _marker_world(world)
+    _same_text_then_teacher_before_click(monkeypatch, world)
+    world.click_noop = True
+    e = ex(tmp_path)
+    run(e, {"conv_id": DM, "body": BODY}, rid="a")                 # whether readback takes O as success or ends unknown, the record stays
+    assert len(R._pending_load()) == 1
+    world.click_noop = False
+    o = run(e, {"conv_id": DM, "body": BODY}, rid="b")
+    assert o.status == "failed" and "24 小时内只点一次" in o.message and world.clicks == 1
+
+
+def test_redirected_readback_success_keeps_send_record(world, tmp_path, monkeypatch):
+    # Fails if: announcement redirected to 1:1 -> the same-text O sent elsewhere before Send is in the 1:1, the teacher then posts a new announcement, readback takes O as success and deletes the record;
+    # on re-confirm the new announcement lets dedupe release = double send when this one (after the new announcement) has not shown
+    _same_text_then_teacher_before_click(monkeypatch, world, teacher_conv=ANN)
+    world.click_noop = True
+    e = ex(tmp_path)
+    run(e, {"conv_id": ANN, "body": BODY}, rid="a")
+    assert len(R._pending_load()) == 1
+    world.click_noop = False
+    o = run(e, {"conv_id": ANN, "body": BODY}, rid="b")
+    assert o.status == "failed" and "24 小时内只点一次" in o.message and world.clicks == 1

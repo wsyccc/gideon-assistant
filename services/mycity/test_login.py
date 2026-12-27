@@ -253,6 +253,35 @@ def test_activities_sends_raw_token_and_maps_errors():
     assert e.value.kind == "api"
 
 
+def test_activities_400_logs_redacted_body_and_request_shape():
+    # Red if: a 400 logs only the status / request header values, credentials or personal data in the response get logged.
+    reply = {"error": "Missing parameter: calendarRange", "clientName": "Example Child",
+             "detail": f"Rejected {TOKEN} for {USER}",
+             "echo": {"password": PW, "verificationCode": "135790", "cookie": {"sid": "private-cookie"}}}
+    logs = []
+    with pytest.raises(L.LoginError, match="HTTP 400") as e:
+        L.activities(L.Http(send=Fake((400, reply))), TOKEN, log=logs.append)
+    assert e.value.kind == "api"
+    [line] = logs
+    assert all(part in line for part in ("GET", L.ACTIVITIES_URL, "Accept", "Authorization", "Missing parameter: calendarRange"))
+    assert all(secret not in line for secret in (TOKEN, USER, PW, "Example Child", "135790", "private-cookie"))
+
+
+@pytest.mark.parametrize("status", [400, 503])
+def test_only_activities_400_logs_text_body(status):
+    # Red if: plain text from a proxy is dropped / bodies of other failures are logged / a multi-line response becomes several log lines.
+    raw = ("Bad request: header absent\r\nsecret=private-value\n" + "x " * 800).encode()
+    logs = []
+    with pytest.raises(L.LoginError, match=f"HTTP {status}"):
+        L.activities(L.Http(send=lambda *args: (status, raw)), TOKEN, log=logs.append)
+    if status == 503:
+        assert logs == []
+    else:
+        [line] = logs
+        assert "Bad request: header absent" in line and "private-value" not in line
+        assert "\n" not in line and len(line) < 1500
+
+
 def test_session_logs_out_even_when_fetch_fails():
     # Regression: no logout when fetching fails (session lingers until idle expiry)
     fake = Fake((200, STEP_USER), (200, STEP_PW), (200, STEP_OTP), (200, DONE), (200, {"result": "Successfully logged out"}))

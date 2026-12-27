@@ -3,10 +3,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
-if [ "${1:-}" = "hook" ] && [ "${2:-}" = "calib-gate" ]; then
-  rc=0
-  "$ROOT/bin/gideon-python" -m gideon.dev.cli "$@" || rc=$?
-  [ "$rc" -eq 0 ] && exit 0
-  exit 2
+if [ "$#" -eq 2 ] && [ "$1" = "hook" ] && [[ "$2" != -* ]]; then
+  if [ "$2" = "calib-gate" ]; then
+    if "$ROOT/bin/gideon-python" -m gideon.dev.hookrecovery "$2"; then exit 0; fi
+    exit 2
+  fi
+  exec "$ROOT/bin/gideon-python" -m gideon.dev.hookrecovery "$2"
 fi
 exec "$ROOT/bin/gideon-python" -m gideon.dev.cli "$@"

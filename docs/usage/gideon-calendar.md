@@ -19,17 +19,17 @@
 - Params: title; date (today / tomorrow / YYYY-MM-DD); start HH:MM (family tz, required; 00:00 and ignored when all_day=true); end, or duration_min (default 60, 5-1440); location; arrangement = 学校出发 / 学校接人 / 外出 / 到达 (written to the 「安排：」 line, HA reminders depend on it); notes; all_day; force_new default false; dup_scope = nearby (default) / same_day_all_day (school family-day auto writes).
   e.g. {"title":"牙医","date":"2026-11-20","start":"15:00","duration_min":45,"location":"Example City Dental"}; {"title":"Snowpeak","date":"2026-11-21","start":"00:00","all_day":true}
 - Returns: succeeded = created and title / start read back; result has uid (gideon-...); a replayed request is marked already_existed, not created twice.
-- Pitfalls: in Feishu, writes are held for Alex until he replies 「做」 (do); don't claim it's created. Dedupe: a same / similar title within a day either side (incl. a series instance) fails and lists existing ones; follow the hint (update_event to change time/place, delete_event if Gideon duplicated it); ⛔ force_new=true only if Alex explicitly asks for another. unknown = say so, ⛔ don't call again.
+- Pitfalls: in Feishu, writes are held for Alex until he taps the confirm card; don't claim it's created. Dedupe: a same / similar title within a day either side (incl. a series instance) fails and lists existing ones; follow the hint (update_event to change time/place, delete_event if Gideon duplicated it); ⛔ force_new=true only if Alex explicitly asks for another. unknown = say so, ⛔ don't call again.
 - Related: gideon-calendar/calendar-write-delete-update-dedupe, gideon-calendar/shared-calendar-writes-notify-sam, gideon-calendar/family-calendar-always-shared
 
 ## calendar.create_recurring
 - Summary: Create a recurring event
-- Purpose: New regular class / recurring item (piano every Tuesday, a payment on the 1st). One-offs use calendar.create_event; school / After school / art class blocks belong to calendar.school_day_sync, ⛔ don't create them by hand.
+- Purpose: New regular class / recurring item; may skip school closures. One-offs: calendar.create_event; school / After school / art blocks belong to calendar.school_day_sync, ⛔ don't create by hand.
 - Asks: 「每周一 4 点游泳课,到明年 6 月」「周一到周五 7:50 送 Mia,放假那天往后挪」
-- Params: title; date = first occurrence (must match the rrule); start HH:MM (family tz); duration_min default 60; rrule supports FREQ / INTERVAL / BYDAY / BYMONTHDAY / COUNT / UNTIL; until = last day inclusive (omit if rrule has UNTIL / COUNT); location; arrangement as in create_event; holiday_shift moves an instance on a school closure to the next school day that week (180-day horizon; cancelled if none); force_new default false.
-  e.g. {"title":"游泳课","date":"2026-11-23","start":"16:00","rrule":"FREQ=WEEKLY;BYDAY=MO","until":"2027-06-28","holiday_shift":true}
-- Returns: uid, rrule; shifts[] = moved instances (from->to); unplaced[] = cancelled ones; utc=true = bounded and DST-free, written in UTC (utc_note says why). Success requires 3 consistent read-backs.
-- Pitfalls: Alex confirms (「做」, do) first; first date off-rule / >40 instances in 180 days with holiday_shift -> failed, nothing written; an existing same / similar series -> rejected and listed, use update_event / cancel / move; force_new only if Alex asks; unknown ⛔ don't retry. ⛔ No iPhone alerts; reminders go through HA.
+- Params: title; date = first occurrence (on the rrule); start HH:MM; duration_min (60); rrule (FREQ / INTERVAL / BYDAY / BYMONTHDAY / COUNT / UNTIL); until (inclusive); location; arrangement as in create_event; holiday_shift moves a closure instance to the next school day that week; force_new (false); source = origin (klasso / exs / school_mail / teacher / chat / other); follows default auto (school source in school hours → follows EXS school days, no shifting), or exs / none.
+  e.g. {"title":"Nature Walk","date":"2026-11-25","start":"10:45","rrule":"FREQ=WEEKLY;BYDAY=WE","source":"klasso"}
+- Returns: uid, rrule; shifts[] = moved; unplaced[] = cancelled; follows=exs = attached (follow_why; skipped[] = days dropped); utc=true = written in UTC. Success needs 3 consistent read-backs.
+- Pitfalls: Alex confirms on the card first; first date off-rule / >40 instances in 180 days with holiday_shift -> failed; similar series exists -> rejected and listed, use update_event / cancel / move; force_new only if Alex asks; unknown ⛔ don't retry. ⛔ No iPhone alerts; reminders go through HA.
 - Related: gideon-calendar/create-recurring-holiday-shift, gideon-calendar/create-recurring-writes-utc
 
 ## calendar.delete_event
@@ -39,7 +39,7 @@
 - Params: uid required, from calendar.events; start = the event's start (from calendar.events): searched within a day either side, otherwise the next 400 days.
   e.g. {"uid":"gideon-om_abc-1f2e","start":"2026-11-20T15:00:00-07:00"}
 - Returns: succeeded = read-back shows it gone; result has href / uid / deleted_etag.
-- Pitfalls: Alex confirms (「做」) first; ⛔ never invent a uid, look it up with calendar.events; a series or series instance fails (nothing deleted); ETag mismatch (just edited by someone) fails, re-check then decide; of two duplicates delete only the one whose uid starts with gideon-. unknown ⛔ don't retry.
+- Pitfalls: Alex confirms (confirm card) first; ⛔ never invent a uid, look it up with calendar.events; a series or series instance fails (nothing deleted); ETag mismatch (just edited by someone) fails, re-check then decide; of two duplicates delete only the one whose uid starts with gideon-. unknown ⛔ don't retry.
 - Related: gideon-calendar/calendar-write-delete-update-dedupe, gideon-calendar/ha-event-uid-is-ical-uid
 
 ## calendar.delete_series
@@ -49,7 +49,7 @@
 - Params: uid required (from calendar.events); title = exact calendar title (second lock); occurrence = start of any instance (from calendar.events), searched within a day either side, otherwise the next 400 days.
   e.g. {"uid":"5A1C-…","title":"接 Mia 放学","occurrence":"2026-11-18T15:00:00-08:00"}
 - Returns: succeeded = read-back shows it gone; the receipt keeps the full pre-delete deleted_ics (manual restore).
-- Pitfalls: Alex confirms (「做」) first; title mismatch, not a series (use delete_event), or other UIDs in the resource -> failed, nothing deleted; ETag mismatch = just edited, re-check; ⛔ never touch gideon-schoolday-* school-day blocks (owned by school_day_sync); unknown ⛔ don't retry.
+- Pitfalls: Alex confirms (confirm card) first; title mismatch, not a series (use delete_event), or other UIDs in the resource -> failed, nothing deleted; ETag mismatch = just edited, re-check; ⛔ never touch gideon-schoolday-* school-day blocks (owned by school_day_sync); unknown ⛔ don't retry.
 - Related: gideon-calendar/ha-event-uid-is-ical-uid
 
 ## calendar.school_day_sync
@@ -62,15 +62,35 @@
 - Pitfalls: a write capability; non-dry runs need Alex's confirmation; school calendar unreadable -> failed, calendar untouched; expect mismatch -> failed (state changed), dry-run again; error mid-write = unknown, ⛔ don't rerun the same request, the next reconcile re-reads. ⛔ Touches no other events; don't hand-edit these with update_event.
 - Related: gideon-calendar/school-sources-and-agent-fallback, gideon-calendar/prod-day-full-day-after-school
 
+## calendar.school_day_pause
+- Summary: Pause / resume / un-pause a school-day segment
+- Purpose: Alex / Sam say "After school's last day is 12-18, off for now", "After school resumes Jan 5", "art class isn't stopping". Hand-deleting gideon-schoolday-* is undone by the daily reconcile; only this pauses.
+- Asks: 「After school 下周起先不上了」「After school 哪天恢复:1-05」「画画课的暂停撤掉」
+- Params: segment = key (exs-mth / exs-fri / after / art); from = first day off ("12-18 is the last day" → 2026-12-19); only resume = set the resume date of an open-ended pause (normal from that day); no resume = date open; clear=true removes all pauses of the segment (removed days are restored at once); same from = edit that pause, overlaps merge.
+  e.g. {"segment":"after","from":"2026-12-19"}; {"segment":"after","resume":"2027-01-05"}; {"segment":"art","clear":true}
+- Returns: pause = the segment's pauses now (empty resume = open); previous = before; sync = immediate reconcile (sync.changes[].line in plain words; sync.written = segments written).
+- Pitfalls: a write capability, confirm the date with the speaker first (from = last day + 1); wrong segment name → failed, lists segments; only resume with no open pause → failed; school calendar unreadable → failed, not recorded; unknown ⛔ don't retry.
+- Related: gideon-calendar/school-day-segment-pause
+
+## calendar.school_follow
+- Summary: Attach a weekly event to EXS school days
+- Purpose: Alex / Sam say a weekly activity already in the calendar "goes with school" (e.g. Nature Walk): days EXS is off / cancelled / unscheduled then drop out, calendar changes are followed and announced in the EXS group. New ones: calendar.create_recurring (source / follows).
+- Asks: 「Nature Walk 是跟着 EXS 走的」「这个户外课学校放假就没有,跟着上学日」
+- Params: uid = from calendar.events (a timed weekly series on school days); target default exs.
+  e.g. {"uid":"gideon-fs-0123456789abcdef0123456789abcdef"}
+- Returns: written=false = already attached; gone[] / back[] = days removed / added from today; want.until = end date; want.skip = days dropped because EXS is off; notes in plain words.
+- Pitfalls: a write capability, confirm first; weekend / non-weekly series → failed; EXS school-day series unreadable → failed, unchanged; a single "not going" uses calendar.cancel_occurrence (reconcile won't restore it); unknown ⛔ don't retry.
+- Related: gideon-calendar/school-follow-exs
+
 ## calendar.update_event
 - Summary: Edit an event (instance or series)
-- Purpose: Edit an existing event. One-off or whole series -> scope=series; one instance of a series -> occurrence; this and later -> following.
+- Purpose: Edit an existing event. One-off or whole series -> scope=series; one instance of a series -> occurrence (time only: or calendar.move_occurrence); this and later -> following.
 - Asks: 「周五牙医改到 4 点」「钢琴课地点换成 Maplewood」「芭蕾这周六那次改到 12 点」「游泳课从下周起改 5 点」
-- Params: uid required; scope = occurrence / series (default) / following; occurrence = original start of that instance (required for occurrence / following); title; location ("" clears it); notes (replaces the notes body); notes_append appends a paragraph (skipped if already present); require_single=true edits one-offs only, fails on a series; start = new start (family tz; series uses the clock time only); end = new end (default keeps duration).
+- Params: uid required; scope = occurrence / series (default) / following; occurrence = that instance's original start (for occurrence / following); title; location ("" clears); notes (replaces body); notes_append (appends once); require_single=true fails on a series; expect_start = start as read, no write if moved (series only); start (family tz; series takes clock time only); end (default keeps duration).
   e.g. {"uid":"gideon-om_x-9a","location":"Maplewood","notes_append":"改到 Maplewood","require_single":true}; {"uid":"7C2E-…","scope":"occurrence","occurrence":"2026-11-21T11:40:00-08:00","start":"2026-11-21T12:00:00-08:00"}
 - Returns: succeeded = fields / times read back; following also returns new_uid / new_start (old series ended + new series).
-- Pitfalls: Alex confirms (「做」); get uid and original start from calendar.events; one-offs only take series; a series with cancelled / edited instances, or a UTC series starting before 2026-03, rejects a direct time change -> use following; following also rejects RRULE with UNTIL/COUNT or later exceptions; all-day events can't change time; unknown ⛔ don't retry.
-- Related: gideon-calendar/calendar-write-delete-update-dedupe, gideon-calendar/local-tzdata-permanent-dst
+- Pitfalls: Alex confirms (card); uid and original start from calendar.events; one-offs only take series; a series with cancelled / edited instances, or a UTC series from before 2026-03, rejects direct time changes -> use following; following rejects UNTIL/COUNT or later exceptions; all-day events can't change time; unknown ⛔ don't retry.
+- Related: gideon-calendar/calendar-write-delete-update-dedupe, gideon-calendar/vancouver-tzdata-permanent-dst
 
 ## calendar.cancel_occurrence
 - Summary: Cancel one instance of a series
@@ -79,7 +99,7 @@
 - Params: uid required (from calendar.events); occurrence = original start of this instance (start from calendar.events, required).
   e.g. {"uid":"7C2E-…","occurrence":"2026-11-21T11:40:00-08:00"}
 - Returns: succeeded = read-back shows an EXDATE for this instance (it no longer appears); result has href / old_etag / etag.
-- Pitfalls: Alex confirms (「做」) first; ⛔ never invent uid / times, look them up with calendar.events; clock time not matching the series start -> failed, nothing written; uid not found within a day either side -> failed; ETag mismatch = just edited, re-check; unknown ⛔ don't retry.
+- Pitfalls: Alex confirms (confirm card) first; ⛔ never invent uid / times, look them up with calendar.events; clock time not matching the series start -> failed, nothing written; uid not found within a day either side -> failed; ETag mismatch = just edited, re-check; unknown ⛔ don't retry.
 - Related: gideon-calendar/calendar-write-delete-update-dedupe
 
 ## calendar.move_occurrence
@@ -89,7 +109,7 @@
 - Params: uid required; occurrence = original start of that instance (start from calendar.events); new_start; new_end (default keeps duration).
   e.g. {"uid":"7C2E-…","occurrence":"2026-11-28T11:40:00-08:00","new_start":"2026-11-28T12:40:00-08:00"}
 - Returns: succeeded = read-back shows the override with the right start; result has new_start.
-- Pitfalls: Alex confirms (「做」) first; uid and occurrence come from calendar.events, ⛔ never invented; occurrence clock time not matching the series -> failed; new_end not after new_start -> failed; ETag mismatch = just edited, re-check; unknown ⛔ don't retry.
+- Pitfalls: Alex confirms (confirm card) first; uid and occurrence come from calendar.events, ⛔ never invented; occurrence clock time not matching the series -> failed; new_end not after new_start -> failed; ETag mismatch = just edited, re-check; unknown ⛔ don't retry.
 - Related: gideon-calendar/calendar-write-delete-update-dedupe
 
 ## calendar.to_utc

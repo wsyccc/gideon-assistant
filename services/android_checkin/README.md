@@ -27,6 +27,7 @@ phone and restored on reboot).
   `state/<app>_phase2_last_rc`.
 - Device-level mutex: phase 1 / phase 2 both take `state/device.lock` first (flock, wait up to 2 hours).
 - The Bark address and key come only from the runtime env; nothing is built into the code.
+- Phone actions pass the code gate and the incoming-call gate (the second SIM receives only, never sends): if a command is not on the allowlist, or the foreground is unreadable / the phone or SMS screen / the notification shade, the step raises and does not tap. See `docs/design/phone-guard.md`.
 
 ## Rolling back to Rusty
 

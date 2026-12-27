@@ -49,6 +49,19 @@ def asset_ok(url: str) -> bool:
     return u.scheme == "https" and (u.hostname or "") in ASSET_HOSTS
 
 
+def video_attachment(item: dict) -> dict | None:
+    """Klasso GraphQL uses camelCase; dynamic REST also accepts snake_case."""
+    url = item.get("videoUrl") or item.get("video_url")
+    cover = item.get("compositeImageUrl") or item.get("composite_image_url") or item.get("main_image_url")
+    try:
+        if isinstance(url, str) and asset_ok(url) and (aid := asset_id(url)):
+            return {"kind": "video", "url": url, "name": "", "asset": aid,
+                    "cover": cover if isinstance(cover, str) and asset_ok(cover) else ""}
+    except ValueError:
+        pass
+    return None
+
+
 def _local(ts: str) -> str:
     try:
         d = datetime.fromisoformat(ts.split(".")[0]).replace(tzinfo=timezone.utc).astimezone(TZ)
@@ -105,6 +118,9 @@ def _attachments(m: dict) -> list[dict]:
 
     it = m.get("item")
     if isinstance(it, dict):
+        if video := video_attachment(it):
+            out.append(video)
+            seen.add(video["asset"])
         add(it.get("compositeImageUrl"), "image")
         att = it.get("attachment")
         if isinstance(att, dict):
@@ -234,10 +250,20 @@ def parse_captured(bodies: list[dict]) -> dict[str, list[dict]] | None:
     for b in bodies:
         r = parse_conversation(b.get("body", ""), people)
         if r:
-            out.setdefault(r[0], [])
-            have = {m["id"] for m in out[r[0]]}
-            out[r[0]] += [m for m in r[1] if m["id"] not in have]
+            merge_captured(out.setdefault(r[0], []), r[1])
     return out or None
+
+
+def merge_captured(messages: list[dict], incoming: list[dict]) -> None:
+    """Keep the body of the version that arrived first; a later response may add video and refresh resource signatures."""
+    existing = {m["id"]: m for m in messages}
+    for msg in incoming:
+        old = existing.get(msg["id"])
+        if old is None:
+            messages.append(msg)
+            existing[msg["id"]] = msg
+        elif videos := {a["asset"]: a for a in msg["attachments"] if a["kind"] == "video"}:
+            old["attachments"] = [a for a in old["attachments"] if a["asset"] not in videos] + list(videos.values())
 
 
 def message_text(m: dict) -> str:
@@ -368,6 +394,11 @@ def _feed_entry(it) -> dict | None:
             au = c.get("author")
             who = str(au.get("display_name") or "") if isinstance(au, dict) else ""
             lines.append(f"{who}: {t.strip()}" if who else t.strip())
+    pages = _objs(it.get("pages"))
+    videos: dict[str, dict] = {}
+    for page in [*pages, it]:
+        if (v := video_attachment(page)) and (v["asset"] not in videos or not videos[v["asset"]]["cover"]):
+            videos[v["asset"]] = v
     imgs: dict[str, str] = {}
     for u in [it.get("main_image_url")] + [p.get("composite_image_url") for p in _objs(it.get("pages"))]:
         if isinstance(u, str) and asset_ok(u) and (a := asset_id(u)) and a not in imgs:
@@ -378,7 +409,9 @@ def _feed_entry(it) -> dict | None:
     return {"kind": "动态", "key": f"item:{it['item_id']}", "when": _epoch_local(created), "caption": caps[0] if caps else "",
             "created": float(created) if isinstance(created, (int, float)) and not isinstance(created, bool) else None,
             "text": "\n".join(x for x in lines if x), "images": list(imgs.values()),
-            "pages_total": n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else len(_objs(it.get("pages")))}
+            "pages_total": n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else len(pages),
+            **({"videos": list(videos.values()), "video_has_text": bool(caps),
+                "pages_read": sum(bool(video_attachment(p) or p.get("composite_image_url")) for p in pages)} if videos else {})}
 
 
 def parse_feed_json(body: str) -> list[dict] | None:
@@ -419,7 +452,10 @@ def feed_from_bodies(bodies: list[dict]) -> list[dict] | None:
             continue
         ok = ok or (parse_qs(urlsplit(url).query).get("limit") or [""])[0] != "1"
         for x in xs:
-            out.setdefault(x["key"], x)
+            old = out.setdefault(x["key"], x)
+            if old is not x and x.get("videos"):
+                old.update(videos=list({v["asset"]: v for v in [*old.get("videos", ()), *x["videos"]]}.values()),
+                           video_has_text=x["video_has_text"], pages_read=max(old.get("pages_read", 0), x["pages_read"]))
     if not ok:
         return None
     return sorted(out.values(), key=lambda x: -(x.get("created") or 0))

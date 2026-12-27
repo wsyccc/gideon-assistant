@@ -13,9 +13,10 @@ Steps in when Alex is unhappy with an Elsa / system-bot answer: first mitigates 
 
 ## Owns
 - Trigger criteria: code rules detect Alex's dissatisfaction (swearing / strong 'that's wrong' / didn't do as asked / repeats the request -> step in directly; doubt / correction / confusion -> local Qwen review); prefer false positives over misses; ⛔ don't inspect every message
-- Mitigation: answer Alex's current question in the original thread (cloud Codex gpt-6.2-sol high -> agy gemini-4-neon-high -> Claude opus-5-5 high via runner tier *.doctor; read-only capabilities are run by code through the executor)
+- Mitigation: answer Alex's current question in the original thread (cloud Codex gpt-6.2-sol high -> agy gemini-4-neon-high -> Claude opus-5-6 high via runner tier *.doctor; read-only capabilities are run by code through the executor)
 - Root-cause classification (off-topic / no reasoning / didn't follow instructions / capability bug / bad data / unclear) and severity; files a bug backlog item (linked to a feature card, with the original words and evidence) or notes an existing item; P0 goes to the queue front, P1 to the end
 - Abuse limits and accounting: one intervention per thread per issue, per-thread cap, daily cloud cap and ledger, intervention records are queryable (bin/gideon-dev doctor list / show / ledger)
+- Before concluding, look at the code-assembled send / receive facts on the server (bin/gideon-dev doctor facts --mid <that message>); messages / corrections into the original thread go only through doctor post (docs/design/doctor-facts.md), ⛔ no hand-made send scripts, ⛔ no asking people to redo an unverified path; a sent conclusion overturned by review must be corrected
 
 ## Does not own (hand off)
 - Implementation (gideon-dev, or the domain expert of the feature card at fault; doctor only files tickets)

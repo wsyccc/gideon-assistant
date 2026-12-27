@@ -57,6 +57,28 @@ also_bark = true
 title = "Check-in phone offline / unplugged / low battery"
 evidence_paths = ["~/services/android-checkin/state"]
 
+# The second SIM only receives (docs/design/phone-guard.md): SMS text / calls go to Alex only. The sender phone-guard turns off the plain-language rewrite
+# (⛔ SMS text never goes to a model) and does not also send Bark (via Apple).
+[[category]]
+id = "phone.sms"
+tier = "urgent"
+expert = "gideon-android"
+kind = "life"
+bot = "elsa"
+feishu_to = "dm"
+title = "New SMS on the second SIM"
+evidence_paths = ["~/services/android-checkin/state"]
+
+[[category]]
+id = "phone.call"
+tier = "urgent"
+expert = "gideon-android"
+kind = "life"
+bot = "elsa"
+feishu_to = "dm"
+title = "Incoming call on the second SIM (rejected automatically)"
+evidence_paths = ["~/services/android-checkin/state"]
+
 [[category]]
 id = "netsec.risk"
 tier = "urgent"
@@ -94,7 +116,7 @@ expert = "gideon-hosts"
 kind = "system"
 feishu_to = "dm"
 also_bark = true
-title = "Machine persistently overheating"
+title = "Machine-level alerts: persistent overheating / friday external disk dropped and remount failed"
 evidence_paths = ["~/.local/state/gideon/health"]
 
 [[category]]
@@ -271,6 +293,45 @@ title = "Network patrol: alert recovered / uncertain"
 evidence_paths = ["~/services/home-network-monitor/latest.json", "~/services/home-network-monitor/cache", "~/services/home-network-monitor/reports"]
 
 [[category]]
+id = "hosts.gui"
+tier = "urgent"
+expert = "gideon-hosts"
+kind = "system"
+feishu_to = "dm"        # system class, Alex only: GUI session not auto-recovered / root entry unusable / Spotlight can't be turned off
+also_bark = true
+title = "friday / rusty GUI session not recovered, or Spotlight can't be turned off"
+evidence_paths = ["~/.local/state/gideon/health"]
+
+[[category]]
+id = "hosts.gui.ops"
+tier = "ops"
+expert = "gideon-hosts"
+kind = "system"
+feishu_to = "group"
+thread = "运维"
+title = "friday / rusty recovered by automatic restart / Spotlight turned back off"
+evidence_paths = ["~/.local/state/gideon/health"]
+
+[[category]]
+id = "hosts.fsevents"
+tier = "daily"
+expert = "gideon-hosts"
+kind = "system"
+feishu_to = "dm"        # system class, Alex only: fseventsd auto restart failed / repeatedly hit the cap within a day / permission not in effect
+title = "friday fseventsd watch: restart failed / repeatedly grew to the cap / permission not in effect"
+evidence_paths = ["~/services/fseventsd-guard"]
+
+[[category]]
+id = "hosts.fsevents.digest"
+tier = "ops"
+expert = "gideon-hosts"
+kind = "system"
+feishu_to = "group"
+thread = "运维"
+title = "friday fseventsd automatic restart daily report (successful restarts only go here)"
+evidence_paths = ["~/services/fseventsd-guard"]
+
+[[category]]
 id = "dispatch"
 tier = "ops"
 expert = "gideon-dev"
@@ -289,6 +350,16 @@ feishu_to = "group"
 thread = "运维"
 title = "Klasso / EXS / Gmail watcher ops alerts (login expired, repeated scrape failures; Alex only, via the system bot)"
 evidence_paths = ["~/.local/state/gideon/klasso"]
+
+[[category]]
+id = "codex.binary"
+tier = "ops"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "group"
+thread = "运维"
+title = "Local new codex version cannot run, rolled back automatically (reported once per bad version)"
+evidence_paths = ["~/.local/state/gideon/agents/codexbin"]
 
 [[category]]
 id = "service.silent"
@@ -360,14 +431,35 @@ title = "Deal sources repeatedly unreachable / site redesign broke parsing (syst
 evidence_paths = ["~/.local/state/gideon/deals/state.json", "~/.local/state/gideon/deals/watch.log"]
 
 [[category]]
+id = "readback"
+tier = "daily"
+expert = "gideon-dev"
+kind = "life"
+bot = "elsa"            # writes Alex asked for in an Elsa thread (reply mail / teacher): the delayed verdict goes back to the original thread
+feishu_to = "dm"
+channel = "feishu"      # no bark_fallback: reply fails = failed, the receipt stays the read-back verdict (a failed notice does not change the write's outcome)
+title = "Conclusion of a delayed write read-back: the read-back was unavailable, later confirmed \"sent / changed\" or still unconfirmed at the deadline (via Elsa in the original thread)"
+evidence_paths = ["~/.local/state/gideon/gideon.db", "~/.local/state/gideon/readback/tick.log"]
+
+[[category]]
+id = "readback.ops"
+tier = "ops"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "dm"
+title = "Conclusion of delayed write read-backs (started from a system bot thread / scheduled job, no original thread; success stays quiet, only unconfirmed / not taken effect are reported)"
+evidence_paths = ["~/.local/state/gideon/gideon.db", "~/.local/state/gideon/readback/tick.log"]
+
+[[category]]
 id = "mycity"
 tier = "daily"
 expert = "gideon-calendar"
 kind = "life"
 bot = "elsa"            # everyday reminders always go via Elsa
-feishu_to = "dm"
-channel = "feishu"      # no bark_fallback: failure = failed, mycity-watch re-pushes next round with a new request_id (max 3 times)
-title = "Community classes (MyCity): new enrollment added to calendar / cancelled / rescheduled / relocated / room change / opening in a watched class (via Elsa, Alex only)"
+feishu_to = "group"     # the 「Mia课程通知」 (course notices) group, same as gmail.course (everything about Mia's classes goes here)
+chat_id = "oc_example_course_group"
+channel = "feishu"      # no bark_fallback: group send fails = failed, mycity-watch re-pushes next round with a new request_id (max 3 times)
+title = "Community classes (MyCity): new enrollment added to calendar / cancelled / rescheduled / relocated / room change / opening in a watched class (via Elsa to the 「Mia课程通知」 course-notice group)"
 
 [[category]]
 id = "mycity.ops"
@@ -378,3 +470,101 @@ feishu_to = "dm"
 title = "MyCity repeated login failures / password rejected / course data format changed / opening page unrecognised (system bot, Alex only)"
 # state.json only holds course snapshots, calendar bookkeeping and hashes of used verification-email Message-IDs, no password / token; watch.log is written by mycity-watch (services.toml)
 evidence_paths = ["~/.local/state/gideon/mycity/watch.log", "~/.local/state/gideon/mycity/state.json"]
+
+# ---- Sending for shared components: the acme Lark stops 12-31; reminders from dev-harness / account pool / local_llm to Alex go out through Gideon ----
+# Entry bin/gideon-owner-dm (server / mac / rusty; friday calls server's copy via ssh server-remote), doc docs/design/owner-dm.md.
+# verbatim = true: body sent as is (⛔ no plain-language rewrite; command blocks / machine names / pasteable commands untouched), card not re-laid out as "label: content",
+#   after sending, the raw card is read by message_id to check every command line is there (verify accepts only readback=ok). Only the system bot DMing Alex (checked by notifycat.load).
+# channel = "feishu" is fixed: the contract of these categories is "into the Gideon system bot DM"; if Feishu succeeds only Feishu is used (⛔ no Bark too),
+#   only when Feishu sent nothing (secret unreadable / NAS down / refused) fall back to the self-hosted Bark on server (bark_fallback; also one extra push if the Feishu outcome is unknown and nothing was confirmed delivered).
+[[category]]
+id = "shared.accounts.alert"
+tier = "urgent"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "dm"
+channel = "feishu"
+verbatim = true
+bark_fallback = true    # Bark fallback only when Feishu sent nothing (secret unreadable / NAS down / refused); ⛔ never both when Feishu succeeds
+title = "Account pool auth alerts / how-to guide / phone re-authorization receipt (sent on behalf of the dev-harness pool host)"
+evidence_paths = ["~/.local/state/gideon/owner-dm/sent.jsonl"]
+
+[[category]]
+id = "shared.accounts.notice"
+tier = "daily"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "dm"
+channel = "feishu"
+verbatim = true
+bark_fallback = true    # Bark fallback only when Feishu sent nothing (secret unreadable / NAS down / refused); ⛔ never both when Feishu succeeds
+title = "Account pool notices: credit balance / subscription exhausted, switched to API key / switched back / reset voucher / local codex settings overwritten / daily summary (on behalf of the dev-harness pool host)"
+evidence_paths = ["~/.local/state/gideon/owner-dm/sent.jsonl"]
+
+[[category]]
+id = "shared.local-llm"
+tier = "daily"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "dm"
+channel = "feishu"
+verbatim = true
+bark_fallback = true    # Bark fallback only when Feishu sent nothing (secret unreadable / NAS down / refused); ⛔ never both when Feishu succeeds
+title = "friday local model (Strata) auto upgrade: started / upgraded and health check passed / failed and rolled back (sent for local_llm)"
+evidence_paths = ["~/.local/state/gideon/owner-dm/sent.jsonl"]
+
+[[category]]
+id = "shared.upgrade"
+tier = "daily"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "dm"
+channel = "feishu"
+verbatim = true
+bark_fallback = true    # Bark fallback only when Feishu sent nothing (secret unreadable / NAS down / refused); ⛔ never both when Feishu succeeds
+title = "Software upgrade patrol report / dev-harness follow-up changes after upgrade (sent for upgrade-watch / upgrade-handoff; decisions go through the notify.owner_decide card)"
+evidence_paths = ["~/.local/state/gideon/owner-dm/sent.jsonl", "~/.local/state/gideon/feishu/owner_decide.json"]
+
+[[category]]
+id = "shared.ops"
+tier = "urgent"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "dm"
+channel = "feishu"
+verbatim = true
+bark_fallback = true    # Bark fallback only when Feishu sent nothing (secret unreadable / NAS down / refused); ⛔ never both when Feishu succeeds
+title = "Shared component failures: billing read (credit-billing) failed / shared scheduled job error (sent for dev-harness) / local codex repeatedly fails to start (codexfault)"
+evidence_paths = ["~/.local/state/gideon/owner-dm/sent.jsonl"]
+
+[[category]]
+id = "gates.broken"
+tier = "urgent"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "dm"        # system class, Alex only: global Claude checks missing / broken / not installable
+title = "Global Claude checks missing, broken or not installable on some machine"
+evidence_paths = ["~/.local/state/gideon/claude-checks-patrol"]
+
+# Detail card to Alex when a family member (Sam / grandma) is unhappy with Elsa: who asked, the question, the wrong answer, the corrected answer, root cause, filed item.
+# verbatim = sent as is (⛔ a plain-language rewrite would lose the original words), system bot DM to Alex only; they receive only the corrected answer (src/gideon/doctor/family.py).
+[[category]]
+id = "doctor.family"
+tier = "daily"
+expert = "gideon-doctor"
+kind = "system"
+feishu_to = "dm"
+channel = "feishu"
+verbatim = true
+bark_fallback = false   # Bark can only push a truncated digest, and marking it sent would lose the details: if Feishu didn't send, resend next round
+title = "A family member asked and Elsa answered wrong: details (Alex only)"
+evidence_paths = ["~/.local/state/gideon/doctor/cases.json"]
+
+[[category]]
+id = "msgq.backlog"
+tier = "ops"
+expert = "gideon-dev"
+kind = "system"
+feishu_to = "dm"
+title = "Message queue backlog / stuck / abandoned (docs/design/msg-queue.md)"
+evidence_paths = ["~/.pm2/logs", "~/.local/state/gideon/feishu/msgq"]

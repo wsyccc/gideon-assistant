@@ -38,6 +38,14 @@ def host_id(host_file: Path | None = None) -> str:
     raise HostUnknown(f"unrecognized machine ({socket.gethostname()}): run bin/bootstrap --host <machine id>")
 
 
+def machine_name() -> str:
+    """This machine's name in the fleet (host_id -> hostname); falls back to `socket.gethostname()` when the identity is unknown (pool tickets / watchdog only use it as a label). Never raises."""
+    try:
+        return host_id()
+    except (OSError, ValueError, RuntimeError, LookupError):
+        return socket.gethostname() or "unknown"
+
+
 def is_dev_host(host_file: Path | None = None) -> bool:
     """May code be changed directly on this machine? Unknown identity (HostUnknown) -> False: an unidentified machine is never a dev machine (fail-closed)."""
     try:

@@ -31,3 +31,18 @@ Problem: a simple how-to question ("how do I donate to the school again?") came 
 - Prompts: `lark_render.ANSWER_GUIDE` (Elsa only) covers title / summary / paragraphs / links; `GUIDE` no longer says "details: … get folded".
 - Locked by: `tests/test_plain_answer.py`, `services/feishu_bot/test_plain_gate.py::test_elsa_answer_is_one_titled_card_not_alert_format`,
   `services/feishu_bot/test_idle_sell_bot.py::test_slow_turn_only_reacts_no_ack_text`.
+
+## Conversation replies never use the template
+
+Rule: replies answer what was actually asked; the templates are only for what he asks to be looked up. The failure this prevents: the deals gate rejects one phrasing of a good answer and replaces the whole reply with a code card (same method card / offer list for every follow-up) wrapped in the three-part format.
+
+- Exit (`bot.say` / `exit_text`): all conversation replies — Elsa, deals answers, system bot — go through the Q&A gate `answer_gate`; the deals gate only acts as `check` on the facts of the rewrite.
+  The three-part format stays only for proactive alerts / notification cards (`notify.owner_push` via `plainout.gate`) and system plans delivered verbatim (`exact_delivery`). Code-built three-part text
+  (`sysbot.reply3` etc.) is turned into paragraphs by `answer_template`, ⛔ never model-rewritten; 「细节:〔O12〕链接」 (details) becomes 「来源:〔O12〕链接」 (source), which the deals gate's `DETAIL_RE` accepts.
+- False positives fixed in `deals.gate`, fact checks unchanged: repeating numbers from his question (`asked_nums`) isn't adding numbers; method (forum play) lines aren't compared verbatim
+  (status / date / amount / link still checked); with a single item, "follow the steps above" refers to it; saying "not in the KB / not what you asked about" no longer forces listing unrelated entries
+  (`MISMATCH_RE`), and such sentences and `# title` lines without offer wording aren't compared verbatim; a detail drilled into first isn't overwritten by the short version from a later list lookup.
+- `RETRIES` = 2; still failing → `direct_fallback`: say honestly that nothing verified in the KB answers this + live-search progress if running + the most relevant id (with source), ⛔ never a whole method card / offer list.
+  Code answers for tracking / buy planning / glossary / price comparison already answer the question and are unchanged. `RULES` / `RETRY` now say "answer what he asked; answer is only material".
+- Still a code card: the `render` that `deals_down` composes when Qwen is unavailable (no model to answer; goes through the Q&A gate, which strips the three labels).
+- Locks: `services/feishu_bot/test_reply_no_template.py` (two replays, fallback shape, alert cards unchanged), `test_deals_bot.py`, `test_sysbot_onereply.py`.

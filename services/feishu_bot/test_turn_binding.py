@@ -133,7 +133,7 @@ def test_revised_coordinator_plan_drops_old_delivery_ids(reg, tmp_path, monkeypa
     assert not CB._read(tmp_path)["om_root"].get("plan_reply_mids")
     tag = sys_turn({**sys_ev("派吧", "om_ok", parent_id="om_old_reply"), "recv_ts": SHOWN + 9}, reg, tmp_path,
                    bl=bl, fs=fs, ex=ex, now=SHOWN + 10)
-    assert tag == "model-blocked" and "最新协调方案" in fs.replies[-1][1]
+    assert tag == "model-blocked" and "最新那张方案卡" in fs.replies[-1][1]
     assert not [c for c in ex.calls if c[0] in ("backlog.add", "queue.add", "queue.insert_after")]
 
 

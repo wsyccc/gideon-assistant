@@ -20,81 +20,48 @@ A single HTTP service on the Ubuntu server that provides:
 
 - CPU, memory and root-disk usage of the Ubuntu server (refreshed every 2 s);
 - the same metrics for the Mac mini `rusty@10.0.1.8` (multiplexed SSH, every 2 s);
-- 5-hour and 7-day quota usage for the two Claude Code accounts `claude` and `claude_all` (see below for sources);
-- the number of Claude Code Cloud / Remote Control sessions Anthropic sees per account (every 300 s by default,
-  diagnostic only).
+- 5-hour and 7-day quota usage for the two Claude Code accounts `claude` and `claude_all` (**all read from the account pool's `usage_read`**, see below; each machine's statusline push is forwarded to the pool's `usage_report`);
+- the number of active local sessions of the two accounts (real processes + transcripts, see below).
 
-## Where quota numbers come from
+## Where quota numbers come from (everything through the account-pool interface; the exporter touches no local credentials)
 
-The shared model-accounts quota board is the primary source; the exporter no longer polls the OAuth usage endpoint.
+- **Read**: `claude.<account>` in `/status` = the pool's `usage_read family=claude` (`poolclient.usage_read`, 5 s cache; server needs `~/.config/model-accounts/mcp.key` and the account table) mapped to the old keys (`rate_limits.five_hour / seven_day`, `data_note`, `plan`, `line`, reserve line `reserved` / `reserve_note` "到保留线(留给 owner)" (reserve line reached, kept for owner); ⛔ never "used up", ⛔ no comparing with 90 itself). Detection / reset judgement / staleness labels are the pool's business; the exporter does not judge them again.
+- Top-level `model_accounts` / `credit_lots` are still the pool's `pool_status family=board` (including the API keys' `credit_est.lots[*]`); `usage_pool` = whether this pool read worked (`{ok, error, generated_at}`). When unreadable, `claude.<account>.source = unavailable`, `data_note` says "号池读不到:…" (pool unreadable), `/status` does not 500, ⛔ no fallback to old local snapshots.
+- `pool_accounts` = `{error, accounts:[{name, family, enabled, usable, retire_at, login_ok, retiring}]}` (the pool's `account_list`, asked by a background thread every 60 s; `/status` only reads the result and never waits for the pool. On a failed read or no update for over 180 s only the reason is given, not the old list; right after start it shows "还没读到" (not read yet); independent of whether `usage_read` worked. The account column of the HA "Gideon 模型" panel reads it; ⛔ no login-reason text, it contains token fingerprints).
+- **Report**: after a machine's statusline pushes to the exporter's `POST /claude`, `accept_push` validates (login email required, windows accept finite numbers only, older than 8 days rejected, numbers older than 5 minutes not forwarded, diagnosed as "stale (N s old)") → `poolclient.usage_report(machine, rate_limits, login_email)`; the pool identifies the account by email and books it (`usage_report` has no capture-time / org parameter: the pool books by arrival time and rejects an email matching more than one account). Unrecognized (`recorded: 0`) = rejected with 409; pool unreachable = 503; auth / tool error = 502 (the pusher backs off and resends, reason in `claude_push`). Forwarding timeout 2 s (below the pusher's `ship_local` 3 s). Too-old pushes get 200 "stale" (the pusher records them as sent and does not resend; the next render brings new numbers). A pusher clock more than 5 minutes behind the exporter takes this path too, and the diagnostic shows the gap. The exporter stores no quota, identifies no account and keeps no identity cache locally.
+- Removed: reading `~/.claude*/.credentials.json`, calling Anthropic's OAuth usage / profile / code sessions endpoints, the Rusty fallback script, the local snapshots `data/claude_usage.json` / `claude_identity.json`, `claude_poll`, the `claude_sessions.*.anthropic_*` diagnostic fields (cloud session counts need a token and are no longer queried). Lock: `tests/test_ai_usage_exporter.py::test_nothing_in_gideon_reads_local_claude_credentials_or_official_usage_api`.
+- `data/claude_usage.json` and `data/claude_identity.json` left by old deployments are no longer read and can be deleted by hand.
 
-`/status` has a top-level `model_accounts` key (5 s TTL cache) that reuses
-`model_accounts.quotaboard.load(PgCli(read_only=True))` to read the shared board (all `claude` / `codex` / `agy`
-subscription accounts, plus API-key `credit_est.lots[*]` expiry tiers, mirrored to the top-level `credit_lots` key).
-During the transition, `claude.<account>.rate_limits` is mapped from the board first, and the reserve semantics follow
-the board's `reserved` / `reserve_pct` unchanged (`data_note` then reads "reached reserve line (kept for owner)" —
-never "exhausted"). If the board is unreadable, the exporter falls back to per-machine statusline pushes
-(`claude_statusline.py`). The old OAuth supplementary polling (`fetch_claude_usage`, `fetch_remote_claude_usage`,
-`poll_claude_usage`, `credential_health`) has been removed entirely: the exporter never touches `.credentials.json`
-or calls Anthropic's OAuth endpoints.
+Statusline pushes (`claude_statusline.py`):
 
-Statusline pushes (`claude_statusline.py`, the fallback when the board is unreadable):
-
-- `install_statusline.py` writes the statusline command into each machine's `~/.claude` / `~/.claude_all`
-  `settings.json`. Any existing command (e.g. the dev harness's `usage-wrapper.sh`) is kept verbatim as
-  `--inner '<original>'`, receives the same stdin and still renders; its files and telemetry are never modified.
-- Each push carries **who is logged in to that config dir** (`oauthAccount` in `.claude.json`: org_uuid +
-  account_uuid). The exporter assigns the numbers to a dashboard account by identity, never by directory name
-  (a mislabelled `~/.claude_all` once put team-account numbers onto the personal account). Unknown identity or an
-  account not on the dashboard -> rejected. If the session environment has `CLAUDE_CODE_OAUTH_TOKEN` /
-  `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`, the quota belongs to that token's account, which `.claude.json`
-  cannot prove -> the pusher reports "unprovable" and sends no numbers (the reason is visible in `/status`
-  `claude_push`).
-- Sending: done by a background subprocess so the statusline never stalls; sends on change, otherwise re-sends every
-  5 minutes (so "N min ago" stays truthful); failures back off from 30 s to 10 min.
-- The `--inner` command's stdin/stdout go through temp files and only the command itself is awaited — no pipe
-  waiting for EOF: the dev-harness wrapper backgrounds its telemetry (`( ... ) & disown`, inheriting stdout), so a
-  pipe would block the statusline until that finishes. After 8 s only the command itself is killed (whatever it
-  printed is still shown); the process group is not killed, so background telemetry completes.
-- Pending payloads are kept per config dir (token-authenticated sessions get a separate slot, so their "unprovable"
-  never overwrites a logged-in session's numbers). Every render records its capture time; an older render that
-  acquires the lock later does not touch the pending payload; while the same numbers are backing off or in flight,
-  later renders only refresh the capture time. The ssh relay only accepts the JSON line the relay itself prints
-  (`ok` / `status: rejected`); a wrong-interpreter exit 3 or a fallback exit 0 count as failures and back off;
-  an exception inside `--relay` exits 1.
-- The exporter compares old vs new **per window**: each window carries its own `captured_at_epoch` /
-  `source_host`, and a window missing from a push keeps its previous value and timestamp. If a window is >= 10 min
-  older than the latest update, `data_note` appends "(7-day window from X · N ago)". Snapshots reloaded at restart
-  are re-checked against the dir's current login (not the cache).
-- Only finite numbers are accepted: `json.loads` turns `1e999` / `Infinity` into inf and `NaN` into nan; a
-  percentage outside 0–1000 or a non-finite `resets_at` / one beyond year 3000 is treated as absent
-  (`finite_epoch`, shared by pusher and exporter). Old snapshots are sanitized the same way at startup, so one bad
-  record cannot break `/status`. On server the pusher POSTs directly to `127.0.0.1:8765/claude`; other machines hand
-  the record via `ssh server-remote` to `claude_statusline.py --relay` on server, which POSTs it (port 8765 is open
-  only to HA; the push token never leaves server).
-- Once a window passes `resets_at`, its old percentage is cleared (`window_reset: true`, old value kept in
-  `used_percentage_before_reset`): usage since the reset is unknown (automation on the same account has no
-  statusline), so it is not guessed.
-- Dashboard note `claude.<account>.data_note`: e.g. "from mac · 12 min ago"; after 6 h it adds "no new session data
-  since"; if nothing was ever received, it explains that opening one Claude session on a machine with the pusher
-  installed will populate it. This is informational — not an alert, never pushed.
-
-Design decision: do not refresh tokens or nag for re-login. The OAuth usage endpoint returns persistent 429s for
-subscription accounts (anthropics/claude-code#31021, #30930, #31637), and so does the refresh endpoint; the exporter
-refreshing tokens itself also raced the CLI over refresh-token rotation and regularly invalidated the CLI's login.
-Each machine's CLI refreshes its own login when it is used.
+- `install_statusline.py` writes the statusline command into each machine's `~/.claude` / `~/.claude_all` `settings.json`: any existing command (e.g. the dev harness's
+  `usage-wrapper.sh`) is kept verbatim as `--inner '<original>'`, receives the same stdin and still renders; ⛔ its files and telemetry are never modified.
+- Each push carries **who is logged in to that config dir** (`oauthAccount` email + uuid in `.claude.json`); the pool identifies the account by email,
+  ⛔ not by directory name (server's `~/.claude_all` statusline once said `claude`, putting team-account numbers onto the personal account). Unrecognized by the pool → rejected.
+  If the session environment has `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`, the quota belongs to that token's account, which
+  `.claude.json` cannot prove → the pusher only reports "unprovable" and sends no numbers (the reason is visible in `/status` `claude_push`).
+- Sending: a background subprocess, so the statusline never stalls; sends on change, otherwise re-sends every 5 minutes (so "N min ago" stays truthful); failures back off 30 s → 10 min.
+- The `--inner` command's stdin / stdout go through temp files and only the command itself is awaited, ⛔ no pipe waiting for EOF: the dev-harness wrapper puts telemetry in a background subshell
+  (`( … ) & disown`, inheriting stdout), so a pipe would block the statusline until it finishes. After 8 s only the command itself is killed (what it printed is still shown), ⛔ not the process group (background telemetry completes).
+- Pending payloads are kept per config dir (token-authenticated sessions separately, ⛔ so their "unprovable" never overwrites a logged-in session's numbers); every render records its capture time,
+  and an older render that gets the lock late leaves the pending payload alone; while the same numbers are backing off / in flight, later renders only refresh its capture time. The ssh relay only accepts the JSON line the relay itself prints
+  (`ok` / `status: rejected`); a wrong-interpreter exit 3 or a fallback exit 0 count as failures and back off; an exception inside `--relay` exits 1.
+- Only finite numbers are accepted: `json.loads` reads `1e999` / `Infinity` as inf and `NaN` as nan; a percentage outside 0–1000 or a non-finite `resets_at` / one beyond year 3000
+  is treated as absent (`finite_epoch`, the same function for pusher and exporter), ⛔ one bad record must not get into the pool or break `/status`.
+  On server the pusher POSTs directly to `127.0.0.1:8765/claude`; other machines hand the record via `ssh server-remote` to
+  `claude_statusline.py --relay` on server, which POSTs it (8765 is open only to HA; the push token never leaves server).
+- "Usage after a reset is not guessed" once a window passes its reset time is the pool's judgement (`null_reason`: "已于 … 重置,之后没有新读数" (reset at …, no new reading since)), passed through by the exporter.
+- Dashboard note `claude.<account>.data_note`: "来自号池 · 12 分钟前" (from the pool · 12 min ago); after 6 hours it adds "之后没有新会话数据" (no new session data since); with no reading in the pool →
+  "号池暂无数据:在装了状态栏推送的机器上开一次 Claude 会话就会更新" (no data yet; open a Claude session on a machine with the pusher). This is information, ⛔ not an alert, never pushed.
 
 ### Existing options evaluated
 
-- Candidates: (1) Claude Code's built-in statusline stdin `rate_limits` (official, free, no network, no credentials);
-  (2) the dev harness's `claude-team-telemetry/statusline/usage-wrapper.sh` (writes only a local `usage-team.dat` for
-  its own scanner; not ours to change); (3) community statuslines such as ccstatusline / ccusage (MIT, display only,
-  no pushing); (4) keep querying the OAuth usage endpoint (persistent 429s, needs token refresh).
-- Security: a push carries only two percentages, reset times and the login identity (org / account uuid, email) —
-  never a token. Remote machines relay over the existing `ssh server-remote` (BatchMode); 8765 is not exposed to the
-  LAN; the push token lives only on server.
-- Decision: use (1) directly, extending the existing `claude_statusline.py` with identity, background sending and
-  the ssh relay (the custom part is only transport); keep (2)/(3) verbatim as `--inner`; drop (4).
+- Candidates: (1) Claude Code's built-in statusline stdin `rate_limits` (official, free, no network, no credentials); (2) the dev harness's
+  `claude-team-telemetry/statusline/usage-wrapper.sh` (writes only a local `usage-team.dat` for its own scanner, not handed to us, ⛔ not ours to change);
+  (3) community statuslines such as ccstatusline / ccusage (MIT, display only, no pushing); (4) keep querying the OAuth usage endpoint (persistent 429s for subscription accounts, needs token refresh; removed, quota reading belongs to the pool).
+- Security: a push carries only two percentages + reset times + the login identity (email + uuid), ⛔ no token; remote machines relay over the existing `ssh server-remote`
+  (BatchMode), 8765 is not exposed to the LAN; the push token lives only on server.
+- Decision: use (1) directly, adding identity, background sending and the ssh relay to the existing `claude_statusline.py` (the custom part is only transport), the exporter then forwards to the pool; keep (2) (3) verbatim as `--inner`.
 
 ### Per-machine setup (`install_statusline.py`)
 
@@ -105,78 +72,32 @@ Each machine's CLI refreshes its own login when it is used.
 | mac | in the mac's Gideon clone, after `git pull`: `bin/gideon-python services/ai_usage_exporter/install_statusline.py --host mac --apply` | same (copied) | `ssh server-remote` |
 | friday | not installed: neither dir has a login identity (`oauthAccount` empty; runs on a setup-token), so pushes could not prove the account | — | — |
 
-Without `--apply` it only checks; `--uninstall` restores the original command verbatim. It backs up to
-`settings.json.bak-gideon-<time>` before writing and reads back afterwards; reruns are idempotent.
+Without `--apply` it only checks; `--uninstall` restores the original command verbatim. It backs up to `settings.json.bak-gideon-<time>` before writing and reads back afterwards; reruns are idempotent.
+Remote runs (`--target`) print the full report even on a non-zero exit (`remote_exit` + per-dir changed / backup location), so when one dir succeeds and another fails you can see which was changed;
+only `--apply` requires the remote pusher to match the repo (`pusher_matches_repo`); a missing or old pusher is not a failure for uninstall / check.
+Installers editing the same settings.json are mutually exclusive: the lock is on the directory of the symlink-resolved real file (`~/.claude` and `~/.claude_all` symlinked to one
+file still exclude each other; locking only each config dir would not, both would pass the comparison and overwrite each other). After locking it resolves again and checks the directory inode; a retargeted symlink,
+a replaced or temporarily missing directory, or a path the kernel cannot resolve (`missing/..`, which realpath folds lexically) → wait briefly and relock on the new one (after 3 failures: a dir that never appears is reported as
+FileNotFoundError, otherwise "changing"). Read, temp file, replace and cleanup all go through the locked dir fd (⛔ not by path, no re-resolving the symlink), so swapping directories around cannot get a write into an unlocked one.
+If settings.json changed between lock and read or between read and replace (Claude Code saving settings), the symlink was retargeted (even to identical content) or the locked dir was swapped
+→ that dir records a problem and ⛔ nothing is written (not even "no change needed" is reported). An unreadable real directory (write + enter only) cannot be locked → the missing read permission is reported, nothing written.
+A symlinked settings.json is written through to its target; backups are created exclusively. Before installing, server checks that the symlinked pusher matches the copy next to this installer and changes nothing otherwise
+(pull the main clone and run from there). A read / write error on one dir is recorded on that dir only; the report stays complete.
+After changing the pusher, rerun the install (copied pushers only update then); `claude_push.<machine:dir>.pusher_outdated` true in `/status` means a rerun is due.
+New Claude Code sessions pick it up (open ones may need a restart).
 
-- Remote runs (`--target`) print the full report even on a non-zero exit (`remote_exit` + per-dir changed/backup),
-  so a half-applied run is visible. Only `--apply` requires the remote pusher to match the repo
-  (`pusher_matches_repo`); a missing/old pusher is not a failure for uninstall/check.
-- Installers editing the same settings.json are mutually exclusive: the lock is on the directory of the
-  symlink-resolved real file (so `~/.claude` and `~/.claude_all` symlinked to one file still exclude each other).
-  After locking, it re-resolves and checks the directory inode; a retargeted symlink, replaced/missing directory or
-  an unresolvable path (`missing/..`, which realpath folds lexically) triggers a short wait and relock (after 3
-  failures: FileNotFoundError if the dir never appears, else "changed"). Read, temp file, replace and cleanup all
-  go through the locked dir fd (never by path, never re-resolving the symlink).
-- If settings.json changed between lock and read or between read and replace (Claude Code saving settings), the
-  symlink was retargeted (even to identical content), or the locked dir was swapped -> that dir records a
-  `problem` and nothing is written (not even "no change" is reported). An unreadable real directory (write+execute
-  only) cannot be locked -> reported, nothing written. A symlinked settings.json is written through to its target;
-  backups are created exclusively.
-- On server, the installer first checks that the symlinked pusher matches the copy next to the installer; on
-  mismatch it changes nothing (pull the main clone and run from there). A per-dir error is recorded on that dir
-  only; the report stays complete.
+## Account identity (prevent the two accounts' usage from mixing)
 
-After changing the pusher, rerun the install (copied pushers only update then); `/status`
-`claude_push.<machine:dir>.pusher_outdated = true` means a rerun is due. New Claude Code sessions pick it up
-(open ones may need a restart).
+`claude` / `claude_all` are only **config directory names**; same-named directories on two machines are not guaranteed to be logged in to the same account (Rusty's `~/.claude_all` was once logged in to `alex@example.com` while server's was the team account).
+So every push is handed to the pool to identify by **login email**, not by directory name; the dashboard accounts = `claude:claude` / `claude:claude_all` in the pool's account table (the expected email is registered in the pool, see `account_list`).
+When the pusher cannot prove identity (sessions authenticated by `CLAUDE_CODE_OAUTH_TOKEN` or another token) it sends no numbers and only leaves the reason in `/status` `claude_push`. Emails the pool does not recognize are rejected: better no data than someone else's numbers.
 
-## Account identity checks (prevent cross-account usage mix-ups)
+`claude_sessions.*.active` is attributed by directory name, so same-named directories on both machines must be logged in to the same account, or session counts get mixed too. The exporter cannot guard this; only consistent logins can.
 
-`claude` / `claude_all` are only **config directory names**; same-named directories on two machines are not
-guaranteed to be logged in to the same account (this has happened: one machine's `~/.claude_all` was a personal Max
-account while server's was the team account). The dashboard account = **the account logged in to that dir on
-server**; all pushes are assigned by identity (org_uuid + account_uuid), never by directory name. Therefore:
+## No token refresh, no credential reads, no login nagging
 
-- Every quota snapshot carries `identity` (`org_uuid` + email), exposed in `/status` as `account_email` /
-  `account_org_type`, so you can check which account a number belongs to.
-- Slot identity (`slot_identity`) is read **offline** from the login file's `oauthAccount` (same logic as the
-  pusher: for the default `~/.claude`, read both `~/.claude.json` and `~/.claude/.claude.json`; if they disagree,
-  identity is unprovable and everything is rejected; a non-string uuid counts as absent). It works even when the
-  token is expired or rate-limited and costs no API quota. If the login file is missing or has no account_uuid, only
-  a profile response obtained **with the token currently in that dir** counts, and its org and email must match
-  the login file (the cache is bound to a token fingerprint `token_fp` = first 16 hex chars of sha256, stored only
-  in the 0600 `claude_identity.json`, never in `/status`). Accounts without a snapshot also show slot identity in
-  `/status`, not a cached one.
-- The identity attached to local usage-endpoint numbers = **the profile response for the same token** (asked once
-  per token), not `.claude.json`: the login file and credentials may belong to different people, and a re-login
-  mid-request only labels the old numbers with the old login, which the store check then rejects. No profile / no
-  account_uuid -> no usage query.
-- The Ubuntu server's local config dir is **always authoritative**. Rusty is only a temporary fallback when the
-  local query fails or answers for a different login than the slot's, and is accepted only if both `org_uuid` and
-  `account_uuid` match **the slot's current login** (`slot_identity`, the same anchor pushes use; members of one team
-  org share an org_uuid with separate quotas, so org alone proves nothing). Mismatches are recorded as
-  `claude_poll.*.identity_mismatch` and **rejected** — better to show no data than another account's numbers.
-- The store gate is a single place, `store_snapshot`: every snapshot (push, local usage endpoint, Rusty fallback) is
-  checked against the slot's current org + account before storing; a mismatch raises `IdentityMismatch` and stores
-  nothing (polling records `claude_poll.*.error = identity_mismatch`; a slot re-login between push routing and storing
-  -> 409). Snapshots left from the slot's previous login do not count for this account; numbers for the current
-  login replace them wholesale (even if the old capture time is newer).
-- At startup, historical snapshots whose ownership cannot be proven (old-format Rusty snapshots) are dropped.
-- With no trustworthy data, `rate_limits` still returns a structurally complete `null`, so HA sensors show unknown
-  instead of template errors.
-
-`claude_sessions.*.active` is attributed by directory name, so same-named directories on both machines must be
-logged in to the same account, or session counts get mixed too. The exporter cannot guard this; only consistent
-logins can.
-
-## No token refresh, no re-login nags
-
-The exporter never calls the token refresh endpoint and never writes any `.credentials.json` (refresh tokens rotate
-on every use, so an exporter refresh can invalidate the CLI's own copy), and there is no "quota panel credentials ·
-please re-login" push anymore. `/status` `claude_credentials.<account>` is diagnostic only: `oauth_usable`,
-`access_expires_in_seconds`, `scopes_ok`, `credentials_age_hours`; the top-level `credentials_need_login` was removed.
-The read-only Rusty fallback (one usage + profile query with Rusty's existing access token, accepted only when both
-`org_uuid` and `account_uuid` match) remains and likewise never refreshes.
+The exporter ⛔ never reads any `.credentials.json` / `.oauth-token`, ⛔ never calls the token refresh endpoint or Anthropic's official APIs, ⛔ no longer pushes "quota panel credential · log in again".
+Each machine's CLI refreshes its own login when it is used; credentials and quota detection belong to the pool.
 
 ## Checking the service
 
@@ -195,18 +116,14 @@ curl -sS -H "Authorization: Bearer $AI_USAGE_TOKEN" \
   http://127.0.0.1:8765/status | python3 -m json.tool
 ```
 
-`claude_poll` is the supplementary usage-endpoint query status (`skipped` when the token has expired — normal, no
-action needed); `claude_push` is the latest push per machine (accepted / rejected / unprovable identity, with reason).
+`usage_pool` says whether this pool read worked; `claude_push` is the latest statusline push per machine (forwarded to the pool / rejected / unprovable identity, with reason).
 
 `claude_sessions.*.active` counts real Claude processes by their transcript's last update: the process must still
 exist and its transcript must have been updated in the last 5 minutes. This covers interactive and `claude -p`
 sessions while excluding processes idling at the prompt. Ubuntu scans locally; Rusty is scanned from Ubuntu over
 SSH; the active window is tunable via `CLAUDE_SESSION_ACTIVE_SECONDS`.
 
-Anthropic's account sessions endpoint only covers Cloud / Remote Control, not ordinary local sessions, so its
-`anthropic_registered` / `anthropic_online` are kept as diagnostics only and HA does not use them. Other Macs without
-SSH access from Ubuntu must run `session_reporter.py` to report to `/sessions`; reports older than 30 s are dropped
-from the aggregate.
+Other Macs without SSH access from Ubuntu must run `session_reporter.py` to report to `/sessions`; reports older than 30 s are dropped from the aggregate.
 
 ## Home Assistant
 
@@ -306,6 +223,14 @@ rest:
       - name: "Claude All Usage Note"
         unique_id: ai_usage_claude_all_note
         value_template: "{{ value_json.claude.claude_all.data_note }}"
+      # quota read by the studio's Claude / Codex / agy cards (attributes = quota.accounts)
+      - name: "AI Quota"
+        unique_id: ai_usage_quota
+        value_template: "{{ 'error' if value_json.quota.error else 'ok' }}"
+        availability: "{{ value_json.quota is defined }}"
+        json_attributes_path: "$.quota"
+        json_attributes:
+          - accounts
       - name: "Claude Active Sessions"
         unique_id: ai_usage_claude_active_sessions
         value_template: "{{ value_json.claude_sessions.claude.active }}"
@@ -320,37 +245,46 @@ rest:
 
 Run Home Assistant's configuration check, then restart Home Assistant.
 
-Quota card data notes: `ha_usage_cards.py` runs on the HA host (`sudo python3`, stdlib only).
+### Quota display: two places read the same `quota`
 
-- `rest-yaml /config/ai_usage_rest.yaml` adds the two text sensors `Claude Usage Note` / `Claude All Usage Note`
-  (`value_json.claude.<account>.data_note`), then runs `ha core check` + `rest.reload`.
-- `dashboard` edits the 4 quota cards of the mushroom dashboard over the supervisor websocket: an extra line
-  "from X · N min ago", and after a window reset "reset at ..., no new data since". Backs up before saving and reads
-  back afterwards. (Card text is shown to the family and stays Chinese by design.)
-- The REST yaml is written to a temp file in the same directory, fsynced, given the original mode/owner, then
-  `os.replace`d (a mid-write failure leaves the old file). Right before replacing it re-checks: content byte-identical,
-  and both the read fd and the file currently at the path are still the version read at the start (same inode,
-  size, mtime/ctime, mode/owner — content alone misses editor rename-saves, in-place rewrites and chmods), and the
-  symlink still points at the originally resolved file. On mismatch (including the file being moved away) it does
-  not replace and retries with the new version; after 3 consecutive changes it writes nothing and errors out
-  (otherwise someone else's save would be overwritten while read-back still reported verified). File editors take
-  no lock, so the "check -> replace" instant can still collide.
-- Backup = the original actually replaced, always 0600 (copying mode bits would drop ACLs or carry permissions
-  widened after the read; restore via sudo), with a unique `O_EXCL` `.bak_<time>[_n]` name; `backup` in the output
-  points only at the copy that was really replaced. Backups from abandoned attempts are kept (deleting by path could
-  hit someone else's file if the parent symlink was retargeted). Only regular files are accepted, opened with
-  `O_NONBLOCK` (so a swapped-in FIFO cannot hang it).
-- The dashboard is re-read before saving; if it differs from the first read (someone saved in the UI meanwhile),
-  the edit is redone on the new version; after 3 consecutive changes it does not save. HA's save has no If-Match, so
-  the "re-read -> save" round trip can still collide — this is the narrowest achievable (the `.storage` copy is
-  backed up before saving). A full read-back equal to what was saved is recorded as `readback_matches_saved`; the
-  websocket answers ping with pong.
+`quota = {error, accounts:{account id:{family, name, windows:[{key, label, used, text, reset_at, read_at}]}}}` in `/status`
+comes from the pool's `usage_read` (the subscription accounts of all three vendors, no API keys). The HA "Gideon 模型" panel and the studio card only lay out this one copy, ⛔ neither computes usage itself:
+
+- `text`: "已用 N%" (N% used; old readings marked separately) / "这个号没有 5 小时窗" (this account has no 5-hour window) / "重置后还没有新读数" (no new reading since reset) / "还没有读数:原因" (no reading yet: reason). Always **used**, matching the official usage page.
+- No 5-hour window: with a reading, always show the reading; otherwise only two things count — the plan registration (`PLAN_NO_WINDOWS`, currently only `claude-ultra` = the former Max 20x; if the pool row carries
+  `no_windows` that wins), or a codex account that never had a 5h record and whose 7d came from a full app-server read (source X1; the pool ledger keeps the latest per account × window × source
+  and is not cleaned, so a 5h key read once stays forever; a failed full read goes into the `all` window, and it still counts when the 7d percentage is cleared after a reset; when that 7d cell is marked old it says "…(旧读数)" (old reading) with the read time — the account may have changed plans).
+  One failed read / expiry without a new reading ⛔ is not "no window"; after a plan change the old 5h key in the ledger needs the pool to declare `no_windows`.
+  A cell without a reading borrows the failure reason of the `all` window (agy with no window cell at all gets 5h / 7d filled in with the reason).
+- Reserve line: a cell carrying `reserved` says "到保留线,留给 owner" (reserve line, kept for owner) there; with only `reserve.reserved` on the account it goes on the window it names (none named = all).
+- "read N minutes ago" is computed by the display from `read_at` (the pool's `captured_at`), bucketed like `age_text`; written as text into an attribute it would make the HA recorder store a copy every minute.
+- agy's windows follow the columns the pool gives (Gemini / Claude/GPT × 5 hours / 7 days).
+
+`ha_usage_cards.py` runs on the HA host (`sudo python3`, stdlib only): `rest-yaml /config/ai_usage_rest.yaml` adds
+`Claude Usage Note` / `Claude All Usage Note` ("来自号池 · N 分钟前" on the card column titles) and `AI Quota` (`sensor.ai_quota`), then
+`ha core check` + `rest.reload`; `dashboard` edits the "AI 额度" column of the mushroom-dashboard over the supervisor websocket: the 4 Claude cards get a new template,
+Codex / agy each get one whole-family card (accounts follow the pool, not hard-coded), read back after saving. Without that column or the 4 cards nothing is saved. Whole-family cards are recognized by
+`{# gideon:quota-family <family> #}` in the template (still recognized after renaming / moving / changed filter quotes, ⛔ do not delete the `gideon:quota` comment in the template); hand-made cards without this script's marker
+are left alone. The backup is taken before the "re-read before saving" (`backup` in the output, unique name, 0600) and saving happens only if the re-read passes, so what is backed up is the version being replaced (content taken
+from the config read from HA, not the possibly lagging file on disk; the wrapper follows the `.storage` file. Restore = save the backup's `data.config` back via `lovelace/config/save`,
+⛔ do not overwrite `.storage` while HA runs); null when nothing needed changing. It first checks that `sensor.ai_quota`
+is an enabled REST sensor `ai_usage_quota` in the entity registry, currently `ok` / `error` with an `accounts` attribute; renamed / suffixed / disabled / without data → not saved;
+after saving it checks again, and records `verified: false` if that fails.
+
+The REST yaml is written to a temp file in the same directory, fsynced, given the original mode / owner, then `os.replace`d (a mid-write failure leaves the old file). Right before replacing it checks again:
+content byte-identical, and both the read fd and the file now at the path are still the version read at the start (same inode, size, mtime / ctime, mode and owner — content alone misses an editor's rename-save,
+in-place rewrites and chmods), and the symlink still points at the originally resolved file. On mismatch (including moved away) it does not replace and retries with the new version; after
+3 consecutive changes it writes nothing and errors out (otherwise someone else's save would be overwritten while read-back still reported verified). File editors take no lock, so the instant between "check → replace"
+can still collide. Backup = the original as read (the one actually replaced), always 0600 (copying mode bits would drop ACLs or carry permissions widened after the read; restore via sudo),
+with a unique `O_EXCL` `.bak_<time>[_n]` name; `backup` in the output points only at the copy really replaced; backups from abandoned attempts are kept (⛔ deleting by path: a retargeted parent symlink
+would delete someone else's file). Only regular files are accepted, opened with `O_NONBLOCK` (⛔ no hang if swapped for a FIFO). The dashboard is re-read before saving; if it differs from
+the first read (someone saved in the UI meanwhile) the edit is redone on the new version, and after 3 consecutive changes it does not save; HA's save has no If-Match, so the "re-read → save" round trip can still collide,
+which is the narrowest achievable. A full read-back equal to what was saved is recorded as `readback_matches_saved`; the websocket answers ping with pong.
 
 ## Host CPU temperature fields
 
-Each `/status` `hosts.<ubuntu|rusty|friday>` carries `cpu_temp_c` (°C, one decimal) and `cpu_temp_error` (null when
-read, otherwise the reason). When unreadable, `cpu_temp_c` is always `null` — never 0; values outside (0, 150) also
-count as unreadable.
+Each `/status` `hosts.<ubuntu|rusty|friday>` carries `cpu_temp_c` (°C, one decimal) and `cpu_temp_error` (null when read, otherwise the reason).
+When unreadable, `cpu_temp_c` is always `null`, ⛔ never 0; values outside (0, 150) also count as unreadable.
 
 | Machine | How | Failure reasons |
 | --- | --- | --- |

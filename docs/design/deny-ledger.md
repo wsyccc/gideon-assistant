@@ -10,7 +10,9 @@ and the latter should become a backlog item to fix the gate. This judgment is co
 
 - **Logging**: `hooks.main` is the single entry for every hook event from all three CLIs (Claude / Codex / Qwen). It captures `_main`'s output;
   if the result is a block (exit 2, or Stop's `{"decision":"block"}`) it calls `denyledger.on_deny`, appending one line to
-  `.rules-gate/deny-ledger/<session>.jsonl`: `at / session / event / gate / target / message (first line)`.
+  `.rules-gate/deny-ledger/<session>.jsonl`: `at / session / event / gate / target / message (first line)`; a command over 160 chars also records
+  `full` (≤ `FULL_MAX` 2000 chars, longer ones truncated with "…"), `cwd`, `cmd` (whether the target is a command), used by `bin/gideon-dev gate replay` to re-judge (see `docs/design/gates.md`).
+  The ledger is synced to the NAS: target / full are redacted before truncating (`mainsession.redact`: tokens / passwords / private key blocks / passwords in URLs become `***`); U+2028 and similar line breaks are escaped as `\u2028`.
   Any new gate going through this entry is logged automatically.
 - **Gate identification**: by fixed fragments of the block message (`denyledger.GATES`: coordination gate, rule-write gate, rule / card format, shell-discipline gate,
   git stash, hard rules, two background-work gates, the ego TaskSpace close gate `ego-stop` (fragment = `egogate.GATE_TAG`), config validation); unknown -> `other`. `tests/test_denyledger.py` pins each gate's **real message** so every gate stays recognizable.
@@ -18,7 +20,7 @@ and the latter should become a backlog item to fix the gate. This judgment is co
 - **Escalation** (counted per session per gate; thresholds `STOP_AT` / `FILE_AT` in code):
   - From the 3rd block: append to the message "stop, don't retry with another phrasing; reread the message and card for the right path; if it can't work or looks like a false block -> dispatch session runs
     `backlog block` + `relay block`, interactive session tells the owner". For Stop events this goes into `reason`.
-  - 5th block: auto `backlog add` (kind=bug, P2, gideon-dev, not auto-dispatched) a "gate gap" item, notes carry session, gate, last 5 blocked targets;
+  - 5th block: record a "gate gap" item through the filing entry (dedup first: an open item for the same gate only gets a note, `backlog-dedup.md`; kind=bug, P2, gideon-dev, not auto-dispatched), notes carry session, gate, last 5 blocked targets;
     one per (session, gate) (a `filed` line in the ledger). If filing fails -> message asks to file manually; retried on the next block.
 - **Never changes whether something is blocked**: ledger I/O and filing errors fail open; the original block stands; errors go to `.rules-gate/errors.log`.
 - Unrecognized session id (empty / illegal chars) -> logged to `_nosession.jsonl`, no escalation (otherwise different sessions would be counted together).

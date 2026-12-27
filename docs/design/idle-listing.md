@@ -3,7 +3,8 @@
 ## Flow
 
 1. **Materials**: photos / videos go into NAS `/volume1/家/闲置/<item>/` (`media.py` lists folders read-only over the fixed `ssh nas` and pulls the first 4 images for recognition; folder names containing `..` are rejected).
-2. **Register**: Elsa calls capability `idle.register` (item, original price + RMB/CAD, condition, optional floor price, folder). The original price is converted to CAD at **today's** Frankfurter (ECB daily reference) rate; rate value / date / source URL are stored in the record's `fx`; no rate -> registration refused. Table `gideon.idle_item` (migration 0013), status `registered`.
+2. **Register**: Elsa calls capability `idle.register` (item, original price + RMB/CAD, condition, optional floor price, folder). The original price is converted to CAD at **today's** Frankfurter (ECB daily reference) rate; rate value / date / source URL are stored in the record's `fx`; no rate -> registration refused. Table `gideon.idle_item` (migration 0013), status `registered`. This is the old registration path (images must already be in the NAS folder), ⛔ not consignment:
+   chat with pictures / "sell this for me" goes to `idle-chat-sell.md`, and that turn's model can't see `idle.register`. In consignment, original price and asking price are kept apart.
 3. **Pipeline** (scheduled job `idle-run`, every 15 minutes on the server, `services/idle_run/run.py run`):
    - identify (model + images) -> code builds 5 queries (FB Marketplace / Kijiji / Craigslist / eBay sold / official site) -> private SearXNG search -> model reads prices -> **code verification** -> `pricing.suggest` -> status `researched`;
    - draft (`draft.build`) -> `drafted` -> one card via Elsa DM to the owner (`notify.toml` category `idle`).
@@ -32,7 +33,7 @@
 - FX: Frankfurter (open source, ECB daily rates, no key, MIT) used directly, not self-built. exchangerate.host / central-bank pages need a key or scraping; rejected.
 - Search: reuse the existing private SearXNG (`web.search`); no eBay / Kijiji / FB APIs (no public price API for individuals; FB forbids scraping).
 - Valuation: no suitable open-source used-price library (all need licensed sales data); median + cap in a few dozen testable lines.
-- Publishing to Marketplace: FB has no personal publishing API; delegated to Muse, addressed via `muse.chat`; if Muse can't, the owner publishes manually (never fall back to Gideon browser automation: risk-control / ToS risk, stored login state).
+- Publishing to Marketplace: FB has no personal publishing API; delegated to Muse, addressed via `muse.chat`; if Muse can't, it stays pending a fix and publishing resumes once fixed (never fall back to Gideon browser automation: risk-control / ToS risk, stored login state).
 - Maintenance: Frankfurter active (ECB updates every business day). License: MIT. Security: read-only public GET, no private data, 10s timeout, 20KB cap.
 - Conclusion: Frankfurter for FX, thin self-written layers elsewhere; the model only identifies / reads prices / writes copy.
 

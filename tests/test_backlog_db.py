@@ -355,7 +355,7 @@ def db_root(tmp_path, mdb, monkeypatch) -> Path:
     (root / "config").mkdir(parents=True)
     shutil.copy(REPO / BD.CONFIG, root / BD.CONFIG)
     monkeypatch.setenv(BD.STORE_ENV, "")
-    monkeypatch.setattr(BD, "pg_for", lambda conf, host, admin=False, runner=None: c.pg("gideon_rw", name))
+    monkeypatch.setattr(BD, "pg_for", lambda conf, host, admin=False, runner=None, **kw: c.pg("gideon_rw", name))
     return root
 
 
@@ -387,7 +387,7 @@ def test_session_start_backlog_lines_read_db_and_flag_cache(mdb, tmp_path, monke
     it = B.Backlog(root).add("visible at session start", priority="P0")
     lines = H._backlog_lines()
     assert any(it.id in ln for ln in lines) and not any("local cache" in ln for ln in lines)
-    monkeypatch.setattr(BD, "pg_for", lambda conf, host, admin=False, runner=None: BD.Pg(["/nonexistent/no-such-pg-client"]))
+    monkeypatch.setattr(BD, "pg_for", lambda conf, host, admin=False, runner=None, **kw: BD.Pg(["/nonexistent/no-such-pg-client"]))
     lines = H._backlog_lines()
     assert any(it.id in ln for ln in lines) and any("local cache" in ln for ln in lines)
 
@@ -398,7 +398,7 @@ def test_cli_offline_write_prints_outbox_notice(mdb, tmp_path, monkeypatch, caps
     root = db_root(tmp_path, mdb, monkeypatch)
     monkeypatch.setattr(C, "REPO_ROOT", root)
     it = B.Backlog(root).add("cli")
-    monkeypatch.setattr(BD, "pg_for", lambda conf, host, admin=False, runner=None: BD.Pg(["/nonexistent/no-such-pg-client"]))
+    monkeypatch.setattr(BD, "pg_for", lambda conf, host, admin=False, runner=None, **kw: BD.Pg(["/nonexistent/no-such-pg-client"]))
     assert DCLI.main(["backlog", "note", it.id, "--text", "offline"]) == 0
     err = capsys.readouterr().err
     assert "outbox" in err and "local cache" in err
@@ -491,8 +491,7 @@ def test_transport_per_host_sql_on_stdin_no_secret_in_argv(monkeypatch):
     srv = BD.pg_for(conf, "server")
     assert srv.argv[0] == "/usr/bin/psql" and not srv.via_ssh and srv.env["PGCONNECT_TIMEOUT"] == "5"
     assert BD.pg_for(conf, "rusty").argv[0] == "/opt/homebrew/bin/psql"
-    with pytest.raises(BD.DbError, match="no entry for host"):
-        BD.pg_for(conf, "friday")      # friday has no clone and never connects to the DB
+    assert BD.pg_for(conf, "friday").argv[0] == "/opt/homebrew/opt/libpq/bin/psql"     # bl-0ba23bee: the friday dispatch host connects directly (libpq)
     with pytest.raises(BD.DbError, match="no entry for host"):
         BD.pg_for(conf, "nowhere")
 
@@ -519,7 +518,7 @@ def test_lit_survives_dollar_quotes_and_injection():
 
 def test_seal_still_blocks_psql_to_real_hosts(tmp_path):
     # Fails if: the psql hole opened for the throwaway PG is too wide (NAS / local PG service / non-temp-dir sockets also allowed)
-    from tests.conftest import OutboundBlocked
+    from tests.outbound import OutboundBlocked
     for argv in (["psql", "-h", "10.0.1.5", "-p", "5433", "-d", "gideon"], ["psql", "-d", "gideon"],
                  ["/usr/bin/psql", "-h", "/var/run/postgresql"], ["psql", "-h"]):
         with pytest.raises(OutboundBlocked):

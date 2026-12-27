@@ -631,3 +631,234 @@ def test_newsletter_incomplete_older_full_issue_does_not_extend_coverage(env):
     assert snap["incomplete"] and any(not e.get("partial") for e in snap["news"])
     r = go(ex, {"observe": True}, "sd-1").receipt.result
     assert r["covered_until"] < "2026-12-16"
+
+
+# ---------------- per-segment stop date / pause (After school: last day 12-18, then paused, resume date undecided)
+
+def _with_pause(monkeypatch, key, pauses=(), until=None):
+    conf = D.load_conf()
+    segs = tuple(D.Segment(**{**x.__dict__, "pauses": tuple(pauses), "until": until}) if x.key == key else x
+                 for x in conf.segments)
+    monkeypatch.setattr(D, "load_conf", lambda path=None: D.Conf(conf.start_from, conf.end_md, segs))
+
+
+def test_conf_pause_and_until_parse_and_reject_bad(tmp_path):
+    # Red if: pause / until in config is not read, or resume before start / overlapping segments are not blocked (messy series would be laid out)
+    text = D.CONFIG.read_text(encoding="utf-8")
+    p = tmp_path / "sd.toml"
+    p.write_text(text.replace('key = "after"', 'key = "after"\nuntil = "2027-03-31"\npause = [{from = "2026-12-19"}]'),
+                 encoding="utf-8")
+    after = next(x for x in D.load_conf(p).segments if x.key == "after")
+    assert after.until == date(2027, 3, 31) and after.pauses == ((date(2026, 12, 19), None),)
+    assert after.cap() == date(2026, 12, 18) and after.paused(date(2027, 1, 4)) and not after.paused(date(2026, 12, 18))
+    for bad in ('pause = [{from = "2026-12-19", resume = "2026-12-19"}]',
+                'pause = [{from = "2026-12-19"}, {from = "2027-01-05"}]'):
+        p.write_text(text.replace('key = "after"', f'key = "after"\n{bad}'), encoding="utf-8")
+        with pytest.raises(ValueError):
+            D.load_conf(p)
+
+
+def test_open_pause_caps_only_that_segment_and_watch_does_not_restore(env, monkeypatch):
+    # Red if: the pause does not take (After school still appears after it), EXS / the art class get changed too, or the daily reconciliation puts it back
+    ex, fake, _snap, clock = env
+    go(ex, {}, "sd-1")
+    before = {k: sched(fake, k) for k in ("exs-mth", "exs-fri", "art")}
+    _with_pause(monkeypatch, "after", [(date(2026, 11, 21), None)])
+    clock["now"] += timedelta(days=1)
+    out = go(ex, {}, "sd-2")
+    assert out.status == "succeeded", out.as_dict()
+    r = out.receipt.result
+    assert [s["key"] for s in r["segments"] if s["action"] != "same"] == ["after"]
+    assert max(sched(fake, "after")) == date(2026, 11, 20)
+    st = D.state_from_ics(fake.res[W.href_for("gideon-schoolday-after-2026")][1], VAN)
+    assert st.until == date(2026, 11, 20) and not [d for d in st.exdates if d > st.until]   # UNTIL capped, ⛔ no day-by-day EXDATE to the school year end
+    assert {k: sched(fake, k) for k in ("exs-mth", "exs-fri", "art")} == before
+    assert [c["line"] for c in r["changes"]] == ["After school:11-23(周一) 起暂停(恢复日待定)"]
+    puts = fake.puts
+    for i in range(3):                                            # daily reconciliation: ⛔ does not restore
+        clock["now"] += timedelta(days=1)
+        o = go(ex, {}, f"sd-d{i}")
+        assert o.status == "succeeded" and o.receipt.result["written"] == 0
+    assert fake.puts == puts
+
+
+def test_resume_date_extends_series_and_keeps_paused_days_out(env, monkeypatch):
+    # Red if: after a resume date is set the series is not extended, or the paused days (past ones too) show as attended again / notifications spam day by day
+    ex, fake, _snap, clock = env
+    go(ex, {}, "sd-1")
+    _with_pause(monkeypatch, "after", [(date(2026, 11, 16), None)])
+    clock["now"] += timedelta(days=1)
+    go(ex, {}, "sd-2")
+    assert max(sched(fake, "after")) == date(2026, 11, 13)
+    _with_pause(monkeypatch, "after", [(date(2026, 11, 16), date(2026, 11, 23))])
+    clock["now"] = datetime(2026, 11, 18, 7, 15, tzinfo=VAN)
+    out = go(ex, {}, "sd-3")
+    assert out.status == "succeeded", out.as_dict()
+    st = D.state_from_ics(fake.res[W.href_for("gideon-schoolday-after-2026")][1], VAN)
+    days = set(st.schedule(date(2026, 11, 10)))
+    assert {date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 18), date(2026, 11, 20)}.isdisjoint(days)
+    assert date(2026, 11, 23) in days and date(2026, 11, 13) in days
+    assert [c["line"] for c in out.receipt.result["changes"]] == ["After school:11-23(周一) 起恢复(每周一二三五 15:00–17:30)"]
+    assert out.receipt.result["revoke_pending"] == []           # paused days are not "closure lifted" candidates (⛔ no observation, no pending lift)
+
+
+def test_pause_started_in_past_retires_at_cap_not_yesterday(env, monkeypatch):
+    # Red if: the pause is registered after its start date → series capped at yesterday, days after the pause show as attended
+    ex, fake, _snap, clock = env
+    go(ex, {}, "sd-1")
+    _with_pause(monkeypatch, "after", [(date(2026, 11, 13), None)])
+    clock["now"] = datetime(2026, 11, 18, 7, 15, tzinfo=VAN)
+    assert go(ex, {}, "sd-2").status == "succeeded"
+    st = D.state_from_ics(fake.res[W.href_for("gideon-schoolday-after-2026")][1], VAN)
+    assert st.until == date(2026, 11, 12) and max(st.schedule(TODAY)) == date(2026, 11, 11)
+
+
+def test_until_is_segment_last_day(env, monkeypatch):
+    # Red if: the segment stop date does not take effect
+    ex, fake, _snap, _clock = env
+    _with_pause(monkeypatch, "art", until=date(2026, 11, 19))
+    go(ex, {}, "sd-1")
+    assert sorted(sched(fake, "art")) == [date(2026, 11, 12), date(2026, 11, 19)]
+
+
+def test_new_pauses_rules():
+    # Red if: giving only the resume date cannot edit the open-ended segment / a new pause does not replace the overlapping old one / invalid ones not blocked
+    d = date
+    cur = ((d(2026, 12, 19), None),)
+    assert D.new_pauses(cur, None, d(2027, 1, 5), False) == ((d(2026, 12, 19), d(2027, 1, 5)),)
+    assert D.new_pauses(cur, None, None, True) == ()
+    # dev-review round 1: overlapping old pauses merge into one (⛔ no losing the non-overlapping days of the old one); same from = edit that segment (may shrink)
+    assert D.new_pauses(cur, d(2027, 1, 1), None, False) == ((d(2026, 12, 19), None),)
+    b = ((d(2026, 12, 19), d(2027, 1, 5)),)
+    assert D.new_pauses(b, d(2027, 1, 2), d(2027, 1, 10), False) == ((d(2026, 12, 19), d(2027, 1, 10)),)
+    assert D.new_pauses(b, d(2026, 12, 19), d(2027, 1, 2), False) == ((d(2026, 12, 19), d(2027, 1, 2)),)
+    two = ((d(2026, 12, 1), d(2026, 12, 5)), (d(2026, 12, 19), d(2027, 1, 5)))
+    assert D.new_pauses(two, d(2027, 2, 1), None, False) == two + ((d(2027, 2, 1), None),)
+    for args in ((cur, None, None, False), ((), None, d(2027, 1, 5), False), (cur, None, d(2026, 12, 1), False)):
+        with pytest.raises(ValueError):
+            D.new_pauses(*args)
+
+
+def test_pause_capability_writes_override_syncs_and_reads_back(env):
+    # Red if: the pause capability writes no override file / does not reconcile at once / does not read back; replaying the same request_id writes again; giving only the resume date does not pick up that pause
+    ex, fake, _snap, clock = env
+    go(ex, {}, "sd-1")
+    clock["now"] += timedelta(days=1)
+    out = go(ex, {"segment": "after", "from": "2026-11-21"}, "pz-1", cap="calendar.school_day_pause")
+    assert out.status == "succeeded", out.as_dict()
+    assert D.read_overrides()["after"]["pause"] == [{"from": "2026-11-21", "resume": ""}]
+    assert max(sched(fake, "after")) == date(2026, 11, 20) and out.receipt.verify["readback"] == "ok"
+    puts = fake.puts
+    again = go(ex, {"segment": "after", "from": "2026-11-21"}, "pz-1", cap="calendar.school_day_pause")
+    assert again.receipt.replayed and fake.puts == puts
+    clock["now"] += timedelta(days=1)
+    assert go(ex, {}, "sd-3").receipt.result["written"] == 0     # daily reconciliation follows the override file, ⛔ does not restore
+    out = go(ex, {"segment": "after", "resume": "2026-11-25"}, "pz-2", cap="calendar.school_day_pause")
+    assert out.status == "succeeded", out.as_dict()
+    assert D.read_overrides()["after"]["pause"] == [{"from": "2026-11-21", "resume": "2026-11-25"}]
+    s = sched(fake, "after")
+    assert date(2026, 11, 23) not in s and date(2026, 11, 25) in s
+
+
+def test_clearing_or_shortening_pause_restores_days_in_the_same_sync(env):
+    # Red if (dev-review round 1): after a pause is removed / shortened, the EXDATEs it wrote go through "a closure lift needs two consistent days" → not restored that day (and reported pending);
+    # after removing an open-ended pause the series is not laid out again at once (waits for the extension to accumulate enough days)
+    ex, fake, _snap, clock = env
+    go(ex, {}, "sd-1")
+    full = max(sched(fake, "after"))
+    clock["now"] += timedelta(days=1)
+    pz = "calendar.school_day_pause"
+    assert go(ex, {"segment": "after", "from": "2026-11-23", "resume": "2026-11-30"}, "pz-1", cap=pz).status == "succeeded"
+    assert {date(2026, 11, 23), date(2026, 11, 25), date(2026, 11, 27)}.isdisjoint(sched(fake, "after"))
+    out = go(ex, {"segment": "after", "from": "2026-11-23", "resume": "2026-11-25"}, "pz-2", cap=pz)
+    assert out.status == "succeeded", out.as_dict()
+    s = sched(fake, "after")
+    assert date(2026, 11, 23) not in s and date(2026, 11, 25) in s and date(2026, 11, 27) not in s   # 11-27 Pro-D still does not appear
+    assert out.receipt.result["sync"]["revoke_pending"] == []
+    out = go(ex, {"segment": "after", "clear": True}, "pz-3", cap=pz)
+    assert out.status == "succeeded" and date(2026, 11, 23) in sched(fake, "after")
+    assert go(ex, {"segment": "after", "from": "2026-11-21"}, "pz-4", cap=pz).status == "succeeded"
+    assert max(sched(fake, "after")) == date(2026, 11, 20)
+    assert go(ex, {"segment": "after", "clear": True}, "pz-5", cap=pz).status == "succeeded"
+    assert max(sched(fake, "after")) == full
+    near = full.isoformat()                 # pause closer than EXTEND_STEP_DAYS to the coverage edge: removing it must also lay it out at once
+    assert go(ex, {"segment": "after", "from": near}, "pz-6", cap=pz).status == "succeeded"
+    assert max(sched(fake, "after")) < full
+    assert go(ex, {"segment": "after", "clear": True}, "pz-7", cap=pz).status == "succeeded"
+    assert max(sched(fake, "after")) == full
+
+
+def test_pause_capability_bad_segment_and_failed_sync_leave_override_alone(env):
+    # Red if: a wrong segment name still writes the override; reconciliation fails (empty school calendar) but the override stays → next daily run applies it silently, contradicting this failed report
+    ex, fake, snap, _clock = env
+    bad = go(ex, {"segment": "nope", "from": "2026-11-21"}, "pz-x", cap="calendar.school_day_pause")
+    assert bad.status == "failed" and "after" in bad.message and not D.pause_path().exists()
+    snap["events"] = []
+    out = go(ex, {"segment": "after", "from": "2026-11-21"}, "pz-y", cap="calendar.school_day_pause")
+    assert out.status == "failed" and D.read_overrides() == {} and fake.puts == 0
+
+
+def test_corrupt_override_file_refuses_to_sync(env):
+    # Red if: a broken override file is taken as no pause → the paused segment is put back into the calendar
+    ex, fake, _snap, _clock = env
+    D.pause_path().parent.mkdir(parents=True, exist_ok=True)
+    D.pause_path().write_text("{oops", encoding="utf-8")
+    out = go(ex, {}, "sd-1")
+    assert out.status == "failed" and fake.puts == 0
+
+
+def test_bounded_pause_days_are_not_revoke_candidates(env, monkeypatch):
+    # Red if: after a pause with a resume date is written as EXDATE, the next day's reconciliation records these days as "closure lifted" candidates and reports them pending
+    ex, fake, _snap, clock = env
+    _with_pause(monkeypatch, "after", [(date(2026, 11, 23), date(2026, 11, 25))])
+    go(ex, {}, "sd-1")
+    assert date(2026, 11, 23) not in sched(fake, "after") and date(2026, 11, 25) in sched(fake, "after")
+    clock["now"] += timedelta(days=1)
+    out = go(ex, {"observe": True}, "sd-2")
+    assert out.receipt.result["revoke_pending"] == [] and out.receipt.result["written"] == 0
+
+
+def test_released_days_are_one_shot_and_expire(env):
+    # Red if (dev-review round 2): was (the removed / shrunk old pause) stays forever → later closure lifts for that segment no longer need two consistent days, extension does not accumulate steps;
+    # the pause capability does not record the change for the EXS group notification
+    ex, fake, _snap, clock = env
+    go(ex, {}, "sd-1")
+    clock["now"] += timedelta(days=1)
+    pz = "calendar.school_day_pause"
+    assert go(ex, {"segment": "after", "from": "2026-11-21"}, "pz-1", cap=pz).status == "succeeded"
+    out = go(ex, {"segment": "after", "resume": "2026-11-25"}, "pz-2", cap=pz)
+    assert out.status == "succeeded" and out.receipt.result["notes"]
+    assert "was" not in D.read_overrides()["after"]
+    assert {n["rid"] for n in D.take_notes()} == {"pz-1", "pz-2"}
+    today = clock["now"].date()
+    conf = D.load_conf()
+    o = {"after": {"pause": [], "was": [{"from": "2026-11-21", "resume": ""}], "at": today.isoformat()}}
+    seg = lambda c: next(s for s in c.segments if s.key == "after")
+    assert seg(D.apply_overrides(conf, o, today)).released
+    late = today + timedelta(days=D.RELEASE_DAYS + 1)
+    assert seg(D.apply_overrides(conf, o, late)).released == ()
+
+
+def test_resume_only_near_coverage_edge_reextends_at_once(env):
+    # Red if (dev-review round 2): setting a resume date on an open-ended pause closer than EXTEND_STEP_DAYS to the edge → series still cut the day before the pause, nothing on the calendar from the resume day
+    ex, fake, _snap, clock = env
+    go(ex, {}, "sd-1")
+    full = max(sched(fake, "after"))
+    clock["now"] += timedelta(days=1)
+    pz = "calendar.school_day_pause"
+    assert go(ex, {"segment": "after", "from": full.isoformat()}, "pz-1", cap=pz).status == "succeeded"
+    assert max(sched(fake, "after")) < full
+    assert go(ex, {"segment": "after", "resume": (full + timedelta(days=5)).isoformat()}, "pz-2", cap=pz).status == "succeeded"
+    st = D.state_from_ics(fake.res[W.href_for("gideon-schoolday-after-2026")][1], VAN)
+    assert st.until >= full + timedelta(days=5) and full not in sched(fake, "after")
+
+
+def test_pause_does_not_carry_expired_was_forward(env):
+    # Red if (dev-review round 3): an expired was left by an unknown result is copied into the new file by the next pause (at refreshed) → life extended, closure lifts bypass the two-day rule again
+    ex, fake, _snap, clock = env
+    go(ex, {}, "sd-1")
+    old = (clock["now"].date() - timedelta(days=D.RELEASE_DAYS + 2)).isoformat()
+    D._write_overrides({"after": {"pause": [], "was": [{"from": "2026-10-01", "resume": ""}], "at": old}})
+    out = go(ex, {"segment": "after", "from": "2026-11-23", "resume": "2026-11-25"}, "pz-1", cap="calendar.school_day_pause")
+    assert out.status == "succeeded", out.as_dict()
+    assert out.receipt.result["released"] == []

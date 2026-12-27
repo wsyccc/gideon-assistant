@@ -48,7 +48,7 @@ def family_calendar() -> list[dict]:
             evs.append(_ev("画画课", d, "15:00", "17:00", "gideon-schoolday-art-2026", "400 Birch Rd, Example City"))
         if d.isoweekday() == 6:
             evs.append(_ev("到达芭蕾课", d, "11:40", "11:50", "hac0dd6b1a77d296a5a548fa7216fd8@google.com", "270 Shoreline Dr, Riverton", "安排：到达"))
-            evs.append(_ev("钢琴课", d, "17:15", "17:45", "1C5BC1E3-6E67-44A0-85C1-5000DCCB8246", "500 Willow Lane #1, Example City", "安排：到达"))
+            evs.append(_ev("钢琴课", d, "17:15", "17:45", "00000000-0000-4000-8000-0000000000B1", "500 Willow Lane #1, Example City", "安排：到达"))
         if d.isoweekday() == 7:
             evs.append(_ev("到达教会", d, "11:30", "11:40", "hac065ff683750d3d09b063cec26db9@google.com", "600 Chapel Rd, Example City"))
         d += timedelta(days=1)
@@ -59,9 +59,9 @@ def family_calendar() -> list[dict]:
             ("Mia Cantonese Fun for Preschoolers", date(2027, 1, 9), date(2027, 3, 13), {"2027-02-13"}, ("14:30", "15:30"),
              "gideon-myr-00571659-c845e6d6-v0", "City Centre Community Centre, 5900 Civic Blvd"),
             ("Mia 123, ABC's - Phonics and Math", date(2027, 1, 11), date(2027, 3, 8), {"2027-02-15"}, ("15:45", "16:30"),
-             "gideon-myr-00569362-79f01fbc-v0", "Southside Community Hall, 700 Maple Rd"),
+             "gideon-myr-00100001-79f01fbc-v0", "Southside Community Hall, 700 Maple Rd"),
             ("Mia Hip Hop", date(2027, 1, 12), date(2027, 3, 9), {"2027-02-16"}, ("16:00", "16:45"),
-             "gideon-myr-00575554-76203b35-v0", "Example City Cultural Centre Annex, 7660 Civic Gate")):
+             "gideon-myr-00100002-76203b35-v0", "Example City Cultural Centre Annex, 7660 Civic Gate")):
         for d in _weekly(first, last, skip):
             evs.append(_ev(title, d, *hm, uid, loc, "MyCity 报名(课号 …)"))
     return sorted(evs, key=lambda e: (e["start"], e["summary"]))
@@ -98,7 +98,7 @@ def run(q, *, today=ASKED, reader=None, myr=NO_MYR, mail=None, when=None, conf=N
 
 # ---------------------------------------------------------------- regression: the original question
 
-@pytest.mark.parametrize("q", ORIGINAL, ids=["omt_18715a9f574f1974-20:11", "omt_18715a0c42cf1974-20:19"])
+@pytest.mark.parametrize("q", ORIGINAL, ids=["omt_00000000000073dc-20:11", "omt_00000000000003d3-20:19"])
 def test_original_question_answers_no_class_this_sunday_and_series_start(q):
     # Red: answered from the school domain (calendar / timetable), read only one week (skating starts 1-10, unseen), or said "not sure"
     reader = Reader()

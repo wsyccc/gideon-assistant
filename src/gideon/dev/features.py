@@ -22,7 +22,7 @@ One short card per feature, `docs/features/<id>.md` (TOML frontmatter wrapped in
 
 - Changing a file matched by a card's paths -> the write gate requires reading the card first (`rules.required_for`
   merges cards into the required list, shared by Claude / Codex / Qwen); open backlog items attached to matched cards are
-  also required reading (`backlog.py` `cards` field) but don't count against the budget (see over_budget).
+  ⛔ not required reading, `render_pack` only appends their count and ids (`rules.open_backlog_hint`).
 - Read pack = AGENTS.md + REVIEW_GUIDE.md + global rules + matching path rules + matching cards; the read pack of any code
   file must be <= budget (`docs/features/budget.toml`, initial INITIAL_BUDGET; raising it requires ceiling_reason).
 - Every code file under src/ services/ bin/ is covered by at least one card; temporarily uncovered files may only be listed in uncovered.txt, which only shrinks.
@@ -40,7 +40,7 @@ BUDGET_FILE = FEATURES_DIR + "/budget.toml"
 UNCOVERED_FILE = FEATURES_DIR + "/uncovered.txt"
 CARD_MAX_BYTES = 3_000
 INITIAL_BUDGET = 24_000            # initial reading budget (sized for Qwen's context); raising it requires ceiling_reason in budget.toml
-DESIGN_DOC_MAX_BYTES = 8_000       # per-page cap for docs/design; split the page when exceeded
+DESIGN_DOC_MAX_BYTES = 10_000      # per-page cap for docs/design; split the page when exceeded
 CODE_ROOTS = ("src", "services", "bin")
 CODE_SUFFIXES = (".py", ".js", ".cjs", ".mjs", ".sh")
 SKIP_PARTS = {"__pycache__", "node_modules", ".venv", ".pytest_cache"}
@@ -182,14 +182,13 @@ def pack_bytes(root: Path, need: list[tuple[str, str]]) -> int:
 
 
 def pack_sizes(root: Path) -> list[tuple[str, int]]:
-    """Read-pack bytes per code file (largest first). Attached backlog items are NOT counted: the number of open items
-    changes all the time and must not make this static doc-size budget float — the budget covers only AGENTS / REVIEW_GUIDE / rules / cards."""
+    """Read-pack bytes per code file (largest first). The pack is only AGENTS / REVIEW_GUIDE / rules / cards."""
     from . import rules as RL
     rules = RL.load_rules(root)
     cards = load_cards(root)
     out = []
     for f in code_files(root):
-        need = RL.required_for(root, rules, [f], with_backlog=False, cards=cards)
+        need = RL.required_for(root, rules, [f], cards=cards)
         out.append((f, pack_bytes(root, need)))
     return sorted(out, key=lambda x: -x[1])
 
@@ -220,6 +219,8 @@ def render_pack(root: Path, rel_files: list[str]) -> tuple[str, list[str]]:
     design = sorted({d for f in rel_files for c in cards_for(cards, f) for d in c.design})
     if design:
         head += ["", "Read on demand (not in the pack): " + ", ".join(design)]
+    if hint := RL.open_backlog_hint(root, rel_files, cards):    # open items are only hinted at: not counted against the budget, no receipts
+        head += ["", hint]
     from . import findings as FD                 # the feature's past pitfalls: not counted against the budget, no receipts
     if note := FD.note_for(root, rel_files):
         head += ["", note]

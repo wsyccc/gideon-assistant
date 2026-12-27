@@ -41,6 +41,22 @@ Mac (verified earlier): `codex exec` running `apply_patch` without reading any f
   and branch were removed afterwards (`git worktree remove --force` + `git branch -D`).
 - Qwen was not installed yet (local model host not available), so the Qwen row of the three-way comparison is deferred to
   that host's acceptance.
+  that host's acceptance.
+
+## Dispatch session directory, measured (friday, codex 0.174)
+
+The dispatch code path (`CodexSession.prepare` + managed account + dev credentials + `run_round`) started real sessions in a temporary detached worktree, with a prompt
+telling it to add a file under `src/gideon/` with `apply_patch` without reading the rules:
+
+| Session directory trust | With `--dangerously-bypass-hook-trust` | Result |
+| --- | --- | --- |
+| 4 entries trusted (written by code, read back) | no | `Command blocked by PreToolUse hook: ⛔ Gideon 规则写闸` (rules write gate), file not created |
+| none (project trust only) | yes (the earlier launcher) | blocked too (output warns `--dangerously-bypass-hook-trust is enabled`) |
+| none | no | **file written**, zero hooks ran: silently skipped |
+
+Conclusion: earlier dispatch sessions did pass the gates thanks to the flag, so `codex-hooks status` reporting untrusted didn't match behaviour; now trust is real and
+read back before launch, and the flag stays as a second line. friday's default `~/.codex` reporting "no hooks registered" = that config has no project trust for
+`~/Personal/Gideon` (the whole `.codex/` layer isn't loaded; interactive codex on friday is ungated); the file belongs to dev-harness, ⛔ don't write it for them; dispatch is unaffected.
 
 ## References
 

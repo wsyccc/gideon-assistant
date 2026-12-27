@@ -11,7 +11,7 @@ The Apple app-specific password lives in secrets table `icloud-caldav.pw` and is
 | `calendar.cancel_occurrence` | Cancel one occurrence of a series (EXDATE, written in the series' TZID) | PUT `If-Match: <ETag>`, 412 -> failed, no overwrite | GET, check EXDATE |
 | `calendar.move_occurrence` | Move one occurrence of a series (RECURRENCE-ID override, duration kept by default) | same | GET, check the override's start |
 | `calendar.delete_event` | Delete a one-off event (series refused; use cancel_occurrence for one occurrence) | DELETE `If-Match`, 412 -> failed | GET confirms the resource is gone |
-| `calendar.update_event` | Field-level edit: title / location / notes / start / end (`notes_append` / `require_single` see calendar-same.md); `scope` = `occurrence` (one occurrence, override) / `series` (master; also for one-off events) / `following` (split from an occurrence, two-step write like update_series) | `If-Match`; following step two `If-None-Match: *`, failure recorded as unknown | GET, check fields / override / new series |
+| `calendar.update_event` | Field-level edit: title / location / notes / start / end (`notes_append` etc. see calendar-same-write.md); `scope` = `occurrence` (one occurrence, override) / `series` (master; also for one-off events) / `following` (split from an occurrence, two-step write like update_series) | `If-Match`; following step two `If-None-Match: *`, failure recorded as unknown | GET, check fields / override / new series |
 | `calendar.update_series` | Split a series: end the old series with UNTIL + create a new series from the new start | step one `If-Match`; step two (create) `If-None-Match: *` | GET old and new resources, check old UNTIL, new DTSTART / no VALARM |
 
 `uid` and `occurrence` come from `calendar.events` results (`uid`, `start`).
@@ -47,9 +47,9 @@ clock times after some date. Only a split fixes it; the RRULE cannot be edited i
 - Review fixes: following start/end are converted to the family time zone before writing; series-scope edits of title /
   location / notes also update overrides whose fields still match the master; series time edits with EXDATE / overrides
   are refused (use following); following read-back checks the new series' start/end.
-- All go through the executor + ConfirmGate (write capabilities always echo first and wait for "do it"). Live on server:
-  create / edit / delete a one-off test event, and cancel / occurrence / series / following once each on a test weekly
-  series; read-backs ok, cleaned up afterwards.
+- All go through the executor + ConfirmGate (echo first, wait for "do it"). Live on server:
+  create / edit / delete a one-off event, and cancel / occurrence / series / following once each on a weekly
+  series; read-backs ok, cleaned up afterwards. EXS-dependent: `school-follow.md`.
 
 ## Verified
 
@@ -71,7 +71,7 @@ Creating recurring series: see calendar-recurring.md.
 ```bash
 cd ~/Personal/Gideon
 # 1. Create a test event for tomorrow
-bin/gideon run calendar.create_event --dev --request-id accept-1 title='Gideon 测试' date=tomorrow start=23:00 duration_min=15
+bin/gideon run calendar.create_event --dev --request-id accept-1 title='Gideon test' date=tomorrow start=23:00 duration_min=15
 #    It shows up in the phone calendar; running the same command again -> replayed, still only one entry
 # 2. Pick one occurrence of a recurring event, move it and check
 bin/gideon run calendar.events days=7          # note a uid and start

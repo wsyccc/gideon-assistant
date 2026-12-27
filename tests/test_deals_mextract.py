@@ -155,9 +155,9 @@ def test_make_agent_tiers_codex_then_claude_and_retries_with_reason(mats):
 
     def down(task, chain):
         calls.append(chain)
-        return _res(False, status="unavailable") if chain == ("codex",) else _res(True, good, backend="claude")
+        return _res(False, status="unavailable") if chain != ("claude",) else _res(True, good, backend="claude")
     data, _ = MX.make_agent(run_agent_fn=down, log=lambda s: None)("p", lambda d: MX.check(d, mats, cat, {}), MX.KEYS)
-    assert data == good and calls == [("codex",), ("claude",)]
+    assert data == good and calls == [("codex",), ("agy",), ("claude",)]          # agy sits in the middle
     data, note = MX.make_agent(run_agent_fn=lambda t, chain: _res(False, status="rate_limited"), log=lambda s: None)(
         "p", lambda d: None, MX.KEYS)
     assert data is None and "rate_limited" in note
@@ -202,7 +202,7 @@ def test_run_extracts_then_later_dead_report_flips_method_and_elsa_says_dead(dbs
         else:
             d = {"methods": [good_method()]}
         assert check(d) is None, check(d)
-        return d, "codex 提炼"
+        return d, "codex distilled"
     r = MX.run(mkb, prog, agent, now=NOW - 2 * D, max_n=1, max_tries=3, log=lambda s: None)
     assert r["processed"][0]["status"] == "skipped" and seen == []              # newest first: the Pixel thread is off-catalog, model not called
     r = MX.run(mkb, prog, agent, now=NOW - 2 * D, max_n=5, max_tries=3, log=lambda s: None)
@@ -235,10 +235,10 @@ def test_failures_count_tries_and_unknown_is_never_retried(dbs, monkeypatch):
     raw2 = _add(store, thread_row(tid="9003"))
     def ok(text, check, keys, deadline=None):
         return {"methods": [good_method()]}, "codex"
-    monkeypatch.setattr(mkb, "put", lambda *a, **k: (_ for _ in ()).throw(BD.SqlError("库拒了")))
+    monkeypatch.setattr(mkb, "put", lambda *a, **k: (_ for _ in ()).throw(BD.SqlError("db refused")))
     r = MX.run(mkb, prog, ok, now=NOW, max_n=5, max_tries=3, log=lambda s: None)
     assert r["errors"] == 1 and prog.get(raw2["id"])["status"] == "extracted"
-    monkeypatch.setattr(mkb, "put", lambda *a, **k: (_ for _ in ()).throw(K.UnknownWrite("读回不符")))
+    monkeypatch.setattr(mkb, "put", lambda *a, **k: (_ for _ in ()).throw(K.UnknownWrite("readback mismatch")))
     called = []
     MX.run(mkb, prog, lambda *a, **k: called.append(1) or ok(*a), now=NOW, max_n=5, max_tries=3, log=lambda s: None)
     assert called == [] and prog.get(raw2["id"])["status"] == "unknown"        # extracted re-entry does not call the model again; unknown outcome stays unknown
@@ -264,7 +264,7 @@ def test_progress_version_conflict_and_not_ready(dbs, pgdb):
 
         def ready(self):
             return False
-    assert MX.run(NotReady(), prog, lambda *a: pytest.fail("迁移没跑不该调模型"), now=NOW, max_n=2, max_tries=3)["ready"] is False
+    assert MX.run(NotReady(), prog, lambda *a: pytest.fail("the model must not be called before the migration has run"), now=NOW, max_n=2, max_tries=3)["ready"] is False
 
 
 # ---------------------------------------------------------------- review regressions (1), one lock per fix
@@ -380,14 +380,14 @@ def test_round4_field_time_ignores_inferred_times(mats):
 
 def test_materials_of_wechat_chat_have_exact_times_and_own():
     # Fails if: a WeChat group block yields no method material, times are not tz-aware datetimes (status depends on time), or own includes the quoted message (a quote treated as the sender's feedback)
-    chat = {"group": "郑老师VIP群", "msgs": [
+    chat = {"group": "示例VIP群", "msgs": [
         {"n": 1, "svr": "1", "at": "2026-11-19T18:00:00+00:00", "who": "群友A", "text": "CT 礼卡 4% 还行", "own": "CT 礼卡 4% 还行",
-         "url": "wechat:郑老师VIP群:1"},
-        {"n": 2, "svr": "2", "at": "坏时间", "who": "群友B", "text": "做成了", "own": "做成了", "url": "wechat:郑老师VIP群:2",
+         "url": "wechat:示例VIP群:1"},
+        {"n": 2, "svr": "2", "at": "坏时间", "who": "群友B", "text": "做成了", "own": "做成了", "url": "wechat:示例VIP群:2",
          "q": {"who": "群友A", "text": "CT 礼卡 4% 还行", "svr": "1"}},
         {"n": 3, "svr": "3", "at": "2026-11-19T19:00:00+00:00", "who": "群友C", "text": "〔聊天记录〕甲: 这次做成了", "own": "", "fwd": True,
-         "url": "wechat:郑老师VIP群:3"}]}
-    row = {"meta": {"chat": chat}, "url": "wechat:郑老师VIP群:2", "kind": "wechat", "posted_at": NOW.isoformat(), "fetched_at": NOW.isoformat()}
+         "url": "wechat:示例VIP群:3"}]}
+    row = {"meta": {"chat": chat}, "url": "wechat:示例VIP群:2", "kind": "wechat", "posted_at": NOW.isoformat(), "fetched_at": NOW.isoformat()}
     mats = MX.materials_of(row)
     assert mats[0]["at"] == datetime(2026, 11, 19, 18, 0, tzinfo=timezone.utc) and not mats[0].get("untimed")
     assert mats[1]["own"] == "做成了" and mats[1]["untimed"] and mats[1]["at"] == NOW

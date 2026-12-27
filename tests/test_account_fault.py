@@ -37,9 +37,11 @@ REVOKED = 'unexpected status 401 Unauthorized: {"error":{"code":"token_revoked",
 @pytest.mark.parametrize("text,want", [
     (BYOK, AF.AUTH),
     (REVOKED, AF.AUTH),
-    ("insufficient_quota: You exceeded your current quota", AF.LIMITED),
-    ("Your credit balance is too low to access the API", AF.AUTH),               # does not reset on time: waiting just spins
-    ("invalid_request_error: maximum context length is 400000 tokens", ""),      # context too long on any account: not the account's fault
+    # replay difference: with family=any the pool classes "over quota / no money" as quota_exhausted (needs a top-up, never resets on schedule) → AUTH (old local word list: LIMITED)
+    ("insufficient_quota: You exceeded your current quota", AF.AUTH),
+    ("You've hit your usage limit. try again at 10:00 PM", AF.LIMITED),
+    ("Your credit balance is too low to access the API", AF.AUTH),               # never resets on schedule: waiting just spins
+    ("invalid_request_error: maximum context length is 400000 tokens", ""),      # too long on any account too: not the account's fault
     ("stream disconnected before completion", ""),
 ])
 def test_account_fault_words(text, want):
@@ -55,9 +57,10 @@ def test_real_12_10_failure_is_auth_not_fatal():
 
 
 def test_plain_ask_names_what_alex_does():
-    # Fails if: the breaker DM only says "account broken" without telling him what to do (org benefit / re-login)
-    assert "benefit" in AF.plain_ask(BYOK) and "重新登录" in AF.plain_ask(REVOKED)
-    assert AF.plain_ask("") and AF.plain_ask("insufficient_quota")
+    # Red if: the breaker DM only says "account broken" without what the owner must do (org benefit / log in again)
+    # plain wording uses the `fix` from the pool's classify_text (replayed real reply); an org restriction says 「组织」 (owner changes settings), revoked says 「凭据失效」
+    assert "benefit" in AF.plain_ask(BYOK) and "凭据失效" in AF.plain_ask(REVOKED)
+    assert AF.plain_ask("") == AF._GENERIC_ASK and AF.plain_ask("insufficient_quota")
 
 
 # ---------------- (2) relay: switch account / none available -> structured fault ----------------
@@ -164,7 +167,7 @@ def _scripted(d, script):
     """Replace `_session` with a script returning results per item id (rest of dispatch runs for real); record each extra prompt."""
     seen = []
 
-    def session(it, agent, *, wt, ops, extra=""):
+    def session(it, agent, *, wt, ops, extra="", skip=frozenset()):
         seen.append((it.id, extra))
         res = script(it.id, len([s for s in seen if s[0] == it.id]))
         return D.Outcome(it.id, res[0], res[1], SIDS[0], fault=res[2] if len(res) > 2 else None)
@@ -248,29 +251,29 @@ def test_replay_12_10_night_zero_parked_and_alex_reported_once(tmp_path, monkeyp
 
 # ---------------- (5) a broken paid slot (API key) must be reported too: the account actually picked was `codex-api:codex_a` ----------------
 
-def test_paid_key_auth_failure_is_reported_then_subscription_picked(tmp_path, monkeypatch):
-    # Fails if: auth_failed compares the subscription source token fingerprint with the key sha (always differs) -> treated as "refreshed", not reported, bad key keeps being picked
-    from model_accounts import codexpool as CXP
-    from tests.test_codex_dev import FakeCodexCreds
+def test_paid_key_auth_failure_is_reported_then_subscription_picked(tmp_path):
+    # Red if: an auth failure of a paid slot (key) is not reported to the pool (the bad key keeps being picked); or the report does not carry the account id / key fingerprint the pool gave
+    from gideon.agents import poolcodex as PX
     reports, bad = [], set()
+    (tmp_path / "t").mkdir()
+    (tmp_path / "t" / "auth.json").write_text("{}")
 
-    def fake_pick(**kw):
-        if "key" not in bad:                          # key with soon-expiring credit ranks before subscription accounts (pool credit.promoted)
-            return CXP.Choice(account=CXP.API_ACCOUNT, name="codex_a", tier=CXP.TIER_PAID, home=str(tmp_path / "api"),
-                              why="promoted", env={}, key_sha="abcd1234", secret_env={"CODEX_API_KEY": "sk-test"})
-        return CXP.Choice(account="codex:codex_b", name="codex_b", tier=CXP.TIER_SUB, home=str(tmp_path / "t"),
-                          why="subscription", env={})
+    def fake_pick(caller, *, allow_paid=True, avoid=(), machine=None):
+        if "key" not in bad:                          # the expiring-credit key ranks before subscription accounts (pool credit.promoted)
+            return PX.Pick(PX.CHOICE, account="codex-api:codex_a", name="codex_a", tier="paid", key_sha="abcd1234",
+                           env={"CODEX_API_KEY": "sk-test", "CODEX_HOME": str(tmp_path / "api")})
+        return PX.Pick(PX.CHOICE, account="codex:codex_b", name="codex_b", tier="subscription",
+                       env={"CODEX_HOME": str(tmp_path / "t")})
 
     def fake_report(account, outcome, **kw):
         reports.append((account, outcome, kw.get("key_sha", "")))
-        if account == CXP.API_ACCOUNT and outcome == "auth_failed":
+        if account == "codex-api:codex_a" and outcome == "auth_failed":
             bad.add("key")
-    monkeypatch.setattr(CXP, "pick", fake_pick)
-    monkeypatch.setattr(CXP, "report", fake_report)
-    a = CXD.CodexSessionAuth(tmp_path / "home", creds=FakeCodexCreds(("codex_a", "codex_b")))
+        return True
+    a = CXD.CodexSessionAuth(tmp_path / "home", pick_fn=fake_pick, report_fn=fake_report)
     assert "CODEX_API_KEY" in a.pick() and a.account == "codex_a"
     a.auth_failed()
-    assert reports == [(CXP.API_ACCOUNT, "auth_failed", "abcd1234")]
+    assert reports == [("codex-api:codex_a", "auth_failed", "abcd1234")]
     a.pick()
     assert a.account == "codex_b"
 
@@ -316,8 +319,9 @@ def test_redispatch_avoids_the_engine_that_just_failed(env, monkeypatch):
     # Fails if: a local-login Claude account is broken (cannot be cooled), yet auto re-dispatch still picks Claude by quota even when codex is usable
     from gideon.dev import devengine as DE
     d = env.dispatcher(FakeGit(), engine=DE.AUTO)
-    monkeypatch.setattr(d, "_pick_engine", lambda ops: DE.Choice(DE.CLAUDE, "Claude has headroom"))
+    monkeypatch.setattr(d, "_pick_engine", lambda ops, skip=frozenset(): DE.Choice(DE.CLAUDE, "Claude has quota left"))
     monkeypatch.setattr(d, "codex_ready", lambda: (True, ""))
+    monkeypatch.setattr(d, "agy_ready", lambda: (False, "test: no agy"))
     assert d.pick_engine(False).engine == DE.CLAUDE
     assert d.pick_engine(False, avoid=DE.CLAUDE).engine == DE.CODEX
     assert d.pick_engine(True, avoid=DE.CLAUDE).engine == DE.CLAUDE          # ops only goes to claude
@@ -414,8 +418,12 @@ def test_avoid_codex_stays_when_claude_has_no_account(env, monkeypatch):
         def pick(self):
             return None
     d = env.dispatcher(FakeGit(), engine=DE.AUTO, auth=NoClaude())
-    monkeypatch.setattr(d, "_pick_engine", lambda ops: DE.Choice(DE.CODEX, "no Claude account available -> codex"))
+    monkeypatch.setattr(d, "_pick_engine", lambda ops, skip=frozenset(): DE.Choice(DE.CODEX, "no Claude account available → codex"))
+    monkeypatch.setattr(d, "agy_ready", lambda: (False, "test: no agy"))
     assert d.pick_engine(False, avoid=DE.CODEX).engine == DE.CODEX
+    monkeypatch.setattr(d, "agy_ready", lambda: (True, ""))       # agy usable: avoiding codex tries agy first (⛔ straight to claude)
+    assert d.pick_engine(False, avoid=DE.CODEX).engine == DE.AGY
+    assert d.pick_engine(False, skip=frozenset({DE.AGY}), avoid=DE.CODEX).engine == DE.CODEX   # agy already hit its quota on this item
 
 
 @pytest.mark.parametrize("rc,payload,want", [
@@ -430,6 +438,19 @@ def test_claude_first_run_fault_uses_pool_words(tmp_path, rc, payload, want):
     (rl.sdir / "run-000.json").write_text(json.dumps(payload))
     D.Dispatcher(root=tmp_path)._first_run_fault(rl, rc)
     assert (rl.fault or {}).get("kind") == want
+
+
+def test_claude_first_run_pool_down_is_not_a_fault(tmp_path, monkeypatch):
+    # Red if: an unreachable pool verdict (unknown, truthy) is treated as an account fault (cooldown / switch), or a local word list is used to detect session limit;
+    # unreachable leaves only one account_fault_unknown event, the first round is passed up unchanged (⛔ rl.fault not set)
+    from gideon.agents import poolclient as PC
+    monkeypatch.setattr(PC, "call", lambda *a, **k: (_ for _ in ()).throw(PC.PoolUnreachable("down")))
+    rl = R.Relay(session_id="af-cl-down", cwd=tmp_path, config_dir=tmp_path, sleep=lambda s: None)
+    rl.sdir.mkdir(parents=True, exist_ok=True)
+    (rl.sdir / "run-000.json").write_text(json.dumps({"is_error": True, "result": "You've hit your session limit · resets 3pm"}))
+    D.Dispatcher(root=tmp_path)._first_run_fault(rl, 1)
+    assert rl.fault is None or not rl.fault
+    assert "account_fault_unknown" in (rl.sdir / "events.jsonl").read_text(encoding="utf-8")
 
 
 def test_relay_no_progress_on_account_fault_reports_and_leaves_fault(tmp_path, monkeypatch):

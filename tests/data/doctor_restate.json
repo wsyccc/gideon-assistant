@@ -1,0 +1,60 @@
+[
+ {
+  "id": "dc-00000001",
+  "asked": "你再去找找是哪个邮件,找到以后给我一个草稿:发给哪个邮箱、发什么内容",
+  "answer": "现有记录指向那封关于车库门的通知。下面是可以直接用的草稿。\n\n**收件人** pm@strata.example\n\n**主题** Unit 12 – Garage Door Repair Request\n\nHi Sam,\n\nI'm writing about the garage door of my unit (Unit 12, Stall 7). The door stops halfway and makes a loud grinding noise.\n\nCould you please arrange an inspection and let me know when someone can come by and what the next steps are for getting it repaired? I can send photos if helpful.\n\nThank you,\nAlex",
+  "originals": [
+   "英文报修邮件已拟好,里面请物业安排检查车库门",
+   "已取消\n1. 发送 Gmail 回信\n(gmail.send_reply)\nto:\npm@strata.example\nbody:\nHi Sam,\n\nI'm the owner of Unit 12 (Stall 7). I'm writing in response to the notice about garage doors.\n\nThe garage door of my unit stops halfway and makes a loud grinding noise. Could you please arrange an inspection and let me know the next steps for the repair?\n\nHappy to send photos or provide any further details if that helps.\n\nThank you,\nAlex\nOwner, Unit 12 (Stall 7)\nsubject:\nGarage Doors - Unit 12 (Stall 7) - Repair Request"
+  ],
+  "restated": true
+ },
+ {
+  "id": "dc-00000002",
+  "asked": "发件人是 noreply@strata.example,主题里有 Garage Doors,你看看为啥找不到,得写排期修",
+  "answer": "你说的是要找的那封信,真正能用来找的是主题词和车库门这件事。Elsa 却把「物业」填进了发件人栏,后面又猜了几个邮箱,所以一直没按主题搜过。修法是先让 Elsa 能按主题和正文找旧邮件,包括已归档的信;找到候选就读原信,核对主题和联系人。",
+  "originals": [
+   "撤不了,我手上没有那两条的单号",
+   "✅ 已完成\n1. 建排期(协调员:Alex 确认方案后按原话 + 证据建单)\n(backlog.add)\ntitle\n建排期前先查重\nkind\nbug\npriority\nP1\nexpert\ngideon-dev\nauto\ntrue\n已按确认执行:\n- backlog.add:succeeded",
+   "可以"
+  ],
+  "restated": false
+ },
+ {
+  "id": "dc-00000003",
+  "asked": "你开思考看看我说的是啥,你回答的是啥",
+  "answer": "先别退。如果你还要坐原来的航班,就留着原票;取消以后,已经入账的报销可能被扣回。确实要换行程的话,先看改签价差和取消页面显示的退款方式,再决定。",
+  "originals": [
+   "请说明你想继续哪一步。如果要执行已显示的操作,请明确确认。",
+   "结论:现在有 3 个与你问的相关的有效 offer。\n发生了什么:①〔O1〕示例航空买分加赠 20%:截止 12月31日。\n②〔O2〕示例酒店住两晚送积分:没写截止日期。\n③〔O3〕打车每 10 趟送抵用额:没写截止日期。\n要你做什么:想办哪个就说编号(比如 O1),我给你详细步骤;不用你做别的。"
+  ],
+  "restated": false
+ },
+ {
+  "id": "dc-00000004",
+  "asked": "这个你为啥不发到这个会话里呢,为啥发到外面了",
+  "answer": "我把你在这个话题里问的事,当成了搜完要私信你的任务,所以才让你等私信。你在哪个话题问,我就该在哪个话题接着回。查到的结果和原帖链接应该直接贴在这里,没查到也在这里说清楚。",
+  "originals": [
+   "结论:这个优惠,我们的资料库里没找到,正在网上实时找,暂时还没结果。\n发生了什么:我把常用的优惠论坛和网站挨个查了一遍,都没有这类优惠。\n要你做什么:不用你做,等我几分钟内私信你整理好的结果和原帖链接。",
+   "实时搜结果以后回在这个话题里"
+  ],
+  "restated": false
+ },
+ {
+  "id": "dc-00000005",
+  "asked": "这俩是不是一起的,是不是重复了",
+  "answer": "是,这两条是同一条老师的感谢,Elsa 推重复了。15:00 是 Klasso 里的原消息,16:00 是 Gmail 收到的邮件提醒。看 15:00 那条就行。",
+  "originals": ["Klasso 老师 Claire Morgan 节日感谢\nGmail"],
+  "restated": false
+ },
+ {
+  "id": "dc-00000006",
+  "asked": "啥意思,没看懂,清单在哪里?是我们按清单买,还是从清单里挑?",
+  "answer": "这条转发里没有报名表链接,也没有清单。可以先打开 Klasso 里那条原消息,看老师有没有附表。现在只看到标题,没法确定清单会给每家指定,还是让家长从里面选一样认领。先不用急着买。",
+  "originals": [
+   "Elsa",
+   "已取消\n1. Klasso 回老师(写,Alex 确认才发):先把原文给 Alex 看,他回「做」才发\n(school.klasso_reply)\nconv_id\nconv.X\nbody:\nHi Ms. Morgan,\n\nThank you for organizing the food drive. We would be happy to help.\n\nAlex"
+  ],
+  "restated": false
+ }
+]

@@ -46,13 +46,17 @@ _SECRET_RES = (
     re.compile(r"(?i)(\s-p)(?=\S{3,})\S+"),
 )
 _TOKEN_SHAPE_RE = re.compile(r"\b(?:sk|ghp|gho|xox[a-z])[-_][A-Za-z0-9_-]{10,}")
+_PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S)
+_URL_PASS_RE = re.compile(r"(\w[\w+.-]*://[^/\s:@]*:)[^@\s/]+(@)")
 
 
-def redact(text: str) -> str:
-    """Redact: secret-shaped values become *** (best effort; then truncate to 400 chars)."""
+def redact(text: str, limit: int = 400) -> str:
+    """Redact: secret-shaped values become *** (best effort; then truncate to limit chars, the block ledger uses a longer limit to record whole commands)."""
+    text = _PEM_RE.sub("-----PRIVATE KEY ***-----", text)          # whole private key block in a heredoc
+    text = _URL_PASS_RE.sub(lambda m: m.group(1) + "***" + m.group(2), text)   # postgres://u:password@host
     for rx in _SECRET_RES:
         text = rx.sub(lambda m: m.group(1) + "***", text)
-    return _TOKEN_SHAPE_RE.sub("***", text)[:400]
+    return _TOKEN_SHAPE_RE.sub("***", text)[:limit]
 
 
 def is_interactive_main(data: dict, env: dict | None = None) -> bool:

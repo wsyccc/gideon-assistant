@@ -34,8 +34,10 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .. import devharnesscut
 from ..core.executor import BeforeEffectError
 from ..dev.logship import state_root
+from ..dev.swscan import load_config
 from ..dev.swscan_brew import bkey, bmajor
 from ..dev.swscan_global import DEV_HARNESS_OWNED, HANDOFF_DETAIL
 from ._remote import RemoteOutcomeUnknown, run_node_script
@@ -243,9 +245,41 @@ def needs_human(text: str, *, hang: bool = False, machine: str = "rusty", pid=No
     return ""
 
 
-def dev_harness_owned(name: str) -> bool:
-    """node / node@N / pm2 (same rule as swscan): the pm2 daemon is shared, only dev-harness's pm2-node-migrate upgrades it."""
-    return name.split("@")[0] in DEV_HARNESS_OWNED
+def dev_harness_owned(name: str, cfg: dict | None = None) -> bool:
+    """node / node@N / pm2 (same rule as swscan): the pm2 daemon is shared; while dev-harness is awake only its pm2-node-migrate upgrades it.
+    Once dev-harness is dormant nobody takes it -> no longer its own, rated / in-use as an ordinary package. Same dormancy rule as swscan (including retire_after expiry:
+    if dev-harness stops later, move that date back; the manual switch / pinned variable count too); here a real upgrade is about to happen, the drill switch doesn't count (real=True).
+    swscan.toml unreadable / wrong field types = treated as awake. cfg not given = read now."""
+    if name.split("@")[0] not in DEV_HARNESS_OWNED:
+        return False
+    try:
+        return not devharnesscut.is_dormant(load_config(SWSCAN) if cfg is None else cfg, real=True)
+    except Exception:            # only deciding ownership, nothing done yet: if unsure treat as its own (refuse before acting, ⛔ not leaked into unknown)
+        return True
+
+
+def _check_owned(pkg: str, cfg: dict | None = None) -> None:
+    if dev_harness_owned(pkg, cfg):
+        raise BeforeEffectError(f"{pkg} is not upgraded here: {HANDOFF_DETAIL}; hand the upgrade task back to dev-harness per its note")
+
+
+def _recheck_owned(names) -> list[str]:
+    """plan takes minutes: afterwards re-check ownership of the packages that would be touched (target + deps; config read once). -> dev-harness marker paths rusty must
+    re-check itself before starting brew (server and rusty each read their own, brain-sync has a lag); config switch / retire_after already dormant = markers don't count, []."""
+    if not (owned := [n for n in names if n.split("@")[0] in DEV_HARNESS_OWNED]):
+        return []
+    try:
+        cfg = load_config(SWSCAN)
+        for name in owned:
+            _check_owned(name, cfg)
+        ac = cfg.get("devharness") or {}
+        if devharnesscut.is_dormant({**cfg, "devharness": {**ac, "marker_files": []}}, real=True, env={}):
+            return []
+        return [str(p) for p in ac.get("marker_files") or ()]
+    except BeforeEffectError:
+        raise
+    except Exception as e:       # nothing done yet: unreadable = don't upgrade this time
+        raise BeforeEffectError(f"can't tell whether {', '.join(owned)} belongs to dev-harness (swscan.toml: {e}), not upgraded this time") from e
 
 
 def _owner(ctx) -> None:
@@ -650,6 +684,7 @@ def _brew_upgrade(ctx, pkg: str, target: str, allow_major: bool) -> dict:
     expect = {pkg: to, **{d: str(e.get("current_version") or "") for d, e in deps.items()}}
     kegs = {d: {"active": str(e.get("active") or ""), "installed": [str(v) for v in e.get("installed_versions") or []]}
             for d, e in deps.items()}            # basis for severity (_dep_in_use): apply's fresh read must match, else no action
+    markers = _recheck_owned([pkg, *deps, *new_deps])   # before handing over to a human run (source build)
     _check_deps_held("rusty", pkg, [*deps, *new_deps])
     _check_source(plan, pkg)                         # after the other refusals: when handing to a human, other blockers are already cleared
     busy = _busy_groups()
@@ -657,7 +692,8 @@ def _brew_upgrade(ctx, pkg: str, target: str, allow_major: bool) -> dict:
     try:
         res = run_node_script(ctx, ssh, SCRIPT, {"op": "apply", "pkg": pkg, "cask": plan["kind"] == "cask",
                                                 "timeout": TIMEOUT, "expect": expect, "expect_new": new_deps,
-                                                "expect_kegs": kegs, "busy": busy},
+                                                "expect_kegs": kegs, "busy": busy,
+                                                **({"dev_harness_markers": markers} if markers else {})},
                               timeout=TIMEOUT + APPLY_SLACK, side_effect=True)
     except BeforeEffectError as e:                   # ssh never connected
         raise _not_done("rusty", [*expect, *new_deps], e)
@@ -786,9 +822,7 @@ def pkg_upgrade(params: dict, ctx, exists=None) -> dict:
     pkg = str(params["package"]).strip()
     if not PKG_RE.match(pkg):
         raise BeforeEffectError(f"invalid package name: {pkg[:80]!r}")
-    if dev_harness_owned(pkg):
-        raise BeforeEffectError(f"{pkg} is not upgraded here: {HANDOFF_DETAIL}; hand the upgrade task back to "
-                                f"dev-harness per its note")
+    _check_owned(pkg)
     target = str(params.get("target") or "").strip()
     allow_major = bool(params.get("allow_major"))
     if params["machine"] not in ("rusty", "server"):

@@ -16,8 +16,9 @@ tests = ["tests/test_capcatalog.py", "tests/test_toolpick.py", "services/feishu_
   (asking for an already-stored credential) is always rejected (gapwatch marks it `covered`); a `gap_hit` without
   having tried existing tools → rejected, look first.
 - Tool picking: `toolpick.py` picks ≤8 schemas for `agent.handle` by domain keywords in `config/toolpick.toml`
-  (school → school.*); no match → only `gideon_list_all_capabilities`, after which the next round gets all. New
-  prefixes must register a domain; a domain prefix may be a full id (Tesla carries `ha.entity_state`).
+  (school → school.*); no match → only `gideon_list_all_capabilities`, after which the next round gets all
+  (except `hidden_caps`). New prefixes must register a domain; a domain prefix may be a full id (Tesla carries
+  `ha.entity_state`).
 - Multi-step limits: `max_rounds` / `deadline_s` in `config/agent_loop.toml`, read by `agent.py`;
   `test_replay_real_topics_pick_the_right_tools` replays three real topics.
 - Not done here: context slimming (separate card).

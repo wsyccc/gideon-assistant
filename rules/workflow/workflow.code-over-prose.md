@@ -9,4 +9,4 @@ summary = "Routing, defaults, authorization, retries and completion criteria liv
 The owner's first principle: agent drift is prevented by code, not prose.
 
 - Before adding a "remember to…" rule, ask whether it can be a test / validation / hook -> `enforcement = "machine"` with `enforced_by`.
-- One source of truth per number (code); `run_agent` calls are registered in `config/agent_uses.toml` (`docs/design/agent-use-registry.md`).
+- One source of truth per number (code); docs refer, never copy. Call-site registration: `docs/design/agent-use-registry.md`.

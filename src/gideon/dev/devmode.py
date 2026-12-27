@@ -70,7 +70,8 @@ GATE_BASENAMES = ("conftest.py", "pytest.toml", ".pytest.toml", "pytest.ini", ".
 GATE_CARDS = frozenset({"rules-gate", "agy-hooks", "feature-cards", "shell-gate", "dispatch", "commit-gate", "push-gate",
                         "registry", "executor", "test-seal", "agents-runner", "runtime", "expert-dev", "gate-hardening",
                         "headless-gate", "expert-gate", "dev-review", "dev-cli",
-                        "codex-dev"})            # Codex dev-session identity credentials (devcred.py) / wrap-up gate
+                        "codex-dev",             # Codex dev-session identity credentials (devcred.py) / wrap-up gate
+                        "gate-registry"})        # gate registry (config/gates.toml / gates.py)
 GATE = "gate"                            # foreign_files owner marker: gate file
 CARDS_BROKEN = "cards unreadable"        # foreign_files owner marker: feature cards unreadable, ownership undecidable
 #: Directories that only go through the rules write gate, with no card ownership check (expert-dev.md criterion 3:

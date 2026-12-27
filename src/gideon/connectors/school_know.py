@@ -27,6 +27,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
+from .. import readonly
 from ..core.executor import BeforeEffectError
 from ..timeutil import home_tz
 from . import course_find as CF
@@ -480,6 +481,11 @@ def school_routine(params: dict, ctx) -> dict:
     """Handler for capability school.routine: wires the real DB, model and school calendar."""
     from . import school_cache
     from .school import day_status
-    return routine_query(params, ctx, routines=default_routines(), cache=school_cache.default_cache(), ask=runner_ask, day_status=day_status,
-                         fetch_images=default_image_fetch, transcribe=default_transcribe,
-                         course=lambda subj, when: CF.find_for(subj, when, ctx))
+    quiet = readonly.restricted(ctx)      # read-only family tier: only query the existing timetable, ⛔ no extracting and writing into the shared table
+    res = routine_query(params, ctx, routines=default_routines(), cache=None if quiet else school_cache.default_cache(), ask=runner_ask,
+                        day_status=day_status if readonly.allows(ctx, "school.day_status") else None,
+                        fetch_images=default_image_fetch, transcribe=default_transcribe,
+                        course=(lambda subj, when: CF.find_for(subj, when, ctx)) if readonly.allows(ctx, "calendar.course_find") else None)
+    if quiet and res.get("found") is False:
+        res["instruction"] = "课表里没查到这门课:照实说没查到,⛔ 不要编。"
+    return res

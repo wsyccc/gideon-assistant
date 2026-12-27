@@ -34,6 +34,7 @@ This work is the general half: remove **every** truncation point in the send pat
 - Pushes (`notifyfeishu.deliver`): if header (source expert / category / service / evidence) + captions + body do not fit, split by body (evidence over 1200 chars is merged into the end of the body and split with it);
   the first message (category card / text / image post; images only in the first) goes via the original route, and continuations follow **under each recipient's message** (DM, group thread and dedicated group alike); continuation cards use the generic layout
   (category layouts re-parse "label: content" and would drop a carried-over half-segment such as a dispatch-evidence tail), titled "〔续 k/m〕", falling back to text on explicit rejection.
+- With evidence merged into the body, when the first card's dispatch layout has 「卡在 / 要你做」 (stuck on / you need to do), the rest of the body stays as is and all lines after 「证据」 (Evidence) go into the evidence panel (every line starting with 「证据」 counts; `lark_cards._dispatch_rest`).
 - Per-part uuid = `key:partN` (push continuations use `key:body:partN`, ⛔ colliding with the connector's inner split uuids); ledger
   `<state dir>/feishu/long_parts/<key+content hash>.json` records per part: pending / sent message_id / formats rejected / formats with unknown outcome;
   a file lock is held from claiming a part until its result is recorded (⛔ two processes sending the same part):

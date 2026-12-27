@@ -7,7 +7,9 @@
 
 Requirements: every offer has detailed steps (apply / link or code / spend condition / time limit / reward posting / pitfalls) + end
 date + recorded time; gaps are filled from linked terms pages or web search with per-field sources, else "not found"; raw text, results
-and fill sources stay on the NAS (WeChat text scrubbed of member names before going to the cloud). Chain skips Qwen: Codex → Claude.
+and fill sources stay on the NAS. Analysis skips Qwen: Codex → Claude.
+
+> Steps 2–4 are now one graph, see `deals-extract-search.md`.
 
 ## Flow (server, cron `17,47 * * * *`)
 
@@ -24,7 +26,7 @@ and fill sources stay on the NAS (WeChat text scrubbed of member names before go
 2. **Extract** (model, `extract.make_agent`): at most `max_per_run` per round. Code numbers the materials: 〔1〕 OP, 〔2〕+ each reply
    (floor number, author, time, permalink). The prompt gets the catalog node list + existing entries in related nodes (same offer →
    `same_as` = its id, checked against the list, stored via `KB.put(offer_id=…)` — this is the multi-source dedup). Chain
-   `runner.REVIEW_CHAIN` (Codex `codex.default` → Claude `claude.default`), tools=none; each tier's answer goes through `extract.check`,
+   `runner.REVIEW_CHAIN` (Codex → agy → Claude), tools=none; each tier's answer goes through `extract.check`,
    rejection reasons are fed back to the same tier, then the next tier.
 3. **Code check** (`check`, per tier): keys complete; offers ≤ `MAX_OFFERS`; node in catalog; `same_as` in the list; dates are real; every
    filled field (incl. `steps.<key>`) cites an **existing** material number in `src`; amounts (with unit, `gate.money`) and dates
@@ -54,8 +56,8 @@ and fill sources stay on the NAS (WeChat text scrubbed of member names before go
 ## Privacy
 
 - Forum posts are public, author names kept; every prompt passes `scrub_for_cloud` before going to the cloud.
-- WeChat groups: raw text only in `deals_raw.body`; `meta.chat` stores member names already replaced by aliases (map in `meta.members`);
-  `chat_materials` uses only that (one message per passage, source `wechat:<group>:<msg id>`).
+- WeChat groups: raw text in `deals_raw.body`; `meta.chat` uses the **real group nicknames** (old alias blocks are not rewritten; wxid removed),
+  `chat_materials` uses only that (source `wechat:<group>:<msg id>`).
 
 ## Operations
 

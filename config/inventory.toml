@@ -73,9 +73,8 @@ note = "Check-in → services/android_checkin (server); other cron jobs are in c
 [[retired]]
 id = "gideon-rusty-20261021"
 host = "rusty"
-title = "Gideon retired from Rusty (no workload left there; the clone is kept, reinstall if needed)"
-labels = ["com.example.gideon.repo-autosync-rusty", "com.example.gideon.service-health-rusty",
-          "com.example.gideon.logship-rusty"]
+title = "Gideon retired from Rusty (no workload left there; the clone is kept, reinstall if needed). autosync reinstalled later for session archiving"
+labels = ["com.example.gideon.service-health-rusty"]
 retired_on = "2026-10-21"
 note = "Rollback: move the plists under ~/.local/state/launchd-retired/gideon-rusty-20261021/ back to ~/Library/LaunchAgents and bootstrap, or restore the three services.toml entries and run deploy apply."
 

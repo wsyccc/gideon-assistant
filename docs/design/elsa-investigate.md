@@ -3,6 +3,7 @@
 Goal: when the owner talks to Elsa inside a notification thread, she should locate the problem the way the dev main
 session would and file a backlog item for the dispatcher to fix, instead of answering "the cause is unclear".
 Code: `services/feishu_bot/elsainv.py`; `bot._elsa_investigate` intercepts the message on the Elsa branch before the model.
+Flow diagrams of each step: `elsa-investigate-flow.md` (graphs `elsa-investigate` / `elsa-file`).
 
 ## Flow
 
@@ -25,7 +26,10 @@ Code: `services/feishu_bot/elsainv.py`; `bot._elsa_investigate` intercepts the m
 - **Filing (`file_backlog`, via the executor with read-back)**: requires at least one verified quote from a source log
   to file or note; never writes if a new message arrived in the thread mid-investigation; `failed` retries with a new
   request id, a failed queueing is re-queued next time; an item from this thread that was done and broke again = a new
-  generation.
+  generation; the same matter already open only gets a note (`backlog-dedup.md`).
+  - **Filing needs the owner to say so clearly** (`authorizes_backlog`): anything conditional (「若确认…」 "if confirmed", 「是代码问题的话」 "if it's a
+    code problem", 「需要改就写」 "file it if it needs changing") or asking to see it first (「等我看过再写」 "file it after I've looked") never files
+    automatically; it only investigates or posts a button card. An ordering such as 「查根因然后写排期」 ("find the root cause, then file it") does file.
   - Needs a fix -> `backlog.add` (bug / P1 / auto; notes carry the `Elsa 通知话题 <root>` ("notification thread") marker, the owner's words,
     root cause, verified evidence) + `queue.add` to the dispatcher.
   - The model names the same issue (must be a code-supplied candidate: active, or same-service done within 14 days)

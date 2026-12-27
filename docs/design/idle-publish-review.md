@@ -21,9 +21,12 @@ Muse doesn't speak up again on its own, so Gideon has to **ask** whether review 
 - **Links need ITEM_ID**: the Meta AI app turns URLs in replies into "Log into Facebook" preview cards, leaving no URL in the text or UI tree (`LINK:` reads empty)
   -> both the publish instruction and the status query also ask for `ITEM_ID:` (the digits after `/marketplace/item/`; pure digits aren't turned into cards), and `check_listing` builds the link from it.
 - **Reading the result**: STATUS live and a link in the `LINK:` field -> `check_listing` verifies title / price / photo count -> done (listed card with link,
-  mismatches in yellow); STATUS rejected / without STATUS a whole-sentence "was / has been rejected" -> manual, card says "Facebook 审核没通过,Muse 说:…" (review failed, Muse says …).
+  mismatches in yellow); STATUS rejected / without STATUS a whole-sentence "was / has been rejected" -> pending fix (not auto-dispatched), Elsa says "Facebook 审核没通过,Muse 说:…" (review failed, Muse says …).
 - **Keep waiting**: ask failed / unknown / incomplete / unrecognized / Muse can't check (CANNOT) / unrecognized STATUS with a link -> ask again next round.
-  Never manual: if review passes later, a manual repost would duplicate the listing.
+  Never moved to pending fix: if review passes later, republishing would duplicate the listing.
+- Asked but no complete reply read (unfinished / can't tell which message / awaiting approval): record `status_text`; next
+  round `peek` that message first (no gap wait, no new question); still nothing / not found after `MAX_TRIES` looks ->
+  clear it and ask again after the gap.
 - While another item is in sent / await_link (waiting for its own publish reply), no question this round: interjecting would stop its peek from reading a late reply.
 - If Muse shows an approval sheet for a status question: Gideon never taps it (unknown intent) and tells the owner once with a card.
 - `REVIEW_MAX` reached without a link -> unknown red card "check Your listings", never resent; handed over on time even if the phone stays busy (timeout checked before probing the phone).

@@ -47,6 +47,13 @@ Matching (`_Index`, code):
 - Ordered by first occurrence, at most `INJECT_MAX` entries, `BLOCK_MAX` chars; table unreadable → no block (⛔ never break the analysis).
 The index is cached by the two files' mtimes (Elsa's process is long-lived).
 
+## Disambiguating by context
+
+- Ambiguous terms are written into the seed with all senses (e.g. `sb` = Scotiabank / Swagbucks; `enc` = ENC Mobile, not a tier-night count); injection carries the `HEAD` note on ambiguity:
+  pick one sense from group / country / surrounding text; if unsure, say unsure and mark 「存疑」 (doubtful), ⛔ never force a choice.
+- The unknown-term queue no longer stores the bare word: `jargon.snippet` takes ~140 chars around the term from the body only (⛔ no group names / speakers / source tags; links / mail addresses / long numbers / referral codes / code blocks removed,
+  `scrub_for_cloud` masking, ≤320 chars) and stores it with the pending entry; `jargon.resolve` sends it as the consult `context` and asks for the meaning in that context. `whole=True` questions (the whole sentence) store no snippet.
+
 Queueing unknown terms → scheduled resolve, Elsa jargon questions and the review flow: `deals-glossary-flow.md`.
 
 ## Build vs reuse

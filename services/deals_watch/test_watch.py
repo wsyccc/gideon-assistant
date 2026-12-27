@@ -1933,7 +1933,7 @@ def test_make_agent_unavailable_tier_skipped_and_all_fail_returns_none():
     no digest. Fails if unavailable tiers are retried, or total failure invents a result or raises."""
     runner = FakeRunner({"qwen": ["rate_limited"], "codex": ["timeout"], "claude": ["auth"]})
     data, info = W.make_agent(run_agent_fn=runner, log=lambda m: None, clock=lambda: 0.0)("p", lambda d: None)
-    assert data is None and [n for n, _ in runner.calls] == ["qwen", "codex", "claude"]
+    assert data is None and [n for n, _ in runner.calls] == ["qwen", "codex", "agy", "claude"]    # agy included
     assert "qwen: qwen:rate_limited" in info and "claude: claude:auth" in info
     runner = FakeRunner({"claude": ["failed"]})                              # failed: same tier only once more, no endless retries
     assert W.make_agent(run_agent_fn=runner, log=lambda m: None, clock=lambda: 0.0)("p", lambda d: None)[0] is None
@@ -1943,10 +1943,12 @@ def test_make_agent_unavailable_tier_skipped_and_all_fail_returns_none():
     assert [n for n, _ in runner.calls] == ["qwen", "codex"]
 
 
-def test_make_agent_time_budget_leaves_room_for_cloud_and_caps_round():
+def test_make_agent_time_budget_leaves_room_for_cloud_and_caps_round(monkeypatch):
     """Time: local so slow that only the cloud reserve is left for a topic -> skip local, go to Codex; round budget exhausted -> no tier
     called. Fails if local eats a topic's whole budget leaving cloud no chance, a timed-out round keeps calling models (cron's next round
-    is blocked by the lock), or a timeout exceeds the time left."""
+    is blocked by the lock), a timeout exceeds the time left, a pool-disabled claude still holds a reserve, or agy has none."""
+    from gideon.agents import poolclient as PC
+    monkeypatch.setattr(PC, "usable_names", lambda family, **kw: frozenset() if family == "claude" else None)   # steady state: the pool says the whole claude family is disabled
     clock = [0.0]
     slow = FakeRunner({"qwen": [dict(GOOD, how=[])], "codex": [GOOD]})
 
@@ -1956,7 +1958,7 @@ def test_make_agent_time_budget_leaves_room_for_cloud_and_caps_round():
     agent = W.make_agent(run_agent_fn=runner, log=lambda m: None, clock=lambda: clock[0])
     data, info = agent("p", lambda d: W.DG._fields_problem(d))
     assert data == GOOD and [n for n, _ in slow.calls] == ["qwen", "codex"] and "qwen: only" in info
-    later = W.DIGEST_RESERVE_S["codex"] + W.DIGEST_RESERVE_S["claude"]
+    later = W.DIGEST_RESERVE_S["codex"] + W.DIGEST_RESERVE_S["agy"]
     assert slow.calls[0][1].timeout_sec == min(W.DIGEST_ATTEMPT_S["qwen"], W.DIGEST_POST_S - later)
     clock[0] = W.DIGEST_ROUND_S + 1
     n = len(slow.calls)
@@ -1969,7 +1971,7 @@ def test_make_agent_claude_skipped_when_prompt_too_big_for_one_arg(monkeypatch):
     monkeypatch.setattr(W, "DIGEST_PROMPT_MAX_BYTES", 10)
     runner = FakeRunner({"qwen": ["unavailable"], "codex": ["auth"]})
     data, info = W.make_agent(run_agent_fn=runner, log=lambda m: None, clock=lambda: 0.0)("很长的提示词" * 5, lambda d: None)
-    assert data is None and [n for n, _ in runner.calls] == ["qwen", "codex"] and "command-line single-argument limit" in info
+    assert data is None and [n for n, _ in runner.calls] == ["qwen", "codex", "agy"] and "command-line single-argument limit" in info
 
 
 def test_make_agent_trims_extra_unsure_instead_of_recalling_model():
@@ -1980,9 +1982,20 @@ def test_make_agent_trims_extra_unsure_instead_of_recalling_model():
     assert data["unsure"] == ["a", "b", "c"] and len(runner.calls) == 1 and info.startswith("qwen ")
 
 
+def test_make_agent_reserves_only_the_next_two_tiers_inside_the_claude_first_window(monkeypatch):
+    """In the claude-first window the chain has 4 tiers (qwen → codex → claude → agy): local reserves time only for the next two, the last (agy) is just a backup. Red if: local
+    reserves for all three after it, leaving itself only 330 s of a topic's 12 minutes and pushing more posts to the cloud."""
+    from gideon.agents import enginepref as EP, runner as AR
+    monkeypatch.setattr(AR, "_wall", lambda: EP.claude_first_until() - 3600)
+    runner = FakeRunner({"qwen": [GOOD]})
+    data, _ = W.make_agent(run_agent_fn=runner, log=lambda m: None, clock=lambda: 0.0)("p", lambda d: None)
+    later = W.DIGEST_RESERVE_S["codex"] + W.DIGEST_RESERVE_S["claude"]
+    assert data == GOOD and runner.calls[0][1].timeout_sec == min(W.DIGEST_ATTEMPT_S["qwen"], W.DIGEST_POST_S - later) == 420
+
+
 def test_make_agent_claude_failed_output_retried_same_tier_with_shape_note():
     """The Claude tier records failed when it exits normally without valid JSON; fails if the last tier gives up on the topic - it must retry once with the format requirement."""
     runner = FakeRunner({"qwen": ["unavailable"], "codex": ["rate_limited"], "claude": ["failed", GOOD]})
     data, info = W.make_agent(run_agent_fn=runner, log=lambda m: None, clock=lambda: 0.0)("p", lambda d: None)
-    assert data == GOOD and [n for n, _ in runner.calls] == ["qwen", "codex", "claude", "claude"]
-    assert "要一个 JSON 对象" in runner.calls[3][1].prompt and info.startswith("claude ")
+    assert data == GOOD and [n for n, _ in runner.calls] == ["qwen", "codex", "agy", "claude", "claude"]
+    assert "要一个 JSON 对象" in runner.calls[4][1].prompt and info.startswith("claude ")

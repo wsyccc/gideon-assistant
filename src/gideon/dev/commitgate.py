@@ -10,11 +10,9 @@
 - Feature-card gate (`docs/features/`):
   · Docs matched per card: changing (non-test) code under a card's paths requires changing that card or one of the
     design docs it points to in the same commit; behavior unchanged (pure bug fix, refactor) -> `Docs-Sync: n/a — <reason>`.
-  · Receipt gate: cards matched by the changed code must have a "read the current version" receipt
-    (`.rules-gate/<session>.json`). The session comes from GIDEON_SESSION / CLAUDE_CODE_SESSION_ID /
-    ANTIGRAVITY_CONVERSATION_ID (`agyproc.session_from_env`); none (a human committing in a terminal) -> any session's
-    receipt counts. Cards changed in this commit count as read. Works even with CLI hooks disabled; fix with
-    `bin/gideon-dev context --files <files…>`.
+  · Receipt hint (formerly a gate, now only a hint: reading receipts are enforced only at write time by the rules write gate): cards matched by the changed code
+    without a "read the current version" receipt (`.rules-gate/<session>.json`) -> one hint line, not blocked. The session comes from GIDEON_SESSION /
+    CLAUDE_CODE_SESSION_ID / ANTIGRAVITY_CONVERSATION_ID (`agyproc.session_from_env`); none -> any session's receipt counts.
 - Commit-hygiene gate (aligned with a sibling harness's commit-mine / indexclaims): a staged path whose latest claim
   comes from another session (`claims.py`: hooks record claims before writing, post-commit clears them) -> rejected with
   the `git restore --staged` path. Humans committing in a terminal aren't checked; no escape hatch — someone else's
@@ -43,6 +41,9 @@
   connector files -> the design must have an "off-the-shelf evaluation" section (candidates / maintenance / license /
   security + one of three conclusions with a reason) and the four expert-principles sections; old docs aren't
   retroactively checked. Escape hatch `Design-Eval: n/a — reason`.
+- LangGraph gate (hint at first, blocking now; `flowcheck.py`, rule code.langgraph-for-flows): a new / heavily changed multi-step flow not going through
+  `gideon.adapters.flowgraph` -> blocked, logged to `<git-common-dir>/gideon/flowcheck.jsonl`; small fixes write `Flowgraph: 待迁移 bl-…` (pending migration),
+  false positives `Flowgraph: n/a — reason` (false-positive rate and replay: `bin/gideon-dev graph flowcheck`).
 Escape-hatch reasons need at least 6 chars; uses are logged to `.git/gideon-gate-waivers.log`. Merge commits aren't checked.
 """
 from __future__ import annotations
@@ -58,7 +59,7 @@ from pathlib import Path
 from . import claims as CL
 
 CODE_RE = re.compile(r"^(src/.+\.py|services/.+\.py|bin/[^/]+|githooks/[^/]+)$")
-TEST_RE = re.compile(r"^(tests/.+\.py|services/.+/test_[^/]+\.py)$")
+TEST_RE = re.compile(r"^(tests/.+\.py|services/(?:.+/)?test_[^/]+\.py)$")   # includes test files at the top of services/
 DOC_RE = re.compile(r"^(docs/(dev|design|reference)/.+\.md|services/[^/]+/README\.md)$")
 SURFACE_FILES = ("src/gideon/cli.py", "src/gideon/dev/cli.py", "config/capabilities.toml",
                  "config/experts.toml", "config/services.toml")
@@ -91,7 +92,7 @@ def trailer(msg: str, key: str) -> str:
 def judge(changes: list[tuple[str, str]], msg: str, cards: list | None = None) -> Verdict:
     code = [p for st, p in changes if st in "AM" and CODE_RE.match(p) and not TEST_RE.match(p)]
     added_code = [p for st, p in changes if st == "A" and CODE_RE.match(p) and not TEST_RE.match(p)]
-    tests = [p for st, p in changes if TEST_RE.match(p)]
+    tests = [p for st, p in changes if st != "D" and TEST_RE.match(p)]      # deleting a test doesn't count as bringing tests
     docs = [p for st, p in changes if DOC_RE.match(p)]
     surface = added_code + [p for st, p in changes if p in SURFACE_FILES]
     problems, waivers = [], []
@@ -144,8 +145,8 @@ def new_agent_use_files(root: Path, changes: list[tuple[str, str]]) -> list[str]
     for st, p in changes:
         if st not in "AM" or not p.endswith(".py") or TEST_RE.match(p):
             continue
-        if not any(p.startswith(d + "/") for d in AU.RUNTIME_ROOTS):
-            continue
+        if not any(p.startswith(d + "/") for d in AU.RUNTIME_ROOTS) or p in AU.DEFINITION_FILES:
+            continue                     # the unified entry's own definition files (runner / structured …) are not call sites
         staged_text = _git_show(root, f":{p}")
         if staged_text is None or not AU.call_sites_in_text(staged_text):
             continue
@@ -438,6 +439,28 @@ def current_session() -> str:
     return session_from_env(os.environ)
 
 
+def flow_verdict(root: Path, changes: list[tuple[str, str]], msg: str):
+    """LangGraph gate (`flowcheck.py`) → `flowcheck.Verdict` or None. If the gate itself fails (git subprocess etc., other than
+    broken source) only warn, don't block: a bug in the criteria must not stall every session's commits (file_hints already leaves broken source to other gates)."""
+    try:
+        from . import flowcheck as FC
+        return FC.verdict(root, changes, msg)
+    except Exception as e:
+        print(f"⚠ LangGraph gate check failed (not blocking this time): {type(e).__name__}: {e}", flush=True)
+        return None
+
+
+def flow_record(root: Path, fv, session: str) -> None:
+    """Log for the LangGraph gate (false-positive rate): only when every other gate passed; a commit rejected elsewhere never landed, logging it would be false."""
+    if fv is None or not fv.found:
+        return
+    try:
+        from . import flowcheck as FC
+        FC.record(root, fv.found, session, fv.waiver, fv.kept)
+    except Exception as e:
+        print(f"⚠ LangGraph gate logging failed (commit unaffected): {type(e).__name__}: {e}", flush=True)
+
+
 def check(root: Path, msg_file: Path) -> int:
     git_dir = Path(subprocess.run(["git", "-C", str(root), "rev-parse", "--git-dir"], capture_output=True,
                                   text=True, check=True).stdout.strip())
@@ -491,11 +514,11 @@ def check(root: Path, msg_file: Path) -> int:
         v.waivers.append(kn_waiver)
     sid = current_session()
     missing = unread_cards(root, changes, cards, sid)
-    if missing:
-        v.ok = False
+    if missing:                                  # hint only, not blocking: reading receipts are checked only before writing (rules write gate)
         files = " ".join(_code_changes(changes)[:8])
-        v.problems.append(f"feature cards matched by the changed code not read (or changed after reading): {', '.join(missing)}"
-                          f"\n    → bin/gideon-dev context {'--session ' + sid + ' ' if sid else ''}--files {files}")
+        print(f"💡 hint: this session has no receipt for the current version of feature cards matched by the changed code: {', '.join(missing)}"
+              f" (the rules write gate is what decides; not blocking here. To read them → bin/gideon-dev context "
+              f"{'--session ' + sid + ' ' if sid else ''}--files {files})", flush=True)
     theirs = CL.foreign(root, sid, [p for _, p in changes])
     proxied: list = []
     if theirs:                                   # main-session proxy commit of leftover paths whose owner session has ended
@@ -509,6 +532,16 @@ def check(root: Path, msg_file: Path) -> int:
                           f"\n    -> commit only your own: git restore --staged {mine} (the change stays in the worktree for its owner);"
                           "\n      never git add -A / commit -a / git stash. For a clean tree use dispatch's separate worktree;"
                           "\n      if that session is gone and the change really must be taken -> stop and report; the owner commits it in a terminal (terminal commits aren't checked)")
+    # all blocking criteria must be settled before "proxy commit" writes trailers / logs: a blocked commit leaves no commit-proxy record
+    others_ok = v.ok
+    fv = flow_verdict(root, changes, msg)
+    if fv is not None and fv.problems:
+        v.ok = False
+        v.problems += fv.problems
+    if fv is not None and fv.waiver and not fv.kept:
+        v.waivers.append(f"Flowgraph: {fv.waiver}")
+    if others_ok:
+        flow_record(root, fv, sid)
     if proxied and v.ok:
         from . import mainsession as MS
         with msg_file.open("a", encoding="utf-8") as fh:

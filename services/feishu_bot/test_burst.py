@@ -129,9 +129,9 @@ def test_writing_is_medium_even_when_repeat(t):
     assert thinking.decide(t, escalate_why="repeat")[0] == "medium"
 
 
-def test_pushback_still_xhigh_and_instant_off():
+def test_pushback_still_xhigh_and_instant_medium():
     assert thinking.decide("你搞错了,改成明天", escalate_why="pushback")[0] == "xhigh"
-    assert thinking.decide("现在几点")[0] is None
+    assert thinking.decide("现在几点")[0] == "medium"      # instant queries keep thinking on too
 
 
 # ---- Confirm / cancel words are not buffered ----
@@ -290,7 +290,8 @@ def test_listener_card_callback_and_replay_go_through_burst():
     # The callback closure cannot run alone: pin "cards claimed via claim_card", "replay via burst.add (never pool.submit(work) directly)", "done per batch in finally"; deleting any -> red
     import inspect
     src = inspect.getsource(L.run_bot)
-    assert "claim_card(act, burst, lambda: B.handle_card_action(" in src and "pool.submit)" in src
+    assert "claim_card(act, burst, lambda: B.handle_card_action(" in src and "lambda j: submit_job(j, lanes))" in src
+    assert "mq.pool.submit_job(job, lanes, exclusive=exclusive)\n        else:\n            pool.submit(job)" in src   # both modes go into the pool
     assert "replay_orphans(bot_id, fs, lambda ev: enqueue(ev, replay=True))" in src and "enqueue(e)" in src
     assert "burst.add(burst_key(e), e, solo=replay or bool(e.get(\"judge_live\")) or solo_word(e), pre=mark)" in src
     assert "finally:\n                burst.done(key, merged)" in src

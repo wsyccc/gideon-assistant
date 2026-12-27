@@ -13,6 +13,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from .. import devharnesscut
 from . import swscan as SW
 from .logship import state_root
 
@@ -54,6 +55,7 @@ def scan_host(m: dict, run=sh_run, local_scan=None, fixer=None, global_runner=No
                                                                        **({"fetch": fetch} if fetch else {}))}
         if m.get("local"):
             rep = (local_scan or (lambda: SW.scan(Path.home(), get=SW.live_get())))()
+            annotate_local_apt(m["id"], rep)   # server's own apt security packages also get "who upgrades" (same as the ubuntu4 list)
             if m.get("autofix"):
                 rep["fix"] = fixer(m["id"], rep) if fixer else _default_fix(m["id"], rep)
             if global_runner or local_scan is None:   # fake scan injected without a global_runner = a test: do not run the real one (network / subprocesses)
@@ -147,7 +149,8 @@ def severe_findings(host: str, rep: dict) -> list[dict]:
         for f in e.get("findings", []):
             if f["severity"] in SEVERE and f"{host}|{e['path']}|{f['id']}|{f['package']}|{f['version']}" not in done:
                 out.append({"key": f"{host}|{e['path']}|{f['id']}|{f['package']}|{f['version']}", "host": host,
-                            "where": e["path"], "owner": e["owner"], "severity": f["severity"],
+                            "where": e["path"], "owner": e["owner"], "severity": f["severity"], "kind": "pip",
+                            "pkg": f["package"], "ver": f["version"], "fixed": f.get("fixed", ""),
                             "pkg_key": (host, f["package"], f["version"]), "pkg_label": f"{f['package']}=={f['version']}",
                             "text": f"{f['id']} {f['package']}=={f['version']}({e['owner']}) → {f['action']}",
                             "cmd": _upgrade_cmd(f, e["path"])})
@@ -158,40 +161,177 @@ def severe_findings(host: str, rep: dict) -> list[dict]:
                 steps = f.get("steps", "")
                 out.append({"steps": steps, "key": f"{host}|{c['kind']}|{c['where']}|{f['id']}|{f['package']}|{f['version']}",
                             "host": host, "where": c["where"], "owner": c.get("owner", "personal"), "severity": f["severity"],
+                            "kind": c["kind"], "pkg": f["package"], "ver": f["version"], "fixed": f.get("fixed", ""),
+                            **{k: f[k] for k in ("who", "why", "uu") if f.get(k)},
                             "pkg_key": (host, c["kind"], f["package"], f["version"]), "pkg_label": f"{c['kind']}:{f['package']}=={f['version']}",
                             "text": f"{f['id']} {c['kind']}:{f['package']}=={f['version']} → {f['action']}", "cmd": cmd})
     return out
 
 
-def alert_text(items: list[dict], machines: dict, total: int | None = None) -> tuple[str, str]:
-    """Merge by (host, package, version): a package hit in many envs takes one line stating env and advisory counts;
-    first 8 packages + totals. total = all current high-severity findings (incl. already pushed), so the title reads
-    "N new / M total" (avoids flooding, e.g. a first mac round with ~1000 findings).
-    Title and lines are read by the owner on the phone: Chinese by design."""
-    groups: dict[tuple, dict] = {}
+def annotate_local_apt(host: str, rep: dict) -> None:
+    """unattended state `_uu` from server's local scan (swscan_sw) → write who / steps / uu onto apt high-severity findings (same criteria as the ubuntu4 list)."""
+    from . import swscan_remote as RM
+    for c in rep.get("software", []):
+        uu = c.pop("_uu", None)
+        if c.get("kind") == "apt" and uu is not None:
+            RM.annotate_apt(host, c, uu)
+
+
+AUTO = "自动升"      # state values below appear in the owner push: Chinese by design
+WAIT_GRACE = 3 * 3600        # when "last trigger" can't be read: still there this long past the recorded next auto update = one round passed
+WAIT_NO_TIMER = 26 * 3600    # even "next" unreadable: assume daily; still there 26h after first seen = one round passed
+
+
+def _iv_days(uu: dict) -> int:
+    """APT::Periodic::Unattended-Upgrade interval (days): "1" / "always" / unreadable = 1. The timer fires daily; unattended installs nothing until the interval is up."""
+    iv = str(uu.get("interval") or "1")
+    return int(iv) if iv.isdigit() and int(iv) > 1 else 1
+
+
+def hold_for_unattended(cur: dict, prev: dict, now: float, stale: set = frozenset(),
+                        alerted: set = frozenset()) -> tuple[dict, set]:
+    """apt security packages unattended-upgrades will install (who=自动升) are not pushed as high severity when first seen, marked 等系统自动更新;
+    still there after one round (timer last fired after first seen + (interval-1) days, or past the recorded next time + (interval-1) days + WAIT_GRACE)
+    → becomes 要 Alex with the reason from the log. Returns (new wait state {key: {host, first, next, escalated?, why?}}, keys still waiting this round).
+    Writes state / wait_until or who / why / reason / steps onto findings in place. Keys no longer present are dropped (installed / version changed).
+    stale = hosts whose scan failed / apt list unread this round (old or no result): their wait records stay and keep waiting,
+    ⛔ escalating on old data. Already escalated / pushed (alerted) ⛔ go back to waiting (the text would contradict the earlier alert)."""
+    from .swscan_remote import when
+    state = {k: w for k, w in prev.items() if w.get("host") in stale}
+    waiting = set()
+    for k, f in cur.items():
+        w0 = prev.get(k)
+        if f.get("who") != AUTO and not w0:
+            continue
+        uu = f.get("uu") or {}
+        w = dict(w0 or {"host": f["host"], "first": now, "next": uu.get("next")})
+        w.setdefault("host", f["host"])
+        extra = (_iv_days(uu) - 1) * 86400
+        lt, la = uu.get("last_trigger"), uu.get("last_at")
+        # a round passed = a result line appeared in the log after first seen (unattended really finished; timer fired but still running / interval not up don't count);
+        # fall back to the timer's last trigger only when the log time is unreadable
+        ran = bool(la and la > w["first"]) if "last_at" in uu else bool(lt and lt > w["first"] + extra)
+        due = (w["next"] + extra + WAIT_GRACE) if w.get("next") else (w["first"] + extra + WAIT_NO_TIMER)
+        if w.get("escalated") or k in alerted or (f["host"] not in stale and (ran or now >= due)):
+            if not w.get("why"):
+                w["why"] = (f"系统自动更新 {when(la or lt)} 跑过了还没装上" if ran
+                            else "上次已提醒你手动装,还没装上" if f["host"] in stale or now < due
+                            else f"到了该自动更新的时间({when(w['next'] + extra)})还没装上" if w.get("next")
+                            else "等了一天还没自动装上")
+            w["escalated"] = True
+            if f.get("who") == AUTO:   # already rewritten when an old result is reused: don't change again
+                f["who"], f["reason"], f["why"] = "要 Alex", uu.get("reason", ""), w["why"]
+                f["steps"] = f"{w['why']};在 {f['host']} 上跑:sudo apt-get install --only-upgrade {shlex.quote(_pkg(f))}"
+        elif f.get("who") == AUTO:
+            waiting.add(k)
+            f["state"], f["wait_until"] = "等系统自动更新", (w["next"] + extra) if w.get("next") else None
+        state[k] = w
+    return state, waiting
+
+
+def _pkg(i: dict) -> str:
+    """Package name; findings written by old versions into fleet.json have no pkg / kind, take it from pkg_label (`kind:pkg==ver` or `pkg==ver`)."""
+    return i.get("pkg") or i.get("pkg_label", "?").split(":", 1)[-1].split("==", 1)[0]
+
+
+def _apt_sec(i: dict) -> bool:
+    """apt "pending security update" (APT-SECURITY-*): only these get apt-get --only-upgrade; static advisories / OSV hits on dpkg components keep their action."""
+    return i.get("kind") == "apt" and "|APT-SECURITY-" in i.get("key", "")
+
+
+def _plainline(x: str) -> str:
+    return x.replace("`", "")
+
+
+def _label(i: dict) -> str:
+    if _apt_sec(i):
+        return f"{i['pkg']} {i['ver']}→{i['fixed']}" if i.get("fixed") else f"{i['pkg']} {i['ver']}"
+    if i.get("kind") == "pip":
+        return f"{i['pkg'].replace('_', '-')}=={i['ver']}"   # PEP 503: underscore = hyphen; underscored names would be treated as jargon by the plain-language gate
+    return f"{i['pkg']} {i['ver']}" if i.get("pkg") else i["pkg_label"]
+
+
+def alert_text(items: list[dict], machines: dict, total: int | None = None, waiting: list[dict] = ()) -> tuple[str, str]:
+    """Title + body pushed to Alex (written per host, so it's clear which machine). Chinese by design.
+    The body is written directly in the three parts the plain-language gate (plainout.problem) accepts: 结论 / 发生了什么 (per host: package current→fixed, first 5 + total) /
+    要你做什么 (one copyable command line per host; apt merged per host) + one detail line (advisory ids, commands with paths, reasons from the auto-update log)
+    -- if it passes it is sent verbatim, ⛔ rewritten into "on the server" / "nothing for you to do". Same (host, package, version) across envs / advisories is merged.
+    waiting = packages waiting for the system auto update (not pushed as high; one mention with host and next time). total = all high-severity findings currently needing a human."""
+    from .swscan_remote import when
+    hosts: dict[str, dict] = {}
     for i in items:
-        g = groups.setdefault(i["pkg_key"], {"items": [], "envs": set(), "sev": "high", "cmd": i["cmd"], "host": i["host"], "steps": i.get("steps", "")})
+        h = hosts.setdefault(i["host"], {"groups": {}, "crit": False})
+        g = h["groups"].setdefault(tuple(i["pkg_key"]), {"items": [], "envs": set(), "sev": "high"})   # read back from fleet.json it is a list
         g["items"].append(i)
         g["envs"].add(i["where"])
         if i["severity"] == "critical":
-            g["sev"] = "critical"
-    ordered = sorted(groups.values(), key=lambda g: (g["sev"] != "critical", -len(g["envs"])))
-    crit = any(g["sev"] == "critical" for g in ordered)
+            g["sev"] = h["crit"] = "critical"
+    order = sorted(hosts, key=lambda x: (not hosts[x]["crit"], -len(hosts[x]["groups"]), x))
+    npkg = sum(len(h["groups"]) for h in hosts.values())
+    crit = any(h["crit"] for h in hosts.values())
+    per = " · ".join(f"{x} {len(hosts[x]['groups'])} 个" for x in order)
     tot = f"(共 {total} 条)" if total and total != len(items) else ""
-    title = f"{'🚨' if crit else '⚠️'} 软件漏洞:新增 {len(items)} 条高危 / {len(ordered)} 个包{tot}(swscan)"
-    lines = []
-    for g in ordered[:8]:
-        first = g["items"][0]
-        ids = sorted({i["text"].split(" ", 1)[0] for i in g["items"]})
-        lines.append(f"[{g['host']}] {first['pkg_label']} {g['sev']} {len(ids)} 条公告 · {len(g['envs'])} 个环境({ids[0]}{'…' if len(ids) > 1 else ''})")
-        if g["steps"]:   # report-only hosts (inventory): human-readable upgrade steps instead of an ssh command
-            lines.append("  升级步骤:" + g["steps"])
-        elif g["cmd"] and len(g["envs"]) == 1:
-            m = machines.get(g["host"], {})
-            lines.append("  " + (g["cmd"] if m.get("local") else " ".join(shlex.quote(x) for x in m.get("ssh", [])) + " " + shlex.quote(g["cmd"])))
-    if len(ordered) > 8:
-        lines.append(f"…另 {len(ordered) - 8} 个包见 fleet.json")
-    return title, "\n".join(lines)
+    title = f"{'🚨' if crit else '⚠️'} 软件漏洞:新增 {len(items)} 条高危 / {npkg} 个包({per}){tot}(swscan)"
+    what, todo, detail = [], [], []
+    for x in order:
+        gs = sorted(hosts[x]["groups"].values(), key=lambda g: (g["sev"] != "critical", -len(g["envs"])))
+        labels = []
+        for g in gs:
+            i, ids = g["items"][0], sorted({j["text"].split(" ", 1)[0] for j in g["items"]})
+            labels.append(_label(i) + (" 严重" if g["sev"] == "critical" else "")
+                          + (f"({len(ids)} 条公告 · {len(g['envs'])} 个环境)" if len(g["envs"]) > 1 or len(ids) > 1 else ""))
+            if not _apt_sec(i):
+                detail.append(f"{x} {_pkg(i)}:{', '.join(ids[:3])}{'…' if len(ids) > 3 else ''}")
+        whys = sorted({g["items"][0].get("why", "") for g in gs if _apt_sec(g["items"][0])} - {""})
+        auto_why = [w for w in whys if "自动更新" in w or "自动装上" in w]
+        what.append(f"{x}:{'、'.join(labels[:5])}" + (f" 等共 {len(labels)} 个" if len(labels) > 5 else "")
+                    + (f";{auto_why[0]}" if auto_why else ";系统自动更新不会装它们(原因见细节)" if whys else ""))
+        for w in whys:
+            if w not in auto_why:
+                detail.append(f"{x} 不会自动装:{w}")
+            elif w != auto_why[0]:
+                detail.append(f"{x} 另有包:{w}")
+        for r in sorted({g["items"][0].get("reason", "") for g in gs} - {""}):
+            detail.append(f"{x} 自动更新日志:{r}")
+        apt = sorted({_pkg(g["items"][0]) for g in gs if _apt_sec(g["items"][0])})
+        if apt:
+            todo.append(f"在 {x} 上跑:sudo apt-get install --only-upgrade {' '.join(shlex.quote(p) for p in apt)}")
+        cmds, names, steps = [], [], []
+        for g in gs:
+            i = g["items"][0]
+            if _apt_sec(i):
+                continue
+            if i.get("steps"):
+                steps.append(f"在 {x} 上升级 {_pkg(i)}:{_plainline(i['steps']).replace('<包>', _pkg(i))}")
+            else:
+                names.append(_pkg(i).replace("_", "-") + ("(恶意版本,卸载)" if "uninstall" in i.get("cmd", "") else ""))
+                m = machines.get(x, {})
+                for j in g["items"]:
+                    if j["cmd"]:
+                        cmds.append(j["cmd"] if m.get("local") else " ".join(shlex.quote(a) for a in m.get("ssh", [])) + " " + shlex.quote(j["cmd"]))
+        if steps:
+            todo.append(";".join(steps[:3]) + (f" 等共 {len(steps)} 项" if len(steps) > 3 else ""))
+        if names:
+            todo.append(f"在 {x} 上处理 {'、'.join(names[:5])}" + (f" 等共 {len(names)} 个" if len(names) > 5 else "")
+                        + ("(整行命令在细节里)" if cmds else ""))
+            cmds = list(dict.fromkeys(cmds))
+            detail += cmds[:6] + ([f"…另 {len(cmds) - 6} 条命令"] if len(cmds) > 6 else [])
+    if waiting:
+        wh: dict[str, list] = {}
+        for f in waiting:
+            wh.setdefault(f["host"], []).append(f)
+        what.append("另有 " + ";".join(f"{x} {len({_pkg(f) for f in fs})} 个包等系统自动更新(下次约 {when(fs[0].get('wait_until'))})"
+                                         for x, fs in sorted(wh.items())) + ",这些不用你管,没装上会再提醒")
+    head = "、".join(f"{x} {len(hosts[x]['groups'])} 个" for x in order) + f"软件包有{'严重' if crit else '高危'}漏洞,要你手动升级"
+    if len(head) > 80:
+        head = f"{len(order)} 台机器共 {npkg} 个软件包有{'严重' if crit else '高危'}漏洞,要你手动升级"
+    todo = todo or [f"在 {x} 上升级上面这些包" for x in order]
+    det = "细节:" + ";".join(detail) if detail else ""
+    if 1 + len(what) + len(todo) + bool(det) <= 8:   # plain-language gate allows ≤ 8 lines: one line per host if it fits, else join each part into one line
+        body = [f"结论:{head}", "发生了什么:" + "\n".join(what), "要你做什么:" + "\n".join(todo)]
+    else:
+        body = [f"结论:{head}", "发生了什么:" + ";".join(what), "要你做什么:" + ";".join(todo)]
+    return title, "\n".join(body + ([det] if det else []))
 
 
 def run_fleet(cfg: dict | None = None, *, run=sh_run, local_scan=None, fixer=None, global_runner=None, push=None, path: Path | None = None,
@@ -219,14 +359,17 @@ def _run_fleet_locked(cfg, path: Path, run, local_scan, fixer, global_runner, pu
     for hid, m in machines.items():
         r = scan_host(m, run, local_scan, fixer, global_runner, remote_run, fetch, cfg)
         if r["ok"]:
-            rep = r["report"]
+            rep = SW.drop_company(r["report"], cfg, now=now)   # dormant: no company repos / services (the remote clone may not know it is dormant, so server filters again)
             hosts[hid] = {"ok": True, "ts": now, "error": "", "bad_sources": rep.get("bad_sources", []),
                           "findings": severe_findings(hid, rep), "envs": len(rep.get("envs", [])),
                           "software": len(rep.get("software", [])), "fix": rep.get("fix", []),
                           "global": rep.get("global", {"plan": [], "results": [], "asked": []}),
                           "brew": sorted(f"{c['name']} {c['version']}" for c in rep.get("software", []) if c.get("kind") == "brew")}
         else:  # on failure keep the last good result (ts = last success); never read as "no vulnerabilities"
-            old = prev.get("hosts", {}).get(hid, {})
+            old = dict(prev.get("hosts", {}).get(hid, {}))
+            if devharnesscut.is_dormant(cfg, now=now):   # when reusing the last good result, drop old company high-severity items too (else an undelivered company alert is re-pushed)
+                from .swscan import COMPANY_OWNERS
+                old["findings"] = [f for f in old.get("findings", []) if f.get("owner") not in COMPANY_OWNERS]
             hosts[hid] = {"ts": 0, "findings": [], "envs": 0, "software": 0, "bad_sources": [], **old,
                           "ok": False, "error": r["error"], "optional": bool(m.get("optional"))}
         hosts[hid]["sync"] = r.get("sync")
@@ -249,10 +392,14 @@ def _run_fleet_locked(cfg, path: Path, run, local_scan, fixer, global_runner, pu
         seen.update({r["rid"]: now for r in gl["results"] if r.get("rid")})
     alerted = set(prev.get("alerted", []))
     cur = {f["key"]: f for h in hosts.values() for f in h["findings"]}
-    new_items = sorted((f for k, f in cur.items() if k not in alerted), key=lambda f: f["severity"] != "critical")
+    # apt security packages unattended will install wait one round first (not pushed as high); only still-present ones are pushed for a human
+    stale = {hid for hid, h in hosts.items() if not h["ok"] or any(b.startswith("apt(") for b in h.get("bad_sources", []))}
+    apt_wait, waiting = hold_for_unattended(cur, prev.get("apt_wait", {}), now, stale, alerted)
+    act = {k: f for k, f in cur.items() if k not in waiting}
+    new_items = sorted((f for k, f in act.items() if k not in alerted), key=lambda f: f["severity"] != "critical")
     pushed = ""
     if new_items:
-        title, body = alert_text(new_items, machines, len(cur))
+        title, body = alert_text(new_items, machines, len(act), [cur[k] for k in sorted(waiting)])
         if push is None:
             from .. import notifyclient
             push = notifyclient.push
@@ -281,14 +428,15 @@ def _run_fleet_locked(cfg, path: Path, run, local_scan, fixer, global_runner, pu
         push = notifyclient.push
     gl_pushed = GL.push_global(hosts, push, gl_state, now)   # stages 6/8: global-software results + pending notices, one push per host; notified / failed state kept in fleet.json
     health, health_pushed = health_alerts(machines, hosts, prev.get("health", {}), now, push)
-    rep = {"ts": now, "hosts": hosts, "global_pushed": gl_pushed, "global_state": gl_state, "global_seen": seen, "health": health, "health_pushed": health_pushed, "alerted": sorted(alerted), "pushed": pushed, "fix_pushed": fix_pushed, "new": len(new_items)}
+    rep = {"ts": now, "hosts": hosts, "global_pushed": gl_pushed, "global_state": gl_state, "global_seen": seen, "health": health, "health_pushed": health_pushed, "alerted": sorted(alerted), "pushed": pushed, "fix_pushed": fix_pushed, "new": len(new_items),
+           "apt_wait": apt_wait, "waiting": len(waiting)}
     if handoff is not None:   # stage 5: successful upgrades go to the dev-harness handoff entry + a heartbeat each round; a crash there does not sink the summary
         try:
             rep["handoff"] = handoff(ho_hosts, cfg, now)
         except Exception as e:
             rep["handoff"] = {"error": f"{type(e).__name__}: {e}"[:200]}
-    if handoff is not None and "error" not in (rep.get("handoff") or {}):
-        seen_ho.update(fresh_ho)
+    if handoff is not None and "error" not in (rep.get("handoff") or {}) and not (rep.get("handoff") or {}).get("retired"):
+        seen_ho.update(fresh_ho)   # ones skipped as dormant / retired are not recorded as handed off: dormancy is reversible, they must be submitted when dev-harness wakes
     rep["global_seen_handoff"] = seen_ho
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
@@ -359,6 +507,10 @@ def summarize(rep: dict) -> str:
             lines.append(f"{hid}: ❌ {h['error']}" + (" (optional, not a failure)" if h.get("optional") else ""))
         if h.get("sync"):
             lines.append(f"  clone sync: {'ok' if h['sync']['ok'] else '❌'} {h['sync']['detail']}")
+        wt = [f for f in h.get("findings", []) if f.get("state") == "等系统自动更新"] if h["ok"] else []
+        if wt:
+            from .swscan_remote import when
+            lines.append(f"  {len(wt)} packages waiting for the system auto update (next about {when(wt[0].get('wait_until'))}): " + ", ".join(sorted(_pkg(f) for f in wt)))
         if h["ok"] and h.get("brew"):
             lines.append(f"  brew ({len(h['brew'])}): " + ", ".join(h["brew"]))
         gl = (h.get("global") or {}) if h["ok"] else {}
@@ -373,10 +525,12 @@ def summarize(rep: dict) -> str:
     ho = rep.get("handoff")
     if ho:
         lines.append(f"dev-harness handoff: {ho['error']}" if "error" in ho else
+                     f"dev-harness handoff: skipped (dev-harness dormant / retired: {ho.get('why', '')}), {ho.get('upgraded', 0)} upgrades this round not handed off, {ho.get('pending_left', 0)} pending ones parked, not re-reported"
+                     + (f"; new pm2 / node: {', '.join(ho['owned'])}" if ho.get("owned") else "") if ho.get("retired") else
                      f"dev-harness handoff: sent {ho['sent']}, done {len(ho['done'])} retry {len(ho['retry'])} invalid {len(ho['invalid'])} "
                      f"broken entry {len(ho['broken'])}; heartbeat {ho['heartbeat'] or 'not sent'}"
                      + (f"; upgraded by dev-harness (Gideon does not touch): {', '.join(ho['owned'])}" if ho.get("owned") else ""))
     if rep.get("health_pushed"):
         lines.append(f"self-health alert push: {rep['health_pushed']}")
-    lines.append(f"new findings {rep['new']}, push {rep['pushed'] or 'none'}")
+    lines.append(f"new findings {rep['new']}, waiting for auto update {rep.get('waiting', 0)}, push {rep['pushed'] or 'none'}")
     return "\n".join(lines)

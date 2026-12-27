@@ -55,6 +55,24 @@ def norm(t: str) -> str:
     return _WS.sub(" ", t or "").strip()
 
 
+PROOF_MARK = "已核证据"          # header of the "code-verified quotes" section at the end of an investigation conclusion (built by sysagent, recognised when truncated downstream)
+
+
+def keep_proof(text: str, n: int) -> str:
+    """Truncate the investigation conclusion to n chars **without losing the verified quotes** (appended at the end, a prefix cut would drop the whole section).
+    Fits / no quote section → the plain prefix cut; does not fit → cut the diagnosis in front, the quote section stays at the end (still recognised when cut again on the way card → note).
+    The quote section takes at most half by default, more if the first quote is longer; the diagnosis (what to change) keeps at least 1/4."""
+    if len(text) <= n:
+        return text
+    head, mark, tail = text.partition("\n" + PROOF_MARK)
+    if not mark:
+        return text[:n]
+    proof = PROOF_MARK + tail
+    first = proof.find("」:") + 1 or len(proof.split(";", 1)[0])      # entry = path「quote」:note; the quote itself may contain 」
+    proof = proof[:max(n - len(head) - 1, min(max(n // 2, first), n - n // 4))]
+    return f"{head[:n - len(proof) - 1]}\n{proof}"
+
+
 def _forms(quote: str) -> list[str]:
     """Accepted forms of a quote: as-is, JSON-escaped (non-ASCII kept / \\uXXXX)."""
     q = norm(quote).strip(_TRIM)

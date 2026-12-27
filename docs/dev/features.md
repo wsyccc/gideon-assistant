@@ -28,8 +28,8 @@ infrastructure (executor, registry, commit gate and the like) rather than a deci
 ## Read pack and budget
 
 The read pack for changing file F = `AGENTS.md` + `REVIEW_GUIDE.md` + global rules + path rules matching F + feature cards
-matching F + still-open backlog items attached to those cards (the `cards` field in `backlog.py`; see
-`docs/design/backlog-db.md`). The source of truth is `rules.required_for`.
+matching F, rules and cards only. Still-open backlog items on those cards are ⛔ not in the required reading;
+`render_pack` adds one last line with their count and ids (`rules.open_backlog_hint`). The source of truth is `rules.required_for`.
 
 - Budget: `max_bytes` in `docs/features/budget.toml` (initially 24000). Any code file under `src/ services/ bin/` whose read pack exceeds it -> red test.
   Headroom < 10% (`features.near_budget`) only produces a warning list (`features check` prints it, tests warn, not red); the largest pack must be <= 85% (`test_largest_pack_leaves_headroom`) -- the global layer (the AGENTS rules section lists titles only, REVIEW_GUIDE, global rules) is in every pack, so trim it before adding.
@@ -43,7 +43,7 @@ matching F + still-open backlog items attached to those cards (the `cards` field
 | Gate | How it blocks | Fix |
 | --- | --- | --- |
 | Write gate (Claude / Codex / Qwen) | The edited file matches a card and there is no receipt for the card's current version -> exit 2 | Read the whole card with the Read tool, or `bin/gideon-dev context --files <files…>` |
-| Commit gate · receipts | Staged code files match cards without receipts (works even if CLI hooks are disabled) | Same; cards changed in this commit count as read |
+| Commit gate · receipt hint | Staged code files match cards without receipts -> hint only, ⛔ no block (receipts are checked only before writing) | Same; cards changed in this commit count as read |
 | Commit gate · design docs | Code owned by a card changed but neither that card nor any doc in its design list did | Update one; if behaviour truly didn't change add `Docs-Sync: n/a — <reason>` |
 
 Receipt session: hooks use `session_id` from their input; the commit gate takes `GIDEON_SESSION` / `CLAUDE_CODE_SESSION_ID`

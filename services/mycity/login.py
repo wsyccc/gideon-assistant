@@ -12,6 +12,7 @@ email OTP step (after the password the city sends a code to the Hotmail inbox) -
 """
 from __future__ import annotations
 
+import html
 import http.client
 import http.cookiejar
 import json
@@ -19,7 +20,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 AM = "https://login.city.example/am/json/realms/root/realms/cor"
 AUTH_URL = AM + "/authenticate"
@@ -34,6 +35,14 @@ AUTH_HEADERS = {"Content-Type": "application/json", "Accept": "application/json"
                 "Accept-API-Version": "resource=2.1, protocol=1.0"}
 TIMEOUT_S = 30
 RESP_MAX = 4_000_000
+ERROR_BODY_MAX = 16_384
+ERROR_EXCERPT_MAX = 1000
+PRIVATE_FIELD_RE = re.compile(
+    r"token|password|passwd|secret|cookie|authorization|api.?key|auth.?id|session.?id|otp|"
+    r"verification.?code|pass.?code|client.?name|customer|user.?name|participant|member|"
+    r"email|phone|address|birth|(?:first|last|full).?name|^name$",
+    re.I,
+)
 MAX_STEPS = 8
 TOKEN_RE = re.compile(r"[A-Za-z0-9._*~\-]{20,4096}")      # only use an AM tokenId of this shape (never let CR / LF into a request header)
 CODE_RE = re.compile(r"[0-9A-Za-z]{4,10}")
@@ -87,17 +96,21 @@ class Http:
             raise
         except urllib.error.HTTPError as e:
             try:
-                raw = e.read(RESP_MAX + 1)
+                with e:
+                    raw = e.read(RESP_MAX + 1)
             except (OSError, http.client.HTTPException):
                 raw = b""
             return e.code, raw
         except (OSError, http.client.HTTPException, ValueError) as e:   # never include the exception text (may contain URL / headers)
             raise LoginError(f"cannot reach MyCity: {type(e).__name__}", "http") from None
 
-    def call(self, method: str, url: str, headers: dict, body: bytes | None = None):
+    def call(self, method: str, url: str, headers: dict, body: bytes | None = None, *, on_400=None):
         """-> (status, JSON or None)."""
         check_url(url)
         status, raw = self._send(method, url, headers, body)
+        if status == 400 and on_400 is not None:
+            on_400(raw or b"")
+            return status, None
         if len(raw or b"") > RESP_MAX:
             raise LoginError("MyCity response too large", "format")
         try:
@@ -265,11 +278,58 @@ def login(http, *, user: str, password, otp, clock=time.time, log=lambda s: None
     raise LoginError(f"MyCity login exceeded {MAX_STEPS} steps", "format", steps)
 
 
-def activities(http, token: str):
+def _error_excerpt(raw: bytes, private) -> str:
+    """Keep only a bounded, redacted excerpt; never hand the raw upstream error text to exceptions, notifications or models."""
+    if not raw or len(raw) > ERROR_BODY_MAX:
+        return "(empty response body)" if not raw else "(response body too large, not excerpted)"
+    from gideon.agents.mistakebook import redact_text
+
+    secrets = sorted({value for value in private if value}, key=len, reverse=True)
+
+    def clean(text: str) -> str:
+        for value in secrets:
+            text = text.replace(value, "<redacted>")
+        text = unquote(html.unescape(text))
+        for value in secrets:
+            text = text.replace(unquote(html.unescape(value)), "<redacted>")
+        return redact_text(text)
+
+    def scrub_json(value):
+        if isinstance(value, dict):
+            return {clean(k): "<redacted>" if PRIVATE_FIELD_RE.search(k) else scrub_json(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [scrub_json(item) for item in value]
+        if isinstance(value, str):
+            return clean(value)
+        return "<redacted>" if str(value) in secrets else value
+
+    text = raw.decode("utf-8-sig", errors="replace")
+    try:
+        excerpt = json.dumps(scrub_json(json.loads(text)), ensure_ascii=False)
+    except ValueError:
+        excerpt = clean(text)
+    except RecursionError:
+        return "(response body nested too deep, not excerpted)"
+    return excerpt if len(excerpt) <= ERROR_EXCERPT_MAX else excerpt[:ERROR_EXCERPT_MAX] + "…"
+
+
+def activities(http, token: str, *, log=lambda s: None, private=()):
     """GET my courses -> JSON (raw). 401 / 403 = tokenId rejected (api); non-JSON = API changed (api)."""
     if not TOKEN_RE.fullmatch(token or ""):
         raise LoginError("tokenId unrecognised", "api")
-    status, d = http.call("GET", ACTIVITIES_URL, {"Authorization": token, "Accept": "application/json"})
+    headers = {"Authorization": token, "Accept": "application/json"}
+
+    def report(raw: bytes):
+        url = urlparse(ACTIVITIES_URL)
+        request = {"method": "GET", "url": url._replace(query="", fragment="").geturl(),
+                   "query_fields": [key for key, _ in parse_qsl(url.query, keep_blank_values=True)],
+                   "headers": sorted({"User-Agent", *headers}), "accept": headers["Accept"], "body": False,
+                   "authorization_format": "raw tokenId"}
+        scrubbed = _error_excerpt(raw, (token, *private, *(c.value for c in http.jar)))
+        log("MyCity my-courses HTTP 400 " + json.dumps(
+            {"request": request, "response_excerpt": scrubbed, "response_bytes": len(raw)}))
+
+    status, d = http.call("GET", ACTIVITIES_URL, headers, on_400=report)
     if status in (401, 403):
         raise LoginError(f"MyCity data API rejected this login (HTTP {status})", "api")
     if status == 429 or status >= 500:

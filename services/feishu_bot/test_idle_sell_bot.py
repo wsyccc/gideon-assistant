@@ -195,7 +195,8 @@ def test_routing_never_sends_pat_or_floor_to_runner(reg, tmp_path, monkeypatch):
             "body": "密钥为：fake-notice-key\n密钥是：\n-----BEGIN " + "PRIVATE KEY-----\nfixture-pem-body\n-----END " + "PRIVATE KEY-----"}})
     fs = _tb.FakeFs(thread=[root])
     said = "哪里不对\n验证码是\nfake-now-secret"
-    assert run(ev(said), reg, FakeLlm(), fs=fs, tmp=tmp_path)[0] == "model-clarify"
+    # with no pending confirmation / plan in the thread, clarify goes to chat and the local model answers one line; only check the routing prompt is masked
+    assert run(ev(said), reg, FakeLlm({"content": "你说的是哪一处?"}), fs=fs, tmp=tmp_path)[0] == "replied"
 
 
 @pytest.mark.parametrize("leak", [
@@ -218,7 +219,7 @@ def test_routing_masks_markdown_and_fenced_credentials(reg, tmp_path, monkeypatc
     monkeypatch.setattr(B, "TURN_RUNNER", route)
     fs = _tb.FakeFs(thread=[{"id": "om_root", "from_bot": True, "text": f"告警说明\n{leak}\n后面的话"},
                             {"id": "om_prev", "from_bot": False, "sender": _tb.ALEX, "text": f"{leak}\n后面的话"}])
-    assert run(ev(f"哪里不对\n{leak}"), reg, FakeLlm(), fs=fs, tmp=tmp_path)[0] == "model-clarify"
+    assert run(ev(f"哪里不对\n{leak}"), reg, FakeLlm({"content": "你说的是哪一处?"}), fs=fs, tmp=tmp_path)[0] == "replied"   # clarify with nothing to continue → chat
     assert len(seen) == 1
     assert "fake-md-secret" not in seen[0] and "fake md secret" not in seen[0]
     assert "哪里不对" in seen[0] and "后面的话" in seen[0]
@@ -270,7 +271,7 @@ def test_gap_action_cannot_confirm_reply_to_calendar_card(reg, tmp_path, monkeyp
     monkeypatch.setattr(B, "TURN_RUNNER", wrong_action)
     monkeypatch.setattr(B.gaps, "handle_reply", lambda *a, **kw: pytest.fail("a reply to a calendar card must not create a gap item"))
     _, fs, ex = run(ev("做", parent_id="om_calendar"), reg, FakeLlm(), tmp=tmp_path)
-    assert "提议没有改动" in fs.replies[-1][1] and ex.calls == []
+    assert "没有挂在方案消息上" in fs.replies[-1][1] and "还没建排期" in fs.replies[-1][1] and ex.calls == []
 
 
 def test_model_outage_rejects_confirmation_of_old_card(reg, tmp_path, monkeypatch):
@@ -305,7 +306,7 @@ def test_slow_turn_only_reacts_no_ack_text(reg, tmp_path, monkeypatch):
 
     monkeypatch.setattr(B, "TURN_RUNNER", route)
     tag, fs, _ = run(ev("然后呢"), reg, FakeLlm({"content": "你是想问哪件事?"}), fs=Feishu(), tmp=tmp_path)
-    assert tag == "model-clarify"
+    assert tag == "replied"          # nothing to "continue" in the thread: clarify goes to chat and the model asks itself
     assert fs.reacted, "reaction still present"
     assert not any("正在结合上面的对话" in r[1] or r[1].startswith("收到") for r in fs.replies)
     assert len(fs.replies) == 1
@@ -313,6 +314,7 @@ def test_slow_turn_only_reacts_no_ack_text(reg, tmp_path, monkeypatch):
 
 def test_system_model_picks_one_tool_without_triggering_legacy(reg, tmp_path, monkeypatch):
     # A status question stays read-only even if it contains "pause"; if the model forces pause, the execution side re-checks the owner's command.
+    # Coordination routing rejects it (not a pause / resume command) → back to chat to answer directly (⛔ no dead-end canned line), still no pause / resume call
     import dataclasses
 
     from gideon.agents.runner import AgentResult
@@ -321,32 +323,32 @@ def test_system_model_picks_one_tool_without_triggering_legacy(reg, tmp_path, mo
     reg = dataclasses.replace(reg, principals=(*reg.principals, Principal("feishu_system", "on_test", "alex")))
     fs, ex = _tb.FakeFs(), _tb.FakeEx(reg)
     examples = (("coord_status", "派活现在是暂停的吗？", "coord"),
-                ("coord_pause", "派活现在是暂停的吗？", "model-blocked"),
-                ("coord_resume", "继续讨论暂停自动派", "model-blocked"),
-                ("coord_pause", "别", "model-blocked"),
-                ("coord_resume", "继续", "model-blocked"),
+                ("coord_pause", "派活现在是暂停的吗？", "replied"),
+                ("coord_resume", "继续讨论暂停自动派", "replied"),
+                ("coord_pause", "别", "replied"),
+                ("coord_resume", "继续", "replied"),
                 ("coord_resume", "恢复自动派", "coord"))
     for index, (action, text, expected) in enumerate(examples):
         monkeypatch.setattr(B, "TURN_RUNNER", lambda task: AgentResult(ok=True, data={"actions": [action]}))
         e = ev(text, mid=f"om_sys{index}", union_id="on_test")
-        tag = B.handle_event(e, fs=fs, reg=reg, executor=ex, llm_factory=FakeLlm, state=tmp_path, bot_id="system")
+        tag = B.handle_event(e, fs=fs, reg=reg, executor=ex, llm_factory=lambda: FakeLlm({"content": "结论:派活没有暂停。\n发生了什么:队列照常在跑。\n要你做什么:不用你做。"}),
+                             state=tmp_path, bot_id="system")
         assert tag == expected
     assert [call[0] for call in ex.calls] == ["dispatch.status", "queue.status", "queue.resume"]
+    assert not any("未能执行" in r[1] for r in fs.replies)
 
 
 def test_alex_calendar_dialogue_keeps_confirmation(reg, tmp_path, monkeypatch):
-    # Model-first understanding must not let calendar writes bypass the confirm card; a bare "好" (ok) does not authorize.
+    # Model-first understanding must not let calendar writes bypass the confirm card; while the card waits, typing "好" (ok) once confirms.
     from gideon.agents.runner import AgentResult
 
-    routes = iter(("dialogue", "pending_confirm", "pending_confirm"))
+    routes = iter(("dialogue", "pending_confirm"))
     monkeypatch.setattr(B, "TURN_RUNNER", lambda task: AgentResult(ok=True, data={"actions": [next(routes)]}))
     args = {"title": "测试", **_tb.FP.NORM}
     model = FakeLlm(_tb.call("calendar__create_event", args), {"content": "已拟好日程。"})
     tag, fs, ex = run(ev("建个日程"), reg, model, tmp=tmp_path)
     assert tag == "replied-pending" and ex.calls == []
-    assert run(ev("好", mid="om_2"), reg, FakeLlm(), tmp=tmp_path, fs=fs, ex=ex)[0] == "model-blocked"
-    assert ex.calls == []
-    assert run(ev("做", mid="om_3"), reg, FakeLlm(), tmp=tmp_path, fs=fs, ex=ex)[0] == "confirmed"
+    assert run(ev("好", mid="om_2"), reg, FakeLlm(), tmp=tmp_path, fs=fs, ex=ex)[0] == "confirmed"
     assert [c[0] for c in ex.calls] == ["calendar.create_event"] and ex.calls[0][-1].startswith("fs-")
 
 

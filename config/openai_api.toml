@@ -1,0 +1,15 @@
+# Direct OpenAI API tier (runner's openai_api, uses the API credit that comes with the subscription). Doc: docs/design/openai-api.md.
+# Which key and how much credit is left come from the account pool; model and effort follow codex.<tier> in the tier table (NAS), only the switch, per-call cap and price estimate are here.
+
+# false = the whole tier is left out (chain back to what it was)
+enabled = true
+# Max tokens (reasoning included) the model may write per call; also bounds the worst-case cost of one call
+max_output_tokens = 32000
+# Input tokens assumed per image when estimating
+image_tokens = 10000
+
+# Estimated price (USD / million tokens), upper bound only: used for "credit left", better too high. Model not listed = no estimate = tier unused.
+# Third-party price list checked 2026-12-23 (official OpenAI price page not read directly): gpt-6.2-sol standard 2 / 10, long context 4 / 15 → use 4 / 15.
+[price."gpt-6.2-sol"]
+input = 4.0
+output = 15.0

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# gideon-voice —— local speech synthesis (bl-c4cb4505): synth synthesizes and checks the words; install / status / selftest / disable / enable / purge manage the engine.
+# Doc: docs/design/voice-engine.md. Runs under the repo .venv; the model lives in a dedicated venv on the external disk, started on demand and exits after speaking.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$ROOT/bin/gideon-python" -m gideon.voice "$@"

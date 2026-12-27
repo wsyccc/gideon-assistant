@@ -20,7 +20,7 @@ W = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(W)
 cdp = importlib.import_module("cdp")
 
-CID = "conv.01M7KQP9BV8SACMW9AADBTQ753"
+CID = "conv.01EXAMPLECONVERSATION00006"
 GQL = "https://reloaded-api.klasso.example/ss2_gql?_release=prod"
 CONV_BODY = json.dumps({"data": {"conversation": {"conversation": {"id": CID, "messagesConnection": {"edges": [{"message": {
     "id": "msg.01M7KQP9D9", "content": "Hello K2 Parents, Home Reading starts Monday.", "createDate": "2026-11-17T03:09:29.897000+00:00",
@@ -39,7 +39,8 @@ NEW_M = ("msg.01M7Z9NEW", "Reminder: Family Morning is this Thursday.", "2026-11
 
 
 def sig_of(i):
-    return f"Teacher {i}\nHello K2 Parents, note {i}… 5:00 PM"
+    """Signature of list item i: item 0 is the CID conversation (last-line preview = its newest message), others are other conversations."""
+    return "Ms. Morgan\nMs. Morgan: Hello K2 Parents, Home Reading starts…" if i == 0 else f"Teacher {i}\nTeacher {i}: note number {i}…"
 
 
 class FakePage:
@@ -47,8 +48,12 @@ class FakePage:
     pane_at = second at which the right pane shows messages (before that only "Messages");
     auto = the earlier (stale) response captured when the page auto-opens this conversation on opening the messages panel."""
 
-    def __init__(self, resp_at, pane_at=0.0, body=CONV_BODY, auto=None, auto_cid=None, items=1, stuck=False, blocked=()):
+    def __init__(self, resp_at, pane_at=0.0, body=CONV_BODY, auto=None, auto_cid=None, items=1, stuck=False, blocked=(), stuck_from=None,
+                 late_old=None, no_sent=False):
         self.resp_at, self.pane_at, self.body, self.auto = resp_at, pane_at, body, auto
+        self.stuck_from = stuck_from if stuck_from is not None else (2 if stuck else None)   # from which click on it did not navigate
+        self.late_old = late_old                                 # (body, sent time): old request sent before the click, body fetched after it
+        self.no_sent = no_sent                                   # requestWillBeSent not captured (responses carry no sent time)
         self.blocked, self.wait_hits, self.sels = set(blocked), [], []
         self.auto_cid = CID if auto_cid is None and auto else auto_cid      # conversation the URL rests on after the panel opens (default: the auto-opened one is this conversation)
         self.items, self.stuck, self.clicks = items, stuck, 0
@@ -71,23 +76,29 @@ class FakePage:
         self.sels.append(sel)
         if self.clicks in self.blocked:                        # Nth click: list item stays covered (still scrolling), cdp reports it cannot click
             raise cdp.CDPError("target element stayed covered by another element for 3s")
-        if self.stuck and self.clicks > 1:                     # second list item clicked but did not navigate: URL still on the previous conversation
+        if self.stuck_from and self.clicks >= self.stuck_from:   # clicked but did not navigate: URL still on the previous conversation
             return
         self.href, self.clicked_at = f"https://app.klasso.example/c/{CID}", self.clock
 
     def net_bodies(self, url_re, *, limit=40):
-        if self.clicked_at is None and self.auto:
+        if self.clicked_at is None and self.auto:              # The panel's auto-open copy: requested before any click
             auto, self.auto = self.auto, None
-            return [{"url": GQL, "body": auto}]
+            return [{"url": GQL, "body": auto, "sent": -1.0}]
+        out = []
+        if self.clicked_at is not None and self.late_old:      # old request sent before the click, body fetched after it
+            (old, at), self.late_old = self.late_old, None
+            out.append({"url": GQL, "body": old, "sent": at})
         due = self.clicked_at is not None and self.resp_at is not None and self.clock - self.clicked_at >= self.resp_at
         if due and not self.given:
             self.given = True
-            return [{"url": GQL, "body": self.body}]
-        return []
+            out.append({"url": GQL, "body": self.body, "sent": self.clicked_at})   # request caused by opening: sent at the click
+        return [{k: v for k, v in x.items() if k != "sent"} for x in out] if self.no_sent else out
 
     def evaluate(self, js):
         if js == "location.href":
             return self.href
+        if js == "Date.now()":
+            return self.clock * 1000
         if js == W.CONV_TEXT_JS:
             return PANE if self.clicked_at is not None and self.clock - self.clicked_at >= self.pane_at else "Messages"
         if js == W.CONV_IMG_JS:
@@ -170,7 +181,7 @@ def test_stale_response_of_non_auto_conversation_is_a_miss(monkeypatch):
     # Guards: after the full wait with no fresh response, accepting a stale pre-click response as API success. For a
     # conversation that was not auto-opened, clicking must issue a new request; if none arrives the read failed (the stale
     # response may lack the new message from the list, which would be lost once the signature is recorded).
-    pg = FakePage(resp_at=None, auto=conv_body(OLD_M), auto_cid="conv.01M219BGJY65BH2G2M87PT4HB4")
+    pg = FakePage(resp_at=None, auto=conv_body(OLD_M), auto_cid="conv.01EXAMPLECONVERSATION00001")
     c, _ = _fetch(monkeypatch, pg)
     assert c["api"] is None and "no API response for this conversation" in c["api_note"]
 
@@ -396,3 +407,107 @@ def test_looks_like_conversation_only_single_conversation_query():
     # diagnostics as an "unparseable conversation response".
     lst = json.dumps({"data": {"conversationsSearch": {"conversationsConnection": {"edges": [{"conversation": {"id": CID, "messagesConnection": {"edges": []}}}]}}}})
     assert not W.A.looks_like_conversation(lst) and W.A.looks_like_conversation(ODD_BODY) and not W.A.looks_like_conversation("<html>")
+
+
+def test_click_not_navigating_from_skipped_auto_conversation_is_unopened(monkeypatch):
+    # Red if: the panel's auto-opened conversation is skipped this round for a known signature (not in opened), the first real click does not navigate (URL stays on it),
+    # and its content is recorded under the target's new signature (target's new messages skipped from then on); must count as not opened (signature not recorded, conv_unopened +1)
+    pg = FakePage(resp_at=1.0, auto=conv_body(OLD_M), items=2, stuck_from=1)
+    m = types.ModuleType("cdp")
+    m.tunnel = contextlib.contextmanager(lambda host, port: (yield 1))
+    m.patrol = lambda port, log: None
+    m.owned_tab = contextlib.contextmanager(lambda port, url, task="": (yield pg))
+    monkeypatch.setitem(sys.modules, "cdp", m)
+    monkeypatch.setattr(W, "fetch_feed_api", lambda pg, log=None: [])
+    logs: list[str] = []
+    got = W.fetch_real({sig_of(0)}, log=logs.append)
+    assert pg.clicks == 1 and got["convs"] == [] and got["conv_unopened"] == 1
+    assert got["conv_sigs"] == [sig_of(0)] and any("URL unchanged" in x and "treating as not opened" in x for x in logs)
+
+
+def test_click_on_auto_opened_conversation_itself_still_counts(monkeypatch):
+    # Red if (the converse): the target is the auto-opened conversation (URL already on it, unchanged by the click) and is also treated as not opened →
+    # it fails every round and ok_ts sticks; a list preview matching its newest message counts as opened
+    pg = FakePage(resp_at=None, auto=conv_body(OLD_M))
+    c, _ = _fetch(monkeypatch, pg)
+    assert [x["id"] for x in c["api"]] == ["msg.01M7KQP9D9"]
+    assert W.same_conv("Ms. Morgan: Hello K2 Parents, Home Reading starts…", [{"text": "Hello K2 Parents, Home Reading starts Monday."}], "")
+    assert not W.same_conv("Teacher 1: note number 1…", [{"text": "Hello K2 Parents, Home Reading starts Monday."}], "Messages")
+    assert not W.same_conv("", None, "anything") and not W.same_conv("ok", None, "ok")      # no preview / too short: cannot tell
+
+
+def test_auto_conversation_not_identified_in_list_still_counts(monkeypatch):
+    # Red if: the auto-opened conversation's newest message is an attachment / image (list preview matches no text), clicking it leaves the URL unchanged
+    # and it counts as not opened → fails every round, signature never recorded, ok_ts stuck; when it cannot be matched to a list item, pass as before (use the panel's copy)
+    pg = FakePage(resp_at=None, auto=conv_body(OLD_M))
+    att = "Ms. Morgan\nMs. Morgan sent an attachment"
+    pg.evaluate = (lambda orig: (lambda js: json.dumps([att]) if js == W.LIST_SIGS_JS else orig(js)))(pg.evaluate)
+    got, logs = _fetch_all(monkeypatch, pg)
+    assert got["conv_unopened"] == 0 and got["conv_sigs"] == [att] and [x["id"] for x in got["convs"][0]["api"]] == ["msg.01M7KQP9D9"]
+
+
+def test_short_preview_found_in_auto_conversation_history_does_not_claim_it(monkeypatch):
+    # Red if: same_conv substring-matches the whole right pane — another conversation's preview "Thank you" also appears in the auto-opened one's history
+    # and is taken for it; its own newest is an attachment (unrecognised) → URL unchanged on click, not in auto_items → unopened every round, ok_ts stuck
+    pg = FakePage(resp_at=None, auto=conv_body(OLD_M), items=2)
+    att, ty = "Ms. Morgan\nMs. Morgan sent an attachment", "Teacher 1\nTeacher 1: Thank you"
+    lists = {W.LIST_SIGS_JS: json.dumps([att, ty]), W.CONV_TEXT_JS: "Ms. Morgan: Thank you for the photos!\nHello K2 Parents"}
+    pg.evaluate = (lambda orig: (lambda js: lists[js] if js in lists else orig(js)))(pg.evaluate)
+    m = types.ModuleType("cdp")
+    m.tunnel = contextlib.contextmanager(lambda host, port: (yield 1))
+    m.patrol = lambda port, log: None
+    m.owned_tab = contextlib.contextmanager(lambda port, url, task="": (yield pg))
+    monkeypatch.setitem(sys.modules, "cdp", m)
+    monkeypatch.setattr(W, "fetch_feed_api", lambda pg, log=None: [])
+    got = W.fetch_real({ty}, log=lambda x: None)                                             # only att is clicked (ty's signature is known)
+    assert pg.clicks == 1 and got["conv_unopened"] == 0 and att in got["conv_sigs"]
+    msgs = [{"text": "Thank you for the photos!"}, {"text": "Hello K2 Parents, Home Reading starts Monday."}]
+    assert not W.same_conv("Teacher 1: Thank you", msgs, "")                                 # only the start of the last message is compared
+    assert not W.same_conv("Teacher 1: Thank you", None, "... thank you for the photos ...")   # right-pane fallback: short lines do not count
+    assert W.same_conv("Ms. Morgan: Hello K2 Parents, Home Reading…", None, "x Hello K2 Parents, Home Reading starts Monday")
+
+
+def test_broadcast_matching_several_items_is_not_identified(monkeypatch):
+    # Red if: with one broadcast line, several list items match the auto-opened conversation → a click elsewhere that does not navigate passes for being "in auto_items"
+    # and records its content under the target's new signature; more than one match = cannot tell, used neither to pass nor to block
+    pg = FakePage(resp_at=None, auto=conv_body(OLD_M), items=2, stuck_from=1)
+    a, b = "Ms. Morgan\nMs. Morgan: Hello K2 Parents, Home Reading starts…", "Teacher 1\nTeacher 1: Hello K2 Parents, Home Reading starts…"
+    pg.evaluate = (lambda orig: (lambda js: json.dumps([a, b]) if js == W.LIST_SIGS_JS else orig(js)))(pg.evaluate)
+    m = types.ModuleType("cdp")
+    m.tunnel = contextlib.contextmanager(lambda host, port: (yield 1))
+    m.patrol = lambda port, log: None
+    m.owned_tab = contextlib.contextmanager(lambda port, url, task="": (yield pg))
+    monkeypatch.setitem(sys.modules, "cdp", m)
+    monkeypatch.setattr(W, "fetch_feed_api", lambda pg, log=None: [])
+    logs: list[str] = []
+    W.fetch_real({a}, log=logs.append)
+    assert not any("URL unchanged" in x for x in logs) and any("cannot tell" in x and "matches 2 items" in x for x in logs)
+
+
+def test_responses_without_sent_time_fall_back_to_count(monkeypatch):
+    # Red if: requestWillBeSent not captured (no sent time) leaves fresh always False → every conversation waits out and falls back to the web page
+    pg = FakePage(resp_at=1.0, no_sent=True)
+    c, _ = _fetch(monkeypatch, pg)
+    assert c["api"] and "api_note" not in c and pg.pumped[-1] == 2.5
+
+
+def test_old_request_arriving_after_click_does_not_end_wait(monkeypatch):
+    # Red if: copies are counted at body-fetch time — an old request sent before the click and fetched after it passes as new,
+    # ending the wait at 2.5 s and confirming the new list signature from a stale snapshot → new messages missed; go by request send time (after the click) and wait for the real response
+    pg = FakePage(resp_at=4.0, body=conv_body(OLD_M, NEW_M), late_old=(conv_body(OLD_M), 1.0))
+    c, _ = _fetch(monkeypatch, pg)
+    assert [x["id"] for x in c["api"]] == ["msg.01M7KQP9D9", "msg.01M7Z9NEW"] and pg.pumped[-2:] == [2.5, 2.0]
+
+
+def test_cdp_records_request_sent_time_for_bodies():
+    # Red if: net_bodies carries no request send time (fetch_real cannot tell what was sent after the click); or the send time is dropped when events is full
+    pg = object.__new__(cdp.Page)
+    pg.events, pg.req_at = [], {}
+    pg._keep({"method": "Network.requestWillBeSent", "params": {"requestId": "1", "wallTime": 1700000000.5}})
+    pg.events = [None] * 5000                                   # full: events no longer stored, send times still recorded
+    pg._keep({"method": "Network.requestWillBeSent", "params": {"requestId": "2", "wallTime": 1700000001.0}})
+    pg._keep({"method": "Network.requestWillBeSent", "params": {"requestId": "1", "wallTime": 1700000009.0}})   # redirect: same id sent again
+    assert pg.req_at == {"1": 1700000000.5, "2": 1700000001.0} and len(pg.events) == 5000
+    pg.events = [_resp("1"), {"method": "Network.loadingFinished", "params": {"requestId": "1"}}, _resp("3")]
+    pg.call = lambda m, **kw: {"body": "{}", "base64Encoded": False}
+    assert pg.net_bodies(W.API_URL_RE) == [{"url": GQL, "body": "{}", "sent": 1700000000.5}, {"url": GQL, "body": "{}"}]

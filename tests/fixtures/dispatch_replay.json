@@ -1,0 +1,5148 @@
+{
+"account-fault-already-open": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "account unusable:换了 3 次号 / 引擎仍不行,排期放回 open 等号恢复:blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "codex",
+"fault": {
+"account": "codex_a",
+"detail": "401",
+"engine": "codex",
+"kind": "auth"
+},
+"item": "bl-00000001",
+"result": "deferred",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "account:codex:codex_a:auth"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 blocked",
+"backlog.read_back open",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=1 sig=account:codex:codex_a:auth",
+"pick_engine codex skip= avoid=codex",
+"event engine_choice engine=codex item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-2 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-2 blocked",
+"backlog.read_back open",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=2 sig=account:codex:codex_a:auth",
+"pick_engine codex skip= avoid=codex",
+"event engine_choice engine=codex item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-3 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-3 blocked",
+"backlog.read_back open",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=3 sig=account:codex:codex_a:auth"
+]
+},
+"account-fault-exhausted": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "account unusable:换了 3 次号 / 引擎仍不行,排期放回 open 等号恢复:blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "codex",
+"fault": {
+"account": "codex_a",
+"detail": "401",
+"engine": "codex",
+"kind": "auth"
+},
+"item": "bl-00000001",
+"result": "deferred",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "account:codex:codex_a:auth"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=1 sig=account:codex:codex_a:auth",
+"pick_engine codex skip= avoid=codex",
+"event engine_choice engine=codex item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-2 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-2 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=2 sig=account:codex:codex_a:auth",
+"pick_engine codex skip= avoid=codex",
+"event engine_choice engine=codex item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-3 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-3 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=3 sig=account:codex:codex_a:auth",
+"reopen dispatch:account unusable(codex:codex_a), waiting for an account to recover before re-dispatching True",
+"backlog.read_back open"
+]
+},
+"account-fault-exhausted-reopen-fails": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "codex",
+"fault": {
+"account": "codex_a",
+"detail": "401",
+"engine": "codex",
+"kind": "auth"
+},
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:27c01a7d"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=1 sig=account:codex:codex_a:auth",
+"pick_engine codex skip= avoid=codex",
+"event engine_choice engine=codex item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-2 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-2 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=2 sig=account:codex:codex_a:auth",
+"pick_engine codex skip= avoid=codex",
+"event engine_choice engine=codex item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-3 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-3 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=3 sig=account:codex:codex_a:auth",
+"reopen dispatch:account unusable(codex:codex_a), waiting for an account to recover before re-dispatching raise",
+"event account_fault_reopen_failed error=script: backlog DB error item=bl-00000001",
+"park blocked blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=human cause=human fault=bl-00000001:human:0077c8fe item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"account-fault-exhausted-still-doing": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "codex",
+"fault": {
+"account": "codex_a",
+"detail": "401",
+"engine": "codex",
+"kind": "auth"
+},
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:27c01a7d"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=1 sig=account:codex:codex_a:auth",
+"pick_engine codex skip= avoid=codex",
+"event engine_choice engine=codex item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-2 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-2 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=2 sig=account:codex:codex_a:auth",
+"pick_engine codex skip= avoid=codex",
+"event engine_choice engine=codex item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-3 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-3 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=3 sig=account:codex:codex_a:auth",
+"reopen dispatch:account unusable(codex:codex_a), waiting for an account to recover before re-dispatching True",
+"backlog.read_back doing",
+"park blocked blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=human cause=human fault=bl-00000001:human:0077c8fe item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"account-fault-item-done": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "codex",
+"fault": {
+"account": "codex_a",
+"detail": "401",
+"engine": "codex",
+"kind": "auth"
+},
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:27c01a7d"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 blocked",
+"backlog.read_back done",
+"event account_fault_skipped item=bl-00000001 status=done",
+"park blocked blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=human cause=human fault=bl-00000001:human:0077c8fe item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"account-fault-item-gone": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "codex",
+"fault": {
+"account": "codex_a",
+"detail": "401",
+"engine": "codex",
+"kind": "auth"
+},
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:27c01a7d"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 blocked",
+"backlog.read_back raise",
+"event account_fault_skipped item=bl-00000001 status=?",
+"park blocked blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=human cause=human fault=bl-00000001:human:0077c8fe item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"account-fault-ops": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-calendar",
+"detail": "blocked: auth;未 done:排期状态是 doing,不是 done",
+"engine": "codex",
+"fault": {
+"account": "codex_a",
+"detail": "401",
+"engine": "codex",
+"kind": "auth"
+},
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:ce5110c3"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are gideon-calendar, w",
+"verify unverified 未 done:排期状态是 doing,不是 done ops",
+"release sid-1 blocked",
+"park blocked blocked: auth;未 done:排期状态是 doing,不是 done",
+"event heal_decision action=human cause=human fault=bl-00000001:human:ce5110c3 item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"account-fault-reopen-blocked": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "codex",
+"fault": {
+"account": "codex_a",
+"detail": "401",
+"engine": "codex",
+"kind": "auth"
+},
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:27c01a7d"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=1 sig=account:codex:codex_a:auth",
+"pick_engine codex skip= avoid=codex",
+"event engine_choice engine=codex item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-2 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-2 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=2 sig=account:codex:codex_a:auth",
+"pick_engine codex skip= avoid=codex",
+"event engine_choice engine=codex item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-3 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-3 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=3 sig=account:codex:codex_a:auth",
+"reopen dispatch:account unusable(codex:codex_a), waiting for an account to recover before re-dispatching True",
+"backlog.read_back blocked",
+"park blocked blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=human cause=human fault=bl-00000001:human:0077c8fe item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"account-fault-reopen-read-still-doing": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "codex",
+"fault": {
+"account": "codex_a",
+"detail": "401",
+"engine": "codex",
+"kind": "auth"
+},
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:27c01a7d"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=1 sig=account:codex:codex_a:auth",
+"pick_engine codex skip= avoid=codex",
+"event engine_choice engine=codex item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-2 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-2 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=2 sig=account:codex:codex_a:auth",
+"pick_engine codex skip= avoid=codex",
+"event engine_choice engine=codex item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-3 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-3 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=3 sig=account:codex:codex_a:auth",
+"reopen dispatch:account unusable(codex:codex_a), waiting for an account to recover before re-dispatching True",
+"backlog.read_back doing",
+"park blocked blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=human cause=human fault=bl-00000001:human:0077c8fe item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"account-fault-switch": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "account:codex:codex_a:auth"
+},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: auth kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 blocked",
+"backlog.read_back doing",
+"event account_fault account=codex_a cause=auth engine=codex item=bl-00000001 n=1 sig=account:codex:codex_a:auth",
+"pick_engine claude skip= avoid=codex",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"account-short-wait-read-fails": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "会话没起来 rc=1,看 /nonexistent/gideon-replay/relay/sid-1/run-000.json",
+"engine": "codex",
+"fault": {
+"account": "c1",
+"detail": "usage limit",
+"engine": "codex",
+"kind": "limited",
+"stay_engine": true,
+"wait_until": 1796126500.0
+},
+"item": "bl-00000001",
+"result": "unverified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 1 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=1",
+"first_run_fault 1",
+"release sid-1 unverified",
+"backlog.read_back doing",
+"event account_fault account=c1 cause=limited engine=codex item=bl-00000001 n=1 sig=account:codex:c1:limited",
+"sleep 60",
+"sleep 40",
+"backlog.read_back raise",
+"event account_fault_skipped item=bl-00000001 status=?",
+"park unverified 会话没起来 rc=1,看 /nonexistent/gideon-replay/relay/sid-1/run-000.json",
+"event heal_decision action=retry_later cause=transient fault=bl-00000001:transient:48796aad item=bl-00000001 note=瞬时故障,5 分钟后退避重试",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 瞬时故障,5 分钟后退避重试 True"
+]
+},
+"broken-binary-already-done": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "实测:ok",
+"engine": "codex",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc -4 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=-4",
+"verify verified 实测:ok ",
+"cleanup ",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"broken-binary-switches": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "account:::broken"
+},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc -4 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=-4",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 unverified",
+"backlog.read_back doing",
+"event account_fault account= cause=broken engine= item=bl-00000001 n=1 sig=account:::broken",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"claim-refused": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "another item is dispatching",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "deferred",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude another item is dispatching"
+]
+},
+"claim-then-no-tier": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "script; but cannot read the model for codex dev sessions (NAS unreadable and no local snapshot), retry later, using claude instead; but cannot read the model for claude dev sessions (NAS unreadable and no local snapshot), retry later, and Claude already skipped for this item; cannot read the model for codex dev sessions (NAS unreadable and no local snapshot), retry later",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "deferred",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"pick_engine codex skip=codex avoid=",
+"pick_engine codex skip=claude,codex avoid="
+]
+},
+"done-marker-missing": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "item is done but relay ended with reason stalled: no progress for three rounds(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "unverified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:dad01bbb"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run stalled: no progress for three rounds kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"release sid-1 unverified",
+"park unverified item is done but relay ended with reason stalled: no progress for three rounds(w",
+"event heal_decision action=human cause=human fault=bl-00000001:human:1197772f item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"first-run-hooks-untrusted-leg": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc -1005 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=-1005",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"backlog.read_back doing",
+"release sid-1 leg_switch",
+"event leg_switch engine=codex item=bl-00000001 skip=['codex'] why=codex hook-trust readback failed before the first run (not trusted)",
+"pick_engine claude skip=codex avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=## Relay (the previous leg codex stopped halfway on quota) The previous session (codex) hit its quota midway: the worktr",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=1200 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"first-run-no-account-leg": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "codex",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc -1005 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=-1005",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"backlog.read_back doing",
+"release sid-1 leg_switch",
+"event leg_switch engine=agy item=bl-00000001 skip=['agy'] why=agy has no usable slot for the first run ()",
+"pick_engine codex skip=agy avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-2 rc 0 extra=## Relay (the previous leg agy stopped halfway on quota) The previous session (agy) hit its quota midway: the worktree m",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=1200 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"first-run-timeout-then-done": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "实测:ok",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc -9 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=-9",
+"timeout_report 0",
+"relay.run done: ok kick= leg=0 gone=True last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 实测:ok ",
+"cleanup ",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"heal-api-error": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "blocked: fatal api error;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:b2295981"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked blocked: fatal api error;未 done:排期状态是 doing,不是 done ",
+"release sid-1 blocked",
+"park blocked blocked: fatal api error;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gid",
+"event heal_decision action=human cause=human fault=bl-00000001:human:f6897f7a item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"heal-auth": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:27c01a7d"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked blocked: auth;未 done:排期状态是 doing,不是 done ",
+"release sid-1 blocked",
+"park blocked blocked: auth;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=human cause=human fault=bl-00000001:human:0077c8fe item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"heal-await-live": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:等实测:下次充电时看一眼 Elsa 私信(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:等实测:下次充电时看一眼 Elsa 私信 ",
+"release sid-1 blocked",
+"park blocked block:等实测:下次充电时看一眼 Elsa 私信(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=await_live cause=await_live fault=bl-00000001:await_live:98aadb37 item=bl-00000001 note=代码已上线,只差真实事件验收",
+"event heal_await_live ask=下次充电时看一眼 Elsa 私信(worktree 留着:) fault=bl-00000001:await_live:98aadb37 item=bl-00000001",
+"backlog.transition note 等实测:下次充电时看一眼 Elsa 私信(worktree 留着:)(代码已上线,只差真实事件验收;对就 done,不对就 reopen)",
+"notify_human await_live await_live 代码已上线,只差真实事件验收 True"
+]
+},
+"heal-await-live-but-stale": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:等实测:下次充电时看一眼 Elsa 私信(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:等实测:下次充电时看一眼 Elsa 私信 ",
+"release sid-1 blocked",
+"park blocked block:等实测:下次充电时看一眼 Elsa 私信(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回;另有要 Alex 做的:unrecognised:service_stale:feishu-bot 旧版本)",
+"run_deploy True 服务已在跑新版本(读回)",
+"notify_human human deploy 收尾部署步骤(重启 / 生成物)自动执行并读回;另有要 Alex 做的:unrecognised:service_stale:feishu-bot 旧版本) True"
+]
+},
+"heal-await-live-note-fails": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:等实测:下次充电时看一眼 Elsa 私信(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:等实测:下次充电时看一眼 Elsa 私信 ",
+"release sid-1 blocked",
+"park blocked block:等实测:下次充电时看一眼 Elsa 私信(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=await_live cause=await_live fault=bl-00000001:await_live:98aadb37 item=bl-00000001 note=代码已上线,只差真实事件验收",
+"event heal_await_live ask=下次充电时看一眼 Elsa 私信(worktree 留着:) fault=bl-00000001:await_live:98aadb37 item=bl-00000001",
+"backlog.transition note 等实测:下次充电时看一眼 Elsa 私信(worktree 留着:)(代码已上线,只差真实事件验收;对就 done,不对就 reopen)",
+"event heal_note_failed error=script: backlog DB error item=bl-00000001",
+"notify_human await_live await_live 代码已上线,只差真实事件验收 True"
+]
+},
+"heal-deploy-busy": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-1 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy False 机器人在忙,稍后",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 机器人在忙,10 分钟后自动重试部署 True"
+]
+},
+"heal-deploy-busy-and-human": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:常驻服务还在跑旧版本:feishu-bot;另外要 Alex 在手机上点确认(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:常驻服务还在跑旧版本:feishu-bot;另外要 Alex 在手机上点确认 ",
+"release sid-1 blocked",
+"park blocked block:常驻服务还在跑旧版本:feishu-bot;另外要 Alex 在手机上点确认(worktree 留着:/nonexistent/gideon-rep",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回;另有要 Alex 做的:要 Alex",
+"run_deploy False 机器人在忙,稍后",
+"notify_human human deploy 收尾部署步骤(重启 / 生成物)自动执行并读回;另有要 Alex 做的:要 Alex True"
+]
+},
+"heal-deploy-fails": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-1 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy False 读回仍旧版本",
+"notify_human human deploy 自动执行部署步骤没过(读回仍不对) True"
+]
+},
+"heal-deploy-ok": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-1 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy True 服务已在跑新版本(读回)",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back doing",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=## [Self-heal: deploy steps already done] (dispatch re-dispatched automatically) Dispatch ran the closing deploy steps i",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"heal-deploy-ok-then-human": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:常驻服务还在跑旧版本:feishu-bot;另外要 Alex 在手机上点确认(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:常驻服务还在跑旧版本:feishu-bot;另外要 Alex 在手机上点确认 ",
+"release sid-1 blocked",
+"park blocked block:常驻服务还在跑旧版本:feishu-bot;另外要 Alex 在手机上点确认(worktree 留着:/nonexistent/gideon-rep",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回;另有要 Alex 做的:要 Alex",
+"run_deploy True 服务已在跑新版本(读回)",
+"notify_human human deploy 收尾部署步骤(重启 / 生成物)自动执行并读回;另有要 Alex 做的:要 Alex True"
+]
+},
+"heal-deploy-then-human": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:常驻服务还在跑旧版本:feishu-bot;另外要 Alex 在手机上点确认(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:常驻服务还在跑旧版本:feishu-bot;另外要 Alex 在手机上点确认 ",
+"release sid-1 blocked",
+"park blocked block:常驻服务还在跑旧版本:feishu-bot;另外要 Alex 在手机上点确认(worktree 留着:/nonexistent/gideon-rep",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回;另有要 Alex 做的:要 Alex",
+"run_deploy True 服务已在跑新版本(读回)",
+"notify_human human deploy 收尾部署步骤(重启 / 生成物)自动执行并读回;另有要 Alex 做的:要 Alex True"
+]
+},
+"heal-fix-fixed": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:主会话:ssh 到 server 补后台开关后解除 ",
+"release sid-1 blocked",
+"park blocked block:主会话:ssh 到 server 补后台开关后解除(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=fix cause=session fault=bl-00000001:session:fcbdc4c2 item=bl-00000001 note=卡点是主会话能做的事,交修复会话自己做",
+"run_fix redispatch",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back doing",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=FIXPROMPT",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"heal-fix-handoff": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:主会话:ssh 到 server 补后台开关后解除(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:主会话:ssh 到 server 补后台开关后解除 ",
+"release sid-1 blocked",
+"park blocked block:主会话:ssh 到 server 补后台开关后解除(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=fix cause=session fault=bl-00000001:session:fcbdc4c2 item=bl-00000001 note=卡点是主会话能做的事,交修复会话自己做",
+"run_fix handoff",
+"handoff session 没修成"
+]
+},
+"heal-fix-needs-alex": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:主会话:ssh 到 server 补后台开关后解除(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:主会话:ssh 到 server 补后台开关后解除 ",
+"release sid-1 blocked",
+"park blocked block:主会话:ssh 到 server 补后台开关后解除(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=fix cause=session fault=bl-00000001:session:fcbdc4c2 item=bl-00000001 note=卡点是主会话能做的事,交修复会话自己做",
+"run_fix human",
+"notify_human human session 只有你能做 True"
+]
+},
+"heal-foreign": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "落地改动不归它:领域开发闸兜底:gideon-deals 会话落地的改动有不归它的:services/x.py(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [
+"foreign_landed"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked 落地改动不归它:领域开发闸兜底:gideon-deals 会话落地的改动有不归它的:services/x.py ",
+"release sid-1 blocked",
+"park blocked 落地改动不归它:领域开发闸兜底:gideon-deals 会话落地的改动有不归它的:services/x.py(worktree 留着:/nonexistent",
+"event heal_decision action=handoff cause=foreign_landed fault=bl-00000001:foreign_landed:44d16146 item=bl-00000001 note=领域开发会话落地了不归它的改动(派活核验按落地 diff 查归属)",
+"hold_foreign 领域开发会话落地了不归它的改动(派活核验按落地 diff 查归属)"
+]
+},
+"heal-generic-redispatch": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:群晖连接超时,稍后重试 ",
+"release sid-1 blocked",
+"park blocked block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=retry_later cause=transient fault=bl-00000001:transient:bbbd7b64 item=bl-00000001 note=瞬时故障,5 分钟后退避重试",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 瞬时故障,5 分钟后退避重试 False"
+]
+},
+"heal-human": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:b8e3067d"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可 ",
+"release sid-1 blocked",
+"park blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-rep",
+"event heal_decision action=human cause=human fault=bl-00000001:human:8e5a6aac item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"heal-human-notify-fails": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:b8e3067d"
+},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可 ",
+"release sid-1 blocked",
+"park blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-rep",
+"event heal_decision action=human cause=human fault=bl-00000001:human:8e5a6aac item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex False"
+]
+},
+"heal-off": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可 ",
+"release sid-1 blocked",
+"park blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-rep",
+"notify_human human human 自愈关闭 True"
+]
+},
+"heal-probe-satisfied": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可 ",
+"release sid-1 blocked",
+"park blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-rep",
+"event heal_decision action=redispatch cause=human fault=bl-00000001:human:8e5a6aac item=bl-00000001 note=要 Alex 做的那件事已经满足(探测通过),自动接着派",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back doing",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=## [Self-heal: one more round] (dispatch re-dispatched automatically) The previous round did not close: block:需要 Alex 拍板",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"heal-process": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:pre-push 排队等锁 rc 75,没推上去 ",
+"release sid-1 blocked",
+"park blocked block:pre-push 排队等锁 rc 75,没推上去(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=redispatch cause=process_gate fault=bl-00000001:process_gate:c2e2d662 item=bl-00000001 note=卡在开发流程闸「pre-push 没过」,不是要 Alex 做的事,带原文自动续派(第 1 次,满 3 次才报)",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back doing",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=## [Self-heal: stuck on a dev-process gate, keep fixing] (dispatch re-dispatched automatically; this class is never repo",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"heal-queue-same-fault": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:b8e3067d"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可 ",
+"release sid-1 blocked",
+"park blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-rep",
+"event heal_decision action=human cause=human fault=bl-00000001:human:8e5a6aac item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"heal-reopen-fails": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:dev-review 有未修 high/medium 2 条,没修完(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:dev-review 有未修 high/medium 2 条,没修完 ",
+"release sid-1 blocked",
+"park blocked block:dev-review 有未修 high/medium 2 条,没修完(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=redispatch cause=review fault=bl-00000001:review:61e62b21 item=bl-00000001 note=审查还有 high/medium 未修,自动再派同一单接着修 + 复审",
+"unpark",
+"reopen dispatch self-heal: one more round raise",
+"notify_human human human 自愈要重开排期但失败:script: backlog DB error True"
+]
+},
+"heal-reopen-read-back-fails": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:dev-review 有未修 high/medium 2 条,没修完 ",
+"release sid-1 blocked",
+"park blocked block:dev-review 有未修 high/medium 2 条,没修完(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=redispatch cause=review fault=bl-00000001:review:61e62b21 item=bl-00000001 note=审查还有 high/medium 未修,自动再派同一单接着修 + 复审",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back raise",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=## [Self-heal: keep fixing + re-review] (dispatch re-dispatched automatically; the previous round did not close) Previou",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"heal-review-stalls": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:dev-review 有未修 high/medium 2 条,没修完(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:dev-review 有未修 high/medium 2 条,没修完 ",
+"release sid-1 blocked",
+"park blocked block:dev-review 有未修 high/medium 2 条,没修完(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=redispatch cause=review fault=bl-00000001:review:61e62b21 item=bl-00000001 note=审查还有 high/medium 未修,自动再派同一单接着修 + 复审",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back doing",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=## [Self-heal: keep fixing + re-review] (dispatch re-dispatched automatically; the previous round did not close) Previou",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:dev-review 有未修 high/medium 2 条,没修完 ",
+"release sid-2 blocked",
+"park blocked block:dev-review 有未修 high/medium 2 条,没修完(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=redispatch cause=review fault=bl-00000001:review:61e62b21 item=bl-00000001 note=审查还有 high/medium 未修,自动再派同一单接着修 + 复审",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back doing",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-3 rc 0 extra=## [Self-heal: keep fixing + re-review] (dispatch re-dispatched automatically; the previous round did not close) Previou",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:dev-review 有未修 high/medium 2 条,没修完 ",
+"release sid-3 blocked",
+"park blocked block:dev-review 有未修 high/medium 2 条,没修完(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=stall cause=review fault=bl-00000001:review:61e62b21 item=bl-00000001 note=连续 2 轮零提交或未修数不降,没在收敛",
+"notify_human stall review 连续 2 轮零提交或未修数不降,没在收敛 True"
+]
+},
+"heal-review-then-verified": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:dev-review 有未修 high/medium 2 条,没修完 ",
+"release sid-1 blocked",
+"park blocked block:dev-review 有未修 high/medium 2 条,没修完(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=redispatch cause=review fault=bl-00000001:review:61e62b21 item=bl-00000001 note=审查还有 high/medium 未修,自动再派同一单接着修 + 复审",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back doing",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=## [Self-heal: keep fixing + re-review] (dispatch re-dispatched automatically; the previous round did not close) Previou",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"heal-same-fault-trips-breaker": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:b8e3067d"
+},
+"handled": [],
+"last_kinds": [],
+"tripped": true
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可 ",
+"release sid-1 blocked",
+"park blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-rep",
+"event heal_decision action=human cause=human fault=bl-00000001:human:8e5a6aac item=bl-00000001 note=需要 Alex",
+"event heal_same_fault item=bl-00000001 sig=human:b8e3067d"
+]
+},
+"heal-then-leg-keeps-instruction": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "codex",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=1200 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:dev-review 有未修 high/medium 2 条,没修完 ",
+"release sid-1 blocked",
+"park blocked block:dev-review 有未修 high/medium 2 条,没修完(worktree 留着:/nonexistent/gideon-replay/",
+"event heal_decision action=redispatch cause=review fault=bl-00000001:review:61e62b21 item=bl-00000001 note=审查还有 high/medium 未修,自动再派同一单接着修 + 复审",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back doing",
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-2 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick= leg=1200 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"backlog.read_back doing",
+"release sid-2 leg_switch",
+"event leg_switch engine=agy item=bl-00000001 skip=['agy'] why=leg_switch: agy hit a usage limit, earliest recovery <ts>",
+"pick_engine codex skip=agy avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-3 rc 0 extra=## [Self-heal: keep fixing + re-review] (dispatch re-dispatched automatically; the previous round did not close) Previou",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=1200 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-3 verified",
+"clear_faults"
+]
+},
+"heal-transient-backoff": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:群晖连接超时,稍后重试 ",
+"release sid-1 blocked",
+"park blocked block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=retry_later cause=transient fault=bl-00000001:transient:bbbd7b64 item=bl-00000001 note=瞬时故障,5 分钟后退避重试",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 瞬时故障,5 分钟后退避重试 True"
+]
+},
+"heal-transient-reopen-fails": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "transient:b4144d56"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:群晖连接超时,稍后重试 ",
+"release sid-1 blocked",
+"park blocked block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=retry_later cause=transient fault=bl-00000001:transient:bbbd7b64 item=bl-00000001 note=瞬时故障,5 分钟后退避重试",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 瞬时故障,5 分钟后退避重试 raise",
+"notify_human human transient 退避重试要重开排期但失败 True"
+]
+},
+"leg-same-engine-again": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "engine switch did not happen: agy has no usable slot for the first run ()",
+"engine": "agy",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:f81f0300"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc -1005 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=-1005",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"backlog.read_back doing",
+"release sid-1 leg_switch",
+"event leg_switch engine=agy item=bl-00000001 skip=['agy'] why=agy has no usable slot for the first run ()",
+"pick_engine agy skip=agy avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-2 rc -1005 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=-1005",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"backlog.read_back doing",
+"release sid-2 leg_switch",
+"park blocked engine switch did not happen: agy has no usable slot for the first run ()",
+"event heal_decision action=human cause=human fault=bl-00000001:human:f81f0300 item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"no-session": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "会话没起来 rc=1,看 /nonexistent/gideon-replay/relay/sid-1/run-000.json",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "unverified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 1 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=1",
+"first_run_fault 1",
+"release sid-1 unverified",
+"park unverified 会话没起来 rc=1,看 /nonexistent/gideon-replay/relay/sid-1/run-000.json",
+"event heal_decision action=retry_later cause=transient fault=bl-00000001:transient:48796aad item=bl-00000001 note=瞬时故障,5 分钟后退避重试",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 瞬时故障,5 分钟后退避重试 True"
+]
+},
+"no-session-heal-off": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "会话没起来 rc=1,看 /nonexistent/gideon-replay/relay/sid-1/run-000.json",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "unverified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 1 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=1",
+"first_run_fault 1",
+"release sid-1 unverified",
+"park unverified 会话没起来 rc=1,看 /nonexistent/gideon-replay/relay/sid-1/run-000.json",
+"notify_human human human 自愈关闭 True"
+]
+},
+"no-session-limited-leg": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 1 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=1",
+"first_run_fault 1",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"backlog.read_back doing",
+"release sid-1 leg_switch",
+"event leg_switch engine=codex item=bl-00000001 skip=['codex'] why=codex first run hit a rate limit: usage limit",
+"pick_engine claude skip=codex avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=## Relay (the previous leg codex stopped halfway on quota) The previous session (codex) hit its quota midway: the worktr",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=1200 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"no-session-limited-short-wait": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "codex",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "account:codex:c1:limited"
+},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 1 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=1",
+"first_run_fault 1",
+"release sid-1 unverified",
+"backlog.read_back doing",
+"event account_fault account=c1 cause=limited engine=codex item=bl-00000001 n=1 sig=account:codex:c1:limited",
+"sleep 60",
+"sleep 40",
+"backlog.read_back doing",
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-2 rc 0 extra=## [Resume on a new account] (dispatch re-dispatched automatically) The previous session stopped before finishing becaus",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=1200 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"no-session-ops": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-calendar",
+"detail": "会话没起来 rc=1,看 /nonexistent/gideon-replay/relay/sid-1/run-000.json",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "unverified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 1 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=1",
+"first_run_fault 1",
+"release sid-1 unverified",
+"park unverified 会话没起来 rc=1,看 /nonexistent/gideon-replay/relay/sid-1/run-000.json",
+"event heal_decision action=retry_later cause=transient fault=bl-00000001:transient:48796aad item=bl-00000001 note=瞬时故障,5 分钟后退避重试",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 瞬时故障,5 分钟后退避重试 True"
+]
+},
+"ops-leg-same-engine": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-calendar",
+"detail": "engine switch did not happen: agy has no usable slot for the first run ()",
+"engine": "agy",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:f81f0300"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc -1005 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=-1005",
+"verify unverified 未 done:排期状态是 doing,不是 done ops",
+"backlog.read_back doing",
+"release sid-1 leg_switch",
+"event leg_switch engine=agy item=bl-00000001 skip=['agy'] why=agy has no usable slot for the first run ()",
+"pick_engine agy skip=agy avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-2 rc -1005 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=-1005",
+"verify unverified 未 done:排期状态是 doing,不是 done ops",
+"backlog.read_back doing",
+"release sid-2 leg_switch",
+"park blocked engine switch did not happen: agy has no usable slot for the first run ()",
+"event heal_decision action=human cause=human fault=bl-00000001:human:f81f0300 item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"rebase-abort-fails": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "unverified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done",
+"rebase_conflict"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run stalled: rebase kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 unverified",
+"park unverified 未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"backlog.read_back doing",
+"abort_rebase False",
+"handoff session rebase 恢复条件未满足或同一冲突再次出现，请核对 worktree 和已有解决结果"
+]
+},
+"rebase-abort-redispatch": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run stalled: rebase kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 unverified",
+"park unverified 未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"backlog.read_back doing",
+"abort_rebase True",
+"event heal_decision action=redispatch cause=rebase_conflict fault=bl-00000001:rebase_conflict:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb item=bl-00000001 note=已自动中止冲突中的 rebase，读回原分支和提交",
+"backlog.read_back doing",
+"unpark",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=[dispatch self-heal] The conflicted rebase was aborted and the original branch and commit verified as restored. Run git ",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"rebase-item-blocked": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "unverified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [
+"not_done",
+"rebase_conflict"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run stalled: rebase kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 unverified",
+"park unverified 未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"backlog.read_back blocked"
+]
+},
+"rebase-item-read-fails": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "unverified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [
+"not_done",
+"rebase_conflict"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run stalled: rebase kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 unverified",
+"park unverified 未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"backlog.read_back raise"
+]
+},
+"rebase-resume-item-done": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "unverified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [
+"not_done",
+"rebase_conflict"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run stalled: rebase kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 unverified",
+"park unverified 未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"backlog.read_back doing",
+"abort_rebase True",
+"event heal_decision action=redispatch cause=rebase_conflict fault=bl-00000001:rebase_conflict:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb item=bl-00000001 note=已自动中止冲突中的 rebase，读回原分支和提交",
+"backlog.read_back done"
+]
+},
+"rebase-resume-read-fails": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "unverified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [
+"not_done",
+"rebase_conflict"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run stalled: rebase kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 unverified",
+"park unverified 未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"backlog.read_back doing",
+"abort_rebase True",
+"event heal_decision action=redispatch cause=rebase_conflict fault=bl-00000001:rebase_conflict:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb item=bl-00000001 note=已自动中止冲突中的 rebase，读回原分支和提交",
+"backlog.read_back raise"
+]
+},
+"rebase-stalled-repaired": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [
+"rebase_conflict"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run stalled: rebase kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"relay_event dispatch_repair item=bl-00000001 problems=['未 done:未 done:排期状态是 doing,不是 done'] round=1",
+"relay.run done: ok kick=verify_repair_1 leg=0 gone=False last=u1 [gideon-dev dispatch verification failed · repair round 1/2]",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"rebase-twice": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "unverified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done",
+"rebase_conflict"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run stalled: rebase kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 unverified",
+"park unverified 未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"backlog.read_back doing",
+"abort_rebase True",
+"event heal_decision action=redispatch cause=rebase_conflict fault=bl-00000001:rebase_conflict:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb item=bl-00000001 note=已自动中止冲突中的 rebase，读回原分支和提交",
+"backlog.read_back doing",
+"unpark",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=[dispatch self-heal] The conflicted rebase was aborted and the original branch and commit verified as restored. Run git ",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run stalled: rebase kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-2 unverified",
+"park unverified 未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"backlog.read_back doing",
+"handoff session rebase 恢复条件未满足或同一冲突再次出现，请核对 worktree 和已有解决结果"
+]
+},
+"repair-once": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"relay_event dispatch_repair item=bl-00000001 problems=['未 done:未 done:排期状态是 doing,不是 done'] round=1",
+"relay.run done: ok kick=verify_repair_1 leg=0 gone=False last=u1 [gideon-dev dispatch verification failed · repair round 1/2]",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"repair-ops": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-calendar",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are gideon-calendar, w",
+"verify unverified 未 done:排期状态是 doing,不是 done ops",
+"relay_event dispatch_repair item=bl-00000001 problems=['未 done:未 done:排期状态是 doing,不是 done'] round=1",
+"relay.run done: ok kick=verify_repair_1 leg=0 gone=False last=u1 [gideon-dev dispatch verification failed · repair round 1/2]",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ops",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"repair-then-verified-cleanup-note": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过 (cleanup: main worktree could not fast-forward)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"relay_event dispatch_repair item=bl-00000001 problems=['未 done:未 done:排期状态是 doing,不是 done'] round=1",
+"relay.run done: ok kick=verify_repair_1 leg=0 gone=False last=u1 [gideon-dev dispatch verification failed · repair round 1/2]",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup main worktree could not fast-forward",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"repair-then-watch-leg": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "codex",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=1200 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"relay_event dispatch_repair item=bl-00000001 problems=['未 done:未 done:排期状态是 doing,不是 done'] round=1",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick=verify_repair_1 leg=1200 gone=False last=u1 [gideon-dev dispatch verification failed · repair round 1/2]",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"backlog.read_back doing",
+"release sid-1 leg_switch",
+"event leg_switch engine=agy item=bl-00000001 skip=['agy'] why=leg_switch: agy hit a usage limit, earliest recovery <ts>",
+"pick_engine codex skip=agy avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-2 rc 0 extra=## Relay (the previous leg agy stopped halfway on quota) The previous session (agy) hit its quota midway: the worktree m",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=1200 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"repair-twice-still-bad": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "核验没过,修复 2 轮仍不过:未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:c015abd0"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"relay_event dispatch_repair item=bl-00000001 problems=['未 done:未 done:排期状态是 doing,不是 done'] round=1",
+"relay.run done: ok kick=verify_repair_1 leg=0 gone=False last=u1 [gideon-dev dispatch verification failed · repair round 1/2]",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"relay_event dispatch_repair item=bl-00000001 problems=['未 done:未 done:排期状态是 doing,不是 done'] round=2",
+"relay.run done: ok kick=verify_repair_2 leg=0 gone=False last=u1 [gideon-dev dispatch verification failed · repair round 2/2]",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 blocked",
+"park blocked 核验没过,修复 2 轮仍不过:未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay",
+"event heal_decision action=human cause=human fault=bl-00000001:human:dffe471f item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"repeat-await-live-reported": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:等实测:下次充电时看一眼 Elsa 私信(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:等实测:下次充电时看一眼 Elsa 私信(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:等实测:下次充电时看一眼 Elsa 私信 ",
+"release sid-1 blocked",
+"park blocked block:等实测:下次充电时看一眼 Elsa 私信(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=await_live cause=await_live fault=bl-00000001:await_live:98aadb37 item=bl-00000001 note=代码已上线,只差真实事件验收",
+"event heal_await_live ask=下次充电时看一眼 Elsa 私信(worktree 留着:) fault=bl-00000001:await_live:98aadb37 item=bl-00000001",
+"backlog.transition note 等实测:下次充电时看一眼 Elsa 私信(worktree 留着:)(代码已上线,只差真实事件验收;对就 done,不对就 reopen)",
+"notify_human await_live await_live 代码已上线,只差真实事件验收 True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:等实测:下次充电时看一眼 Elsa 私信 ",
+"release sid-2 blocked",
+"park blocked block:等实测:下次充电时看一眼 Elsa 私信(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=await_live cause=await_live fault=bl-00000001:await_live:98aadb37 item=bl-00000001 note=代码已上线,只差真实事件验收",
+"event heal_await_live ask=下次充电时看一眼 Elsa 私信(worktree 留着:) fault=bl-00000001:await_live:98aadb37 item=bl-00000001",
+"backlog.transition note 等实测:下次充电时看一眼 Elsa 私信(worktree 留着:)(代码已上线,只差真实事件验收;对就 done,不对就 reopen)"
+]
+},
+"repeat-cloudflare": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "blocked: Failed to authenticate. API Error: 403 Attention Required! | Cloudflare(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "blocked: Failed to authenticate. API Error: 403 Attention Required! | Cloudflare(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "blocked: Failed to authenticate. API Error: 403 Attention Required! | Cloudflare(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "blocked: Failed to authenticate. API Error: 403 Attention Required! | Cloudflare(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-4"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked blocked: Failed to authenticate. API Error: 403 Attention Required! | Cloudflare ",
+"release sid-1 blocked",
+"park blocked blocked: Failed to authenticate. API Error: 403 Attention Required! | Cloudflare",
+"event heal_decision action=retry_later cause=transient fault=bl-00000001:transient:f036f579 item=bl-00000001 note=Cloudflare 临时拦截,5 分钟后退避重派",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: Cloudflare 临时拦截,5 分钟后退避重派 True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked blocked: Failed to authenticate. API Error: 403 Attention Required! | Cloudflare ",
+"release sid-2 blocked",
+"park blocked blocked: Failed to authenticate. API Error: 403 Attention Required! | Cloudflare",
+"event heal_decision action=retry_later cause=transient fault=bl-00000001:transient:f036f579 item=bl-00000001 note=Cloudflare 临时拦截,15 分钟后退避重派",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: Cloudflare 临时拦截,15 分钟后退避重派 True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-3 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked blocked: Failed to authenticate. API Error: 403 Attention Required! | Cloudflare ",
+"release sid-3 blocked",
+"park blocked blocked: Failed to authenticate. API Error: 403 Attention Required! | Cloudflare",
+"event heal_decision action=handoff cause=transient fault=bl-00000001:transient:f036f579 item=bl-00000001 note=Cloudflare 持续拦截,连续 3 拍退避重派仍不行,交主会话查出口网络",
+"handoff transient Cloudflare 持续拦截,连续 3 拍退避重派仍不行,交主会话查出口网络",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-4 why=script",
+"claim sid-4 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-4 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked blocked: Failed to authenticate. API Error: 403 Attention Required! | Cloudflare ",
+"release sid-4 blocked",
+"park blocked blocked: Failed to authenticate. API Error: 403 Attention Required! | Cloudflare",
+"event heal_decision action=handoff cause=transient fault=bl-00000001:transient:f036f579 item=bl-00000001 note=Cloudflare 持续拦截,连续 4 拍退避重派仍不行,交主会话查出口网络",
+"handoff transient Cloudflare 持续拦截,连续 4 拍退避重派仍不行,交主会话查出口网络"
+]
+},
+"repeat-deploy-busy": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-4"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-5"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-6"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-7"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-1 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy False 机器人在忙,稍后",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 机器人在忙,10 分钟后自动重试部署 True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-2 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy False 机器人在忙,稍后",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 机器人在忙,10 分钟后自动重试部署 True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-3 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-3 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy False 机器人在忙,稍后",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 机器人在忙,10 分钟后自动重试部署 True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-4 why=script",
+"claim sid-4 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-4 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-4 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy False 机器人在忙,稍后",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 机器人在忙,10 分钟后自动重试部署 True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-5 why=script",
+"claim sid-5 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-5 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-5 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy False 机器人在忙,稍后",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 机器人在忙,10 分钟后自动重试部署 True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-6 why=script",
+"claim sid-6 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-6 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-6 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy False 机器人在忙,稍后",
+"notify_human human deploy 服务连续 6 次都在忙,一直没能重启 True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-7 why=script",
+"claim sid-7 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-7 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-7 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy False 机器人在忙,稍后",
+"notify_human human deploy 服务连续 7 次都在忙,一直没能重启 True"
+]
+},
+"repeat-deploy-never-ok": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-4"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-1 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy False 读回仍旧版本",
+"notify_human human deploy 自动执行部署步骤没过(读回仍不对) True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-2 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy False 读回仍旧版本",
+"notify_human human deploy 自动执行部署步骤没过(读回仍不对) True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-3 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-3 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy False 读回仍旧版本",
+"notify_human human deploy 自动执行部署步骤没过(读回仍不对) True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-4 why=script",
+"claim sid-4 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-4 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码 ",
+"release sid-4 blocked",
+"park blocked block:代码已提交推送;常驻服务还在跑旧版本:feishu-bot 需要重启换码(worktree 留着:/nonexistent/gideon-repla",
+"event heal_decision action=human cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤自动执行多次仍没过",
+"notify_human human deploy 收尾部署步骤自动执行多次仍没过 True"
+]
+},
+"repeat-fix-handoff": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:主会话:ssh 到 server 补后台开关后解除(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:主会话:ssh 到 server 补后台开关后解除(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:主会话:ssh 到 server 补后台开关后解除(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:主会话:ssh 到 server 补后台开关后解除 ",
+"release sid-1 blocked",
+"park blocked block:主会话:ssh 到 server 补后台开关后解除(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=fix cause=session fault=bl-00000001:session:fcbdc4c2 item=bl-00000001 note=卡点是主会话能做的事,交修复会话自己做",
+"run_fix handoff",
+"handoff session 没修成",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:主会话:ssh 到 server 补后台开关后解除 ",
+"release sid-2 blocked",
+"park blocked block:主会话:ssh 到 server 补后台开关后解除(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=fix cause=session fault=bl-00000001:session:fcbdc4c2 item=bl-00000001 note=卡点是主会话能做的事,交修复会话自己做",
+"run_fix handoff",
+"handoff session 没修成",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-3 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:主会话:ssh 到 server 补后台开关后解除 ",
+"release sid-3 blocked",
+"park blocked block:主会话:ssh 到 server 补后台开关后解除(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=handoff cause=session fault=bl-00000001:session:fcbdc4c2 item=bl-00000001 note=修复会话已接手 2 次,仍卡在主会话侧",
+"handoff session 修复会话已接手 2 次,仍卡在主会话侧"
+]
+},
+"repeat-human-goes-quiet": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:b8e3067d"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可 ",
+"release sid-1 blocked",
+"park blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-rep",
+"event heal_decision action=human cause=human fault=bl-00000001:human:8e5a6aac item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可 ",
+"release sid-2 blocked",
+"park blocked block:需要 Alex 拍板:server 上的免密授权要不要收紧;他回一个字母即可(worktree 留着:/nonexistent/gideon-rep",
+"event heal_decision action=quiet cause=human fault=bl-00000001:human:8e5a6aac item=bl-00000001 note=需要 Alex"
+]
+},
+"repeat-process-gate": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:pre-push 排队等锁 rc 75,没推上去(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:pre-push 排队等锁 rc 75,没推上去(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-6"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:pre-push 排队等锁 rc 75,没推上去 ",
+"release sid-1 blocked",
+"park blocked block:pre-push 排队等锁 rc 75,没推上去(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=redispatch cause=process_gate fault=bl-00000001:process_gate:c2e2d662 item=bl-00000001 note=卡在开发流程闸「pre-push 没过」,不是要 Alex 做的事,带原文自动续派(第 1 次,满 3 次才报)",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back doing",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=## [Self-heal: stuck on a dev-process gate, keep fixing] (dispatch re-dispatched automatically; this class is never repo",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:pre-push 排队等锁 rc 75,没推上去 ",
+"release sid-2 blocked",
+"park blocked block:pre-push 排队等锁 rc 75,没推上去(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=redispatch cause=process_gate fault=bl-00000001:process_gate:c2e2d662 item=bl-00000001 note=卡在开发流程闸「pre-push 没过」,不是要 Alex 做的事,带原文自动续派(第 2 次,满 3 次才报)",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back doing",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-3 rc 0 extra=## [Self-heal: stuck on a dev-process gate, keep fixing] (dispatch re-dispatched automatically; this class is never repo",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:pre-push 排队等锁 rc 75,没推上去 ",
+"release sid-3 blocked",
+"park blocked block:pre-push 排队等锁 rc 75,没推上去(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=human cause=process_gate fault=bl-00000001:process_gate:c2e2d662 item=bl-00000001 note=开发流程闸「pre-push 没过」连续 3 次自动续修仍过不去",
+"notify_human human process_gate 开发流程闸「pre-push 没过」连续 3 次自动续修仍过不去 True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-4 why=script",
+"claim sid-4 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-4 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:pre-push 排队等锁 rc 75,没推上去 ",
+"release sid-4 blocked",
+"park blocked block:pre-push 排队等锁 rc 75,没推上去(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=redispatch cause=process_gate fault=bl-00000001:process_gate:c2e2d662 item=bl-00000001 note=卡在开发流程闸「pre-push 没过」,不是要 Alex 做的事,带原文自动续派(第 1 次,满 3 次才报)",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back doing",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-5 why=script",
+"claim sid-5 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-5 rc 0 extra=## [Self-heal: stuck on a dev-process gate, keep fixing] (dispatch re-dispatched automatically; this class is never repo",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:pre-push 排队等锁 rc 75,没推上去 ",
+"release sid-5 blocked",
+"park blocked block:pre-push 排队等锁 rc 75,没推上去(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=redispatch cause=process_gate fault=bl-00000001:process_gate:c2e2d662 item=bl-00000001 note=卡在开发流程闸「pre-push 没过」,不是要 Alex 做的事,带原文自动续派(第 2 次,满 3 次才报)",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back doing",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-6 why=script",
+"claim sid-6 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-6 rc 0 extra=## [Self-heal: stuck on a dev-process gate, keep fixing] (dispatch re-dispatched automatically; this class is never repo",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:pre-push 排队等锁 rc 75,没推上去 ",
+"release sid-6 blocked",
+"park blocked block:pre-push 排队等锁 rc 75,没推上去(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=human cause=process_gate fault=bl-00000001:process_gate:c2e2d662 item=bl-00000001 note=开发流程闸「pre-push 没过」连续 3 次自动续修仍过不去",
+"notify_human human process_gate 开发流程闸「pre-push 没过」连续 3 次自动续修仍过不去 True"
+]
+},
+"repeat-transient-persists": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-3"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "transient:b4144d56"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-4"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:群晖连接超时,稍后重试 ",
+"release sid-1 blocked",
+"park blocked block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=retry_later cause=transient fault=bl-00000001:transient:bbbd7b64 item=bl-00000001 note=瞬时故障,5 分钟后退避重试",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 瞬时故障,5 分钟后退避重试 True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:群晖连接超时,稍后重试 ",
+"release sid-2 blocked",
+"park blocked block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=retry_later cause=transient fault=bl-00000001:transient:bbbd7b64 item=bl-00000001 note=瞬时故障,15 分钟后退避重试",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 瞬时故障,15 分钟后退避重试 True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-3 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:群晖连接超时,稍后重试 ",
+"release sid-3 blocked",
+"park blocked block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=human cause=transient fault=bl-00000001:transient:bbbd7b64 item=bl-00000001 note=同一瞬时故障连续 3 拍仍不好",
+"notify_human human transient 同一瞬时故障连续 3 拍仍不好 True",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-4 why=script",
+"claim sid-4 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-4 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:群晖连接超时,稍后重试 ",
+"release sid-4 blocked",
+"park blocked block:群晖连接超时,稍后重试(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=quiet cause=transient fault=bl-00000001:transient:bbbd7b64 item=bl-00000001 note=同一瞬时故障连续 4 拍仍不好"
+]
+},
+"repeat-wait-other": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:等 bl-12345678 做完才能接着做(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+},
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "block:等 bl-12345678 做完才能接着做(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [
+"bl-00000001"
+],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:等 bl-12345678 做完才能接着做 ",
+"release sid-1 blocked",
+"park blocked block:等 bl-12345678 做完才能接着做(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=handoff cause=waiting fault=bl-00000001:waiting:12625ba3 item=bl-00000001 note=在等前置先做完(等 bl-12345678),不是要 Alex 做的事",
+"handoff waiting 在等前置先做完(等 bl-12345678),不是要 Alex 做的事",
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-2 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked block:等 bl-12345678 做完才能接着做 ",
+"release sid-2 blocked",
+"park blocked block:等 bl-12345678 做完才能接着做(worktree 留着:/nonexistent/gideon-replay/wt)",
+"event heal_decision action=handoff cause=waiting fault=bl-00000001:waiting:12625ba3 item=bl-00000001 note=在等前置先做完(等 bl-12345678),不是要 Alex 做的事",
+"handoff waiting 在等前置先做完(等 bl-12345678),不是要 Alex 做的事"
+]
+},
+"session-block-not-repaired": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "blocked: 要 Alex 点确认;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:859414d2"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run blocked: 要 Alex 点确认 kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"release sid-1 blocked",
+"park blocked blocked: 要 Alex 点确认;未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-r",
+"event heal_decision action=human cause=human fault=bl-00000001:human:2585b803 item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"short-wait-then-human-dropped": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "会话没起来 rc=1,看 /nonexistent/gideon-replay/relay/sid-1/run-000.json",
+"engine": "codex",
+"fault": {
+"account": "c1",
+"detail": "usage limit",
+"engine": "codex",
+"kind": "limited",
+"stay_engine": true,
+"wait_until": 1796126500.0
+},
+"item": "bl-00000001",
+"result": "unverified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 1 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=1",
+"first_run_fault 1",
+"release sid-1 unverified",
+"backlog.read_back doing",
+"event account_fault account=c1 cause=limited engine=codex item=bl-00000001 n=1 sig=account:codex:c1:limited",
+"sleep 60",
+"sleep 40",
+"backlog.read_back dropped",
+"event account_fault_skipped item=bl-00000001 status=dropped",
+"park unverified 会话没起来 rc=1,看 /nonexistent/gideon-replay/relay/sid-1/run-000.json",
+"event heal_decision action=retry_later cause=transient fault=bl-00000001:transient:48796aad item=bl-00000001 note=瞬时故障,5 分钟后退避重试",
+"retry_set <ts>",
+"unpark",
+"reopen dispatch self-heal: 瞬时故障,5 分钟后退避重试 True"
+]
+},
+"signal-killed-marks-gone": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "实测:ok",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc -9 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=-9",
+"timeout_report 0",
+"relay.run done: ok kick= leg=0 gone=True last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 实测:ok ",
+"cleanup ",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"state-unknown-keeps-uuid": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "实测:ok",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last= [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 实测:ok ",
+"cleanup ",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"verified-claude": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"verified-codex-cleanup-note": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "实测:ok (cleanup: main worktree could not fast-forward)",
+"engine": "codex",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 实测:ok ",
+"cleanup main worktree could not fast-forward",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"verified-ops": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-calendar",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are gideon-calendar, w",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ops",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"watch-leg-already-done": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过 (cleanup: worktree not removed)",
+"engine": "agy",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup worktree not removed",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"watch-leg-done-unverified": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "verification before engine switch: item is done, not handed on (leg_switch: agy hit a usage limit, earliest recovery 2026-12-13T13:31+00:00);service_stale:常驻服务还在跑旧版本:feishu-bot(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "agy",
+"fault": null,
+"item": "bl-00000001",
+"result": "unverified",
+"session_id": "sid-4"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"service_stale"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified service_stale:常驻服务还在跑旧版本:feishu-bot ",
+"backlog.read_back done",
+"release sid-1 unverified",
+"park unverified verification before engine switch: item is done, not handed on (leg_switch: agy ",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy True 服务已在跑新版本(读回)",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back done",
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-2 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified service_stale:常驻服务还在跑旧版本:feishu-bot ",
+"backlog.read_back done",
+"release sid-2 unverified",
+"park unverified verification before engine switch: item is done, not handed on (leg_switch: agy ",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy True 服务已在跑新版本(读回)",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back done",
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-3 why=script",
+"claim sid-3 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-3 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified service_stale:常驻服务还在跑旧版本:feishu-bot ",
+"backlog.read_back done",
+"release sid-3 unverified",
+"park unverified verification before engine switch: item is done, not handed on (leg_switch: agy ",
+"event heal_decision action=deploy cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤(重启 / 生成物)自动执行并读回",
+"run_deploy True 服务已在跑新版本(读回)",
+"unpark",
+"reopen dispatch self-heal: one more round True",
+"backlog.read_back done",
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-4 why=script",
+"claim sid-4 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-4 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified service_stale:常驻服务还在跑旧版本:feishu-bot ",
+"backlog.read_back done",
+"release sid-4 unverified",
+"park unverified verification before engine switch: item is done, not handed on (leg_switch: agy ",
+"event heal_decision action=human cause=deploy fault=bl-00000001:deploy:b0d51b9f item=bl-00000001 note=收尾部署步骤自动执行多次仍没过",
+"notify_human human deploy 收尾部署步骤自动执行多次仍没过 True"
+]
+},
+"watch-leg-foreign": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "verification before engine switch: item is doing, not handed on (leg_switch: agy hit a usage limit, earliest recovery 2026-12-13T13:31+00:00);落地改动不归它:领域开发闸兜底:gideon-deals 会话落地的改动有不归它的:services/x.py(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "agy",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [
+"foreign_landed"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify blocked 落地改动不归它:领域开发闸兜底:gideon-deals 会话落地的改动有不归它的:services/x.py ",
+"backlog.read_back doing",
+"release sid-1 blocked",
+"park blocked verification before engine switch: item is doing, not handed on (leg_switch: agy",
+"event heal_decision action=handoff cause=foreign_landed fault=bl-00000001:foreign_landed:44d16146 item=bl-00000001 note=领域开发会话落地了不归它的改动(派活核验按落地 diff 查归属)",
+"hold_foreign 领域开发会话落地了不归它的改动(派活核验按落地 diff 查归属)"
+]
+},
+"watch-leg-item-blocked": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "verification before engine switch: item is blocked, not handed on (leg_switch: agy hit a usage limit, earliest recovery 2026-12-13T13:31+00:00);未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "agy",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:ebef9148"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"backlog.read_back blocked",
+"release sid-1 blocked",
+"park blocked verification before engine switch: item is blocked, not handed on (leg_switch: a",
+"event heal_decision action=human cause=human fault=bl-00000001:human:70c3ffc5 item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"watch-leg-ops": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-calendar",
+"detail": "engine switch did not happen: leg_switch: agy hit a usage limit, earliest recovery 2026-12-13T13:31+00:00",
+"engine": "agy",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:323822eb"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are gideon-calendar, w",
+"verify unverified 未 done:排期状态是 doing,不是 done ops",
+"backlog.read_back open",
+"release sid-1 leg_switch",
+"event leg_switch engine=agy item=bl-00000001 skip=['agy'] why=leg_switch: agy hit a usage limit, earliest recovery <ts>",
+"pick_engine agy skip=agy avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-2 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are gideon-calendar, w",
+"verify unverified 未 done:排期状态是 doing,不是 done ops",
+"backlog.read_back open",
+"release sid-2 leg_switch",
+"park blocked engine switch did not happen: leg_switch: agy hit a usage limit, earliest recove",
+"event heal_decision action=human cause=human fault=bl-00000001:human:da0c043e item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"watch-leg-read-fails": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "verification before engine switch: item is unreadable, not handed on (leg_switch: agy hit a usage limit, earliest recovery 2026-12-13T13:31+00:00);未 done:排期状态是 doing,不是 done(worktree 留着:/nonexistent/gideon-replay/wt)",
+"engine": "agy",
+"fault": null,
+"item": "bl-00000001",
+"result": "blocked",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {
+"bl-00000001": "human:f73e16e5"
+},
+"handled": [
+"bl-00000001"
+],
+"last_kinds": [
+"not_done"
+],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"backlog.read_back raise",
+"release sid-1 blocked",
+"park blocked verification before engine switch: item is unreadable, not handed on (leg_switch",
+"event heal_decision action=human cause=human fault=bl-00000001:human:499ce0bf item=bl-00000001 note=需要 Alex",
+"notify_human human human 需要 Alex True"
+]
+},
+"watch-leg-then-verified": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "codex",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-2"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick= leg=1200 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify unverified 未 done:排期状态是 doing,不是 done ",
+"backlog.read_back doing",
+"release sid-1 leg_switch",
+"event leg_switch engine=agy item=bl-00000001 skip=['agy'] why=leg_switch: agy hit a usage limit, earliest recovery <ts>",
+"pick_engine codex skip=agy avoid=",
+"event engine_choice engine=codex item=bl-00000001 session=sid-2 why=script",
+"claim sid-2 codex ",
+"relay_event engine_choice engine=codex",
+"first_run sid-2 rc 0 extra=## Relay (the previous leg agy stopped halfway on quota) The previous session (agy) hit its quota midway: the worktree m",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=1200 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-2 verified",
+"clear_faults"
+]
+},
+"watch-leg-verified-cleanup-note": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过 (cleanup: branch not deleted)",
+"engine": "agy",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine agy skip= avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run leg_switch: agy hit a usage limit, earliest recovery <ts> kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup branch not deleted",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"watch-progress-hook": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "提交 abc 已在 origin/main;实测:跑过",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine claude skip= avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"check_rebase_progress",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 提交 abc 已在 origin/main;实测:跑过 ",
+"cleanup ",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"worktree-problem-fallback-claude": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "实测:ok",
+"engine": "claude",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"pick_engine codex skip=codex avoid=",
+"event engine_choice engine=claude item=bl-00000001 session=sid-1 why=script; but no hooks, using claude instead",
+"claim sid-1 claude ",
+"relay_event engine_choice engine=claude",
+"first_run sid-1 rc 0 extra=",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 实测:ok ",
+"cleanup ",
+"release sid-1 verified",
+"clear_faults"
+]
+},
+"worktree-problem-next-engine": {
+"runs": [
+{
+"outcome": {
+"agent": "gideon-dev",
+"detail": "实测:ok",
+"engine": "agy",
+"fault": null,
+"item": "bl-00000001",
+"result": "verified",
+"session_id": "sid-1"
+},
+"state": {
+"avoid": {},
+"edge": [],
+"fault_sig": {},
+"handled": [],
+"last_kinds": [],
+"tripped": false
+}
+}
+],
+"trace": [
+"pick_engine codex skip= avoid=",
+"pick_engine agy skip=codex avoid=",
+"event engine_choice engine=agy item=bl-00000001 session=sid-1 why=script; but no hooks, using agy instead",
+"claim sid-1 agy ",
+"relay_event engine_choice engine=agy",
+"first_run sid-1 rc 0 extra=## You are running inside agy (engine agy) - Reading required files: `read_file` without StartLine / EndLine reads the w",
+"relay_event dispatch_first_run item=bl-00000001 rc=0",
+"relay.run done: ok kick= leg=0 gone=False last=u1 [gideon-dev dispatch auto-resume] You are working on backlog",
+"verify verified 实测:ok ",
+"cleanup ",
+"release sid-1 verified",
+"clear_faults"
+]
+}
+}

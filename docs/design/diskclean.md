@@ -1,23 +1,24 @@
 # Scheduled local disk cleanup for Gideon (diskclean)
 
 Design decision: almost everything on the disks of every machine should be in current use; unused things are cleaned on a schedule.
-Only things **Gideon itself** produced are cleaned here; old versions of shared software (node / npm / claude / codex / brew / pip caches) belong to the dev-harness janitor, ⛔ not here.
+Only things **Gideon itself** produced are cleaned here; old versions of shared software (node / npm / claude / codex / brew / pip caches) belong to `swclean.md`, ⛔ not deleted here.
 Source of truth: `src/gideon/dev/diskclean.py` (criteria and protections) + `config/diskclean.toml` (switch, days, allow-listed dirs).
 
 ## What is cleaned (three kinds)
 
 | Kind | Scope | Delete condition |
 | --- | --- | --- |
-| worktree | `<state dir>/worktrees/bl-*` | backlog item done / dropped with `updated` ≥ `grace_days` (3) days ago; registered in `git worktree list`; `git status --porcelain --ignored=matching` shows only rebuildable caches (`__pycache__/`, `*.pyc`, `.pytest_cache/`, `.rules-gate/`, local backlog / knowledge-card caches — `git worktree remove` deletes ignored files too, so `.venv/`, `secrets*.toml` etc. stay); `git rev-list HEAD --not --remotes` is 0 → `git worktree remove` (⛔ never --force) + delete the `dispatch/<id>` branch already merged into origin/main |
+| worktree | `<state dir>/worktrees/bl-*` | backlog item done / dropped ≥ `grace_days` (3) days ago; registered in `git worktree list`; `git status --porcelain --ignored=matching` shows only rebuildable caches (`__pycache__/`, `*.pyc`, `.pytest_cache/`, `.rules-gate/`, local backlog / knowledge-card caches — `git worktree remove` deletes ignored files too, so `.venv/`, `secrets*.toml` etc. stay); `git rev-list HEAD --not --remotes` is 0 → `git worktree remove` (⛔ never --force) + delete the `dispatch/<id>` branch already merged into origin/main |
+| | item **dropped** with unpushed commits | deleted as abandoned: the commits must hang on a local branch; recorded in the backlog notes and read back before deleting (can't record → keep; already recorded → don't repeat) |
 | | unregistered `worktrees/bl-*` containing only `.rules-gate/` | same backlog condition → delete the dir (leftover written back by hooks after worktree removal) |
 | | `worktrees/.gideon-prepush-clean-*` | one-off detached copies from pre-push diagnostics (`pushgate._clean_worktree_rerun`, leaked if the process is killed): newest mtime in the tree ≥ 3 days, clean, HEAD on some branch or remote |
 | allow-listed sweep | **first-level** entries of dirs listed in `[[sweep]]` | name matches `match`, newest mtime in the tree ≥ `days`; entries containing a registered worktree (review's `at-<sha>`) → `git worktree remove` first, then delete the whole dir |
-| local service logs | `log` of this host's services in `config/services.toml` | last written ≥ `[logs].days` (30) days ago; logship watermark same inode and offset == file size; no remaining month files for the service in the stage and empty watermark `sizes` (logship deletes stage month files only after a clean `--checksum` verify — that is the content receipt, not size alone); the Synology reads back cumulative bytes ≥ the local file, and the month file for the UTC month of the last write (or the month 3 hours later) exists and is non-empty; no process in `/proc/*/fd` has it open, and no non-root user has "unreadable fds and can write this file" |
+| local service logs | `log` of this host's services in `config/services.toml` | last written ≥ `[logs].days` (30) days ago; logship watermark has the same inode and offset == size; no month files left in the stage and empty watermark `sizes` (logship deletes them only after a clean `--checksum` verify — the content receipt); the Synology reads back bytes ≥ the local file and the month file of the last write (UTC, or 3 hours later) is non-empty; no process has it open, and no non-root user with unreadable fds could write it |
 
 Current allow-list: `review-*` (14 days), `agents/work/*` (one-off runner cwds, 14 days), `*.bak-*` / `*.bak` in a few dirs (14 days),
 sessions and project dirs under Gideon's own Claude config dirs `agents/claude-home/<account>/projects` (30 days), and shell snapshots / session env / todos / debug / file history / paste cache in the same dirs (30 days).
 
-**Not cleaned**: open / doing / blocked worktrees, worktrees with changes / unpushed commits, `face/` (used by face recognition), `gideon.db`,
+**Not cleaned**: open / doing / blocked worktrees, worktrees with changes, done items' worktrees with unpushed commits, `face/` (used by face recognition), `gideon.db`,
 credentials such as `agents/credentials.json`, the top level of Claude config dirs (`.claude.json` / `settings.json` / `backups/` / `plugins/`),
 `.quarantine-*` (retired secret originals; see `knowledge/gideon-dev/retire-migrated-secret-originals.md`), `~/scratch` (cleaned by hand), `/tmp`.
 
@@ -39,13 +40,11 @@ Local deletion is deterministic: readback "still there" = not deleted; there is 
 
 Scheduled job `diskclean-server` (server, daily at 04:41, `config/services.toml`); Bark (passive, `cleanup` class) when something was actually deleted or errored.
 `history.jsonl` / `last-plan.json` are records shipped to the Synology by logship (`diskclean` in `config/records.toml`).
+The report lists as "stuck" only really blocked items (with the first sentence of the block reason); open / doing are just "N trees in progress"; `backlog-unblock.md` works on the stuck ones daily.
 
 ## Existing-solution evaluation
 
-- Candidates: `tmpreaper` / `tmpwatch` (delete trees by atime/mtime), systemd-tmpfiles (age rules in `/etc/tmpfiles.d`), Claude Code's built-in `cleanupPeriodDays` (only its own current config dir's sessions).
-- Maintenance: systemd-tmpfiles ships with the OS; tmpreaper is low-activity; all only look at age.
-- License: GPL / LGPL, free.
-- Security: none understand git worktrees (may lose unpushed commits), backlog state or "delete only after shipped"; systemd-tmpfiles needs root edits to `/etc`.
+- Candidates: `tmpreaper`, systemd-tmpfiles, Claude Code's `cleanupPeriodDays`: age only; none know worktrees, backlog state or "shipped first".
 - Conclusion: build it, reusing dispatch's worktree convention, logship's watermark and nasprune's rsync listing parser.
 
 ## Source of truth and periodic checks
@@ -55,7 +54,7 @@ Scheduled job `diskclean-server` (server, daily at 04:41, `config/services.toml`
 
 ## How changing facts are derived
 
-- "Unused for how long" is always the **newest** mtime in the whole tree (never the dir's own mtime, which deletions rewrite); worktrees use the backlog `updated` (notes added after done / dropped only postpone, never advance).
+- "Unused for how long" is always the **newest** mtime in the whole tree (never the dir's own mtime, which deletions rewrite); worktrees use the latest done / drop time in the backlog log (`updated` if there is no log; later notes don't postpone).
 - "Log fully shipped" is watermark offset == current size, cross-checked with bytes read back from the Synology.
 
 ## Agent fallback
@@ -67,4 +66,4 @@ No model: all criteria are deterministic. Unjudgeable (backlog unreadable, git f
 - A new dir that accumulates long-lived stuff: add a `[[sweep]]` to `config/diskclean.toml` (the self-check blocks bad dirs); new credential names go into `PROTECTED_NAMES`.
 - To pause real deletion: commit `armed = false` and it becomes a dry run.
 - rc=1 (readback mismatch / git can't remove a locked worktree) → check Bark and the result lines in `history.jsonl`, fix by hand, the next round converges; ⛔ never add --force.
-- Other machines (rusty / friday) hold very little Gideon data (inventory: rusty 196K, friday only the in-use ego-klasso), so it isn't deployed there; add a services.toml entry for that host if needed.
+- Other machines (rusty / friday) hold very little Gideon data, so it isn't deployed there; add a services.toml entry if needed.

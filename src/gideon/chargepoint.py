@@ -286,6 +286,10 @@ class Client:
 
 # ---------------- pricing ----------------
 
+# Keys that don't affect cost: currency, price examples, priceSetBy (who set the price, a label only)
+INFO_KEYS = frozenset({"currencyCode", "estimatedFeeOptions", "priceSetBy"})
+
+
 def parse_price(sp: dict | None) -> dict:
     """station_price → the rules we know how to compute:
     {"currency", "energy": {"per": "HOUR"|"KWH", "amount"} | None, "service": per-session fee, "free_s": free parking seconds
@@ -294,12 +298,12 @@ def parse_price(sp: dict | None) -> dict:
      ok=False the caller must not use it for cost / timing. `unknown` entries end up in family-facing text, so they stay Chinese."""
     out: dict = {"currency": "", "energy": None, "service": 0.0, "free_s": None, "park_rate": None,
                  "guest": None, "unknown": [], "ok": False}
-    if not isinstance(sp, dict) or not sp:
+    if not isinstance(sp, dict) or not any(k not in INFO_KEYS and v not in (None, {}, [], "") for k, v in sp.items()):    # only currency / labels left = no pricing info (⛔ treat as free)
         out["unknown"].append("没有计价信息")
         return out
     out["currency"] = str(sp.get("currencyCode") or "")
     for key, val in sp.items():
-        if key in ("currencyCode", "estimatedFeeOptions"):
+        if key in INFO_KEYS:
             continue
         if key == "energyFee":
             ff = val.get("fixedFee") if isinstance(val, dict) else None

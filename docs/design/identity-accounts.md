@@ -54,6 +54,10 @@ became Sam.
 | Speaker `actor_for_principal` | Authenticated principal only | Unchanged |
 | Family-name scrubbing in deals queries, cloud redaction, idle leak check, face recognition | Privacy / faces, not identity | Unchanged |
 
+## Read-only family members
+
+`can_invoke=false` with `profile`: denied by default, only entry points that pass `readonly_ok` accept them; the executor hard-blocks by list and never replays receipts (`family-readonly.md`).
+
 ## Off-the-shelf evaluation
 - Options: ① special-case "Sam Lee = Alex" at each call site; ② a general contacts store (vCard / Google Contacts) as
   identity source; ③ an account table in actors.toml + small identity helpers.

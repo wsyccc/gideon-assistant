@@ -151,11 +151,11 @@ BB_URL = "https://www.bestbuy.ca/api/v2/json/search"
 def bb_json(price: float) -> bytes:
     return json.dumps({"products": [
         {"sku": "1", "name": "Apple iPhone 17 Pro Max 256GB - Silver - Unlocked", "regularPrice": 1749.99, "salePrice": price,
-         "isMarketplace": False, "productUrl": "/en-ca/product/apple-iphone-17-pro-max-256gb-silver"},
+         "isMarketplace": False, "productUrl": "/en-ca/product/apple-iphone-17-pro-max-256bl-silver"},
         # Regression: the same search contained carrier instalment listings whose salePrice is monthly (never a list price; the
         # baseline once produced "final $59.36")
         {"sku": "3", "name": "Rogers Apple iPhone 17 Pro Max 256GB - Cosmic Orange - Monthly Financing", "regularPrice": 53.0,
-         "salePrice": 53.0, "isMarketplace": False, "productUrl": "/en-ca/product/rogers-apple-iphone-17-pro-max-256gb-monthly"},
+         "salePrice": 53.0, "isMarketplace": False, "productUrl": "/en-ca/product/rogers-apple-iphone-17-pro-max-256bl-monthly"},
         {"sku": "2", "name": "Apple iPhone 16 Pro 128GB", "regularPrice": 999.99, "salePrice": 999.99, "isMarketplace": False,
          "productUrl": "/x"}]}).encode()
 
@@ -343,8 +343,8 @@ def test_raw_items_wechat_uses_scrubbed_chat_and_rfd_merges_feed():
     # an unreachable DB counts as checked
     LV = J.LV
     raw = FakeRaw([
-        {"source_id": "wechat:郑老师VIP群", "url": "wechat:x", "title": "群聊", "body": "张三:Best Buy 礼品卡 Shoppers 20 倍",
-         "meta": {"chat": {"group": "郑老师VIP群", "msgs": [{"n": 1, "svr": "9", "who": "群友A", "text": "Best Buy 礼品卡 Shoppers 20 倍",
+        {"source_id": "wechat:示例VIP群", "url": "wechat:x", "title": "群聊", "body": "张三:Best Buy 礼品卡 Shoppers 20 倍",
+         "meta": {"chat": {"group": "示例VIP群", "msgs": [{"n": 1, "svr": "9", "who": "群友A", "text": "Best Buy 礼品卡 Shoppers 20 倍",
                                                            "at": "2026-11-30T10:00:00-08:00"}]}}, "posted_at": "2026-11-30T10:00:00-08:00"},
         {"source_id": "rfd-hotdeals", "url": "https://forums.redflagdeals.com/a-1/", "title": "[Best Buy] iPhone 17 Pro Max $100 off",
          "meta": {"entry": {"text": "iPhone 17 Pro Max $100 off at Best Buy"}}, "posted_at": "2026-11-30T10:00:00-08:00"}])

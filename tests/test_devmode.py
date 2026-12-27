@@ -338,12 +338,12 @@ def test_regowner_check_round1_holes():
         assert RO.check("gideon-ha", reg, {"content": reg.replace(old, new)}) == ("capability hosts.b (owned by gideon-hosts)",), new
     top = 'x = true\n' + REG
     assert RO.check("gideon-ha", top, {"content": top.replace("x = true", "x = 1")}) == ("[x] (shared setting, owned by gideon-dev)",)
-    assert RO.check("gideon-ha", "[[capability]\n", {"content": "# 空\n"}, "config/capabilities.toml") == (RO.BROKEN,)
+    assert RO.check("gideon-ha", "[[capability]\n", {"content": "# empty\n"}, "config/capabilities.toml") == (RO.BROKEN,)
     assert RO.check("gideon-ha", None, None, "config/capabilities.toml") == (RO.UNSEEN,)
     assert RO.check("gideon-ha", None, {"content": REG}, "config/capabilities.toml") == ("capability hosts.b (owned by gideon-hosts)",
                                                                          "[channel] (shared setting, owned by gideon-dev)")
     assert RO.check("gideon-ha", None, {"content": OWN_CAP}, "config/capabilities.toml") == ()
-    assert RO.check("gideon-ha", "# 空\n", {"content": "[channel]\nmode = 1\n"}, "config/capabilities.toml") == ("[channel] (shared setting, owned by gideon-dev)",)
+    assert RO.check("gideon-ha", "# empty\n", {"content": "[channel]\nmode = 1\n"}, "config/capabilities.toml") == ("[channel] (shared setting, owned by gideon-dev)",)
     assert RO.check("gideon-deals", "[[broken\n", {"content": "[x]\ny = 1\n"}) == ()
     # Wiring: devmode passes `known` from OWNED_FILES -- a deleted known registry rewritten by shell (content unknown) is blocked; other new config tables pass
     gone = Path("/nonexistent")
@@ -904,10 +904,10 @@ def test_gate_cards_cover_agents_md_hard_gate_table():
     from gideon.dev import exemptions as EX
     from gideon.dev import features as F
     from gideon.dev import fixtures as FX
-    text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    table = next(s for s in text.split("\n## ") if "docs/features/rules-gate.md" in s and "docs/features/push-gate.md" in s)
-    ids = set(re.findall(r"docs/features/([a-z0-9-]+)\.md", table))
-    assert len(ids) >= 10 and ids <= DM.GATE_CARDS
+    # the hard-gate table is generated from config/gates.toml: each registered gate's card + the gate index's own card must be in GATE_CARDS
+    from gideon.dev import gates as G
+    ids = {g.card for g in G.load(ROOT).gates} | {"gate-registry"}
+    assert len(ids) >= 10 and ids <= DM.GATE_CARDS, ids - DM.GATE_CARDS
     real = {c.id: c for c in F.load_cards(ROOT)}
     assert DM.GATE_CARDS <= set(real)
     assert all(real[cid].expert == "gideon-dev" for cid in DM.GATE_CARDS)

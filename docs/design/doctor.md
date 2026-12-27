@@ -43,7 +43,7 @@ code-run allowlisted read capabilities. Call site registered in `config/agent_us
 
 ```
 Alex says something in an Elsa / system-bot thread
-  └─ bot._handle (before every code fast path) → hook.observe (code, no model): mask, add to turn ring → trigger.classify
+  └─ turnintake.observe (before every code fast path) → hook.observe (code, no model): mask, add to turn ring → trigger.classify
        ├─ not unhappy → do nothing (never review every message)
        └─ unhappy → file case in cases.json (new, strong / weak, matched text, chat_type)
   └─ turn finished → hook.turn_done: reply / capability calls + receipt summary / thinking effort / escalation reason
@@ -52,17 +52,19 @@ server cron every 2 min `doctor run` (with --real, see services.toml) → run.pr
   2. dedup key taken → dup; at most MAX_PER_THREAD per thread
   3. weak → local Qwen re-check (unavailable = unhappy) → not_unhappy
   4. cloud cases used today ≥ MAX_PER_DAY → capped
-  5. cloud CHAIN (codex.doctor → agy.doctor → claude.doctor): fix-now answer + root cause + severity + title / fix /
+  5. code first reads live state to find the gap (see "Check reality before answering"), then asks the cloud CHAIN (codex.doctor → agy.doctor →
+     claude.doctor): what's new + what the old answer got right / missed + root cause + severity + title / fix /
      feature card / existing item; web=True (agy search can't be disabled, and disabling would skip that tier; the
      cost is covered by masking the whole prompt); reads only in a 1:1 chat and not in dry-run, run by code from
      run.READ_ALLOW (never mail / Feishu chats / price floors / investments / backlog / deals / web search / school
      queries that refresh or write caches); run.safe masks before sending; other people in group threads are labelled
      as such; problems() validates in code (evidence verbatim in the material, etc.), failures fed back
      (≤ MAX_CALLS); a valid result is persisted first
-  6. file a bug item (with feature card, expert = card owner) or add a note to an open item (dedup by case id, read
-     back via log); P0 front of queue, P1 end, P2 file only; group threads file only, never append to open items;
-     "auto-dispatchable" is set only when queue_add really enqueues; filing failure retries filing only (no new cloud
-     call / re-check, no promises first)
+  6. file a bug item (with feature card, expert = card owner) or add a note to / reopen an existing item (dedup by case id, read
+     back via log); P0 front of queue, P1 end, P2 file only; if the model recognized no existing item, code checks for duplicates too
+     (`backlog-dedup.md`); group threads file only, ⛔ never append content to open items (a duplicate match only leaves a note pointing back to
+     the correction case); "auto-dispatchable" is set only when queue_add really enqueues, and an open item merged into that is auto but not queued
+     is enqueued too; a reopen still in the outbox waits to land; filing failure retries filing only (no new cloud call / re-check, no promises first)
   7. persist sending, then reply "🩺 纠错复核" (correction review) in the original thread and read it back (after stripping Markdown,
      compare title / item id / start and end of body; chunked sends are read back per chunk) → filed; no read-back =
      unknown; sending / unknown are never resent (an exception after replying is also recorded as unknown)
@@ -70,19 +72,34 @@ Item done: notes carry doctor-case → findings.receipt_problem only accepts a g
 which has a feature card (no "no new finding") → injected into pre-write hooks by card
 ```
 
+## Send/receive facts, never ask for a redo, corrections
+
+Before concluding, read the facts assembled by code (who received it, all thread messages, routing, pending items and receipts); in a session use
+`doctor facts --mid`. Speaking and correcting go only through `doctor post`; when a re-check overturns an old conclusion, add a correction in the
+original thread: `doctor-facts.md`.
+
+## Check reality before answering
+
+What is read, how the gap is judged, restating and being wrong again after release: `doctor-reality.md`.
+
+## One case = one graph
+
+Steps 1–7 above are the LangGraph graph `run.CaseFlow` (no checkpoints; the case is the source of truth and persisted `out` is the resume point);
+diagram and node notes in `doctor-graph.md`.
+
 ## Criteria (numbers live only in code)
 
 - `trigger.py`: `INSULT_RE` / `DENY_RE` / `DISOBEY_RE` / repeating the previous message word for word (`SAME` and
   length ratio ≥ `SAME_LEN`) = strong; `DOUBT_RE`, `escalate.PUSHBACK_RE`, rephrasing (`SIMILAR`) = weak. Question
-  forms like 对不对 / 是不是 ("right?" / "is it?") are stripped first. Prefer false positives. Only Alex; group messages without @Elsa ignored.
+  forms like 对不对 / 是不是 ("right?" / "is it?") are stripped first. Prefer false positives. Group messages without @Elsa are ignored.
+  Steps in for Alex, Sam and grandma (the latter two only get the corrected answer; details go to Alex only: `doctor-family.md`).
 - Caps / waits / retries: `run.MAX_PER_DAY` / `MAX_PER_THREAD` / `MAX_TRIES` / `MAX_CALLS` / `SETTLE_S` /
   `SETTLE_MAX_S`; root causes `run.CAUSES`; severity → queue position `run.QUEUE_BY_SEVERITY`.
 
 ## Models
 
-`config/models.toml` (source of truth: NAS `gideon.model_tier`): `codex.doctor` gpt-6.2-sol high, `agy.doctor`
-gemini-4-neon-high, `claude.doctor` claude-opus-5-5 high; account-pool order `gideon/claude#doctor`. No Qwen in the
-chain; the weak-signal re-check is a separate, local-only call.
+Tiers `codex.doctor` / `agy.doctor` / `claude.doctor` (source of truth: NAS `gideon.model_tier`; current values via `models show`); account-pool
+call site `gideon/claude#doctor`. No Qwen in the chain; the weak-signal re-check is a separate, local-only call.
 
 ## Inspection and placement
 

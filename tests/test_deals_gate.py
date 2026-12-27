@@ -215,7 +215,8 @@ def test_not_searched_and_not_deals():
     home = G.context("明天几点接 Mia", [])
     assert not home.applies and G.problem("下午 3 点,截止 11月30日 $20", home) is None
     assert G.context(None, [{"capability": G.CAP, "status": "failed", "result": {"status": "failed"}}]).applies
-    assert G.fallback(c) == G.FAIL_TEXT and plainout.problem(G.FAIL_TEXT) is None
+    # the "cannot search the KB" line is a chat reply, checked in the Q&A format (never the three-part one)
+    assert G.fallback(c) == G.FAIL_TEXT and plainout.answer_problem(G.FAIL_TEXT) is None and "结论" not in G.FAIL_TEXT
 
 
 # ---------------------------------------------------------------- agent end to end (real KB + real deals.search)
@@ -261,18 +262,21 @@ def ask(ex, llm, q=Q):
 
 
 def test_replay_expired_offer_never_given_as_valid(live):
-    # Acceptance replay: Elsa recommends the expired entry as valid twice -> rejected once -> still wrong -> replaced by the
-    # code reply: the expired one is called expired, the valid one carries deadline + link
+    # Acceptance replay: Elsa keeps recommending the expired entry as valid -> rejected RETRIES times -> still wrong ->
+    # replaced by the code reply: the expired one is never given as valid, the valid one carries deadline + link
+    # The fallback is never the whole offer list / three-part format: it says nothing in the KB was verified to answer
+    # directly, plus the most relevant entry
     ex, old, good = live
     bad = f"结论:Rogers 有两个 iPhone offer。\n发生了什么:〔{old}〕黑五 iPhone 15 半价,赶紧办。\n要你做什么:去门店。"
-    llm = LLM(call({"query": "Rogers iPhone"}), {"content": bad}, {"content": bad})
+    llm = LLM(call({"query": "Rogers iPhone"}), *[{"content": bad}] * (G.RETRIES + 1))
     r = ask(ex, llm)
-    assert "没过撸毛知识库出口核对" in str(llm.seen[2][0][-1]["content"])  # rejected once
+    assert "没过撸毛知识库出口核对" in str(llm.seen[2][0][-1]["content"])  # rejected
+    assert len(llm.seen) == G.RETRIES + 2
     assert r.degraded == "deals_gate" and not r.unsure
-    old_line = next(ln for ln in r.text.splitlines() if f"〔{old}〕" in ln)
-    assert "已过期" in old_line
-    good_line = next(ln for ln in r.text.splitlines() if f"〔{good}〕" in ln and not ln.startswith("细节"))
+    assert all("已过期" in ln for ln in r.text.splitlines() if f"〔{old}〕" in ln) and "赶紧办" not in r.text
+    good_line = next(ln for ln in r.text.splitlines() if f"〔{good}〕" in ln and not ln.startswith(("细节", "来源")))
     assert "截止 11月30日" in good_line and URL12 in r.text and URL7 not in r.text
+    assert not any(h in r.text for h in ("结论:", "发生了什么:", "要你做什么:"))
     assert r.deals and r.deals["check"](r.text) is None and r.deals["check"](bad)
 
 
@@ -290,7 +294,7 @@ def test_never_searching_gets_code_searched_answer(live):
     # to the cloud (which has no KB)
     ex, old, good = live
     guess = "Rogers 现在 iPhone 16 携号转网月供减 $40,截止 12月31日。"
-    llm = LLM({"content": guess}, {"content": "我不确定,建议去官网看看"})
+    llm = LLM({"content": guess}, *[{"content": "我不确定,建议去官网看看"}] * G.RETRIES)
     r = ask(ex, llm)
     assert G.TOOL in str(llm.seen[1][1]) and "deals__search" in str(llm.seen[1][0][-1]["content"])
     assert r.degraded == "deals_gate" and not r.unsure and "$40" not in r.text and f"〔{good}〕" in r.text
@@ -334,7 +338,7 @@ def test_followup_in_deals_thread_is_gated(live):
     ex, old, good = live
     ctx_text = f"话题上下文:\nGideon: ①〔{good}〕携号转网送 iPhone 16:截止 11月30日。\nAlex 的最新一句:那个怎么申请"
     guess = "去门店说要转网,送你 $500 礼卡。"
-    r = agent.handle(ctx_text, principal_kind="cli", principal_id="alex", message_id="m2", llm=LLM({"content": guess}, {"content": guess}),
+    r = agent.handle(ctx_text, principal_kind="cli", principal_id="alex", message_id="m2", llm=LLM(*[{"content": guess}] * (G.RETRIES + 1)),
                      executor=ex, now=NOW.astimezone(), deals_question="那个怎么申请")
     assert r.deals is not None and r.degraded == "deals_gate" and "$500" not in r.text
 

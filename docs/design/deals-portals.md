@@ -30,7 +30,8 @@ differ (some offers are for .com, not .ca). Read-only: never activate or order o
    Shopping 1, Aeroplan 2), the answer states "points, valued at X cents / point"; fixed amounts (e.g. $6 for a category) are
    not converted and listed separately. Ties: higher other-category rate, cash first. If first place is points, the
    conclusion also reports the best cash rate.
-6. **Answer** (`render`, three sections + <= 8 detail lines, passes the plain-language gate, Chinese for the owner):
+6. **Answer** (`render`, three sections + <= 8 detail lines, passes the plain-language gate, Chinese for the owner; in chat the Q&A exit drops the section labels, and without a
+   「结论:」 (conclusion) line `problem` checks the title + first paragraph):
    conclusion = best portal and rate (with category caveats); per portal: name, cash / points (valuation), top / previous /
    other-category rate, excluded categories verbatim, new-user-only flag, when checked ("N minutes ago" for cached); one line
    each for not listed, aggregator relay, not checked / not read; action = log in to the top portal and click through to order

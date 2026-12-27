@@ -4,7 +4,7 @@ title = "HA / push connector"
 summary = "HA entity state, presence, and pushes to Alex's phone (self-hosted Bark); handler skeleton in the connector-base card."
 expert = "gideon-ha"
 paths = ["src/gideon/connectors/ha.py", "src/gideon/connectors/notify.py", "src/gideon/node/ha_api.py", "src/gideon/node/bark_push.py"]
-design = ["docs/design/deployment-hosts.md", "docs/design/notify-dedup.md", "docs/design/notify-dedup-review-log.md", "docs/generated/capabilities.md"]
+design = ["docs/design/deployment-hosts.md", "docs/design/notify-dedup.md", "docs/design/notify-dedup-review-log.md", "docs/generated/capabilities.md", "docs/design/writeretry.md"]
 tests = ["tests/test_connectors.py"]
 +++
 - `ha.py` / `node/ha_api.py`: runs `node/ha_api.py` over SSH to call the HA REST API (the token is read only on the HA host).
@@ -17,3 +17,5 @@ tests = ["tests/test_connectors.py"]
   1 real push per session; see `docs/design/notify-dedup.md`.
 - Protocol / handler signature / node script constraints: `connector-base` card.
 - The Bark key is read only from the local cache of the secret table `bark.env`; no fallback.
+- `owner_push` is a thin entry; the flow is in `notifyflow.py`.
+- No config = failed.

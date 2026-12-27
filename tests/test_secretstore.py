@@ -108,3 +108,19 @@ def test_scattered_credential_inventory_has_no_pending_rows():
     assert len(rows) >= 8
     assert [r.split("|")[1].strip() for r in rows if "Pending" in r] == []
     assert all("Migrated" in r or "Not migrated" in r or "In the secret table" in r or "inventoried" in r for r in rows), rows
+
+
+def test_value_rotated_while_writing_the_cache_is_fetched_again(tmp_path):
+    # Red if: the store's value changes while writing the cache and the old value stays on disk (a rotated key works again)
+    values = ["old-value", "new-value"]
+
+    class Racing(SS.SecretStore):
+        def get_value(self, name):
+            return values.pop(0) if len(values) > 1 else values[0]
+
+        def digest(self, name):
+            return SS.sha("new-value")
+
+    dest = tmp_path / "k"
+    Racing(None).get_to_file("model-panel.token", dest)
+    assert dest.read_text().strip() == "new-value"

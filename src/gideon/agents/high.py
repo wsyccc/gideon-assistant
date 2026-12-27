@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""level=high tier: Qwen (thinking=xhigh) drafts a plan -> Codex/Claude review -> comments go back to Qwen -> re-review.
+"""level=high tier: Qwen (thinking=xhigh) drafts a plan -> Codex/agy/Claude review -> comments go back to Qwen -> re-review.
 Only an explicit review pass counts as "reviewed". The existing path is level=normal (run_agent unchanged).
 
-- Draft / revise: `DRAFT_CHAIN` = Qwen (think=xhigh) -> Codex -> Claude; all unavailable = no plan (drafter_unavailable).
-- Review: only `REVIEW_CHAIN = (codex, claude)` (each switches accounts itself; Codex unavailable / all accounts limited -> Claude); the reviewer only comments (JSON verdict + comments),
+- Draft / revise: `DRAFT_CHAIN` = runner.CHAIN (Qwen (think=xhigh) -> Codex -> agy -> Claude); all unavailable = no plan (drafter_unavailable).
+- Review: only `REVIEW_CHAIN` = runner.REVIEW_CHAIN (codex -> agy -> claude, each switches accounts / slots itself; claude before agy until month end); the reviewer only comments (JSON verdict + comments),
   tools=none, takes no action. **Only verdict exactly `pass` counts as approved**; all reviewers failing = `reviewer_unavailable`, never treated as a pass.
 - Comments -> the **verbatim** review goes back to Qwen to revise -> re-review; at most `MAX_ROUNDS` rounds; not converging = `unconverged`, returning the last plan + the reviewer's words to the caller as-is.
 - Code-level scrub before anything goes to the cloud (`scrub_for_cloud`: creds.scrub + token / password / Bearer / sk- patterns).
@@ -19,14 +19,18 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypedDict
 
 from .base import AgentResult, AgentTask, agents_dir
 from .creds import scrub
+from .modelprefs import Chain
+# Chains are defined only in runner: review = REVIEW_CHAIN; drafting uses the standard chain too: Qwen xhigh first, busy / unavailable -> cloud
+from .runner import CHAIN as DRAFT_CHAIN, REVIEW_CHAIN
 
 MAX_ROUNDS = 2                      # review -> revise round-trip limit (including the first review): review once, revise at most once, review again
-REVIEW_CHAIN = ("codex", "claude")
-DRAFT_CHAIN = ("qwen", "codex", "claude")   # drafting uses the standard chain too: Qwen xhigh first, busy / unavailable -> Codex -> Claude
 XHIGH = "xhigh"
+#: the two tiers using the codex.<tier> model: if codex drafted and the review tier is the same model, don't let them review first
+SAME_MODEL = ("codex", "openai_api")
 CLIP = 12000                        # per-segment text cap for review / revise
 
 #: A Markdown code block (``` / ~~~) starting on a new line after a credential label: mask the whole block up to the matching closing fence (or to EOF if unclosed). Per CommonMark:
@@ -168,67 +172,176 @@ REVISE_PROMPT = """{task}
 """
 
 
-def run_high(task: AgentTask, backends: dict | None = None, *, draft: str | None = None, max_rounds: int = MAX_ROUNDS,
-             log: Path | None = None) -> HighResult:
-    """task.prompt = the problem to solve; draft = the caller's existing draft (otherwise Qwen drafts at xhigh). -> HighResult."""
-    from .runner import run_agent
-    name = task.name
+class HighState(TypedDict, total=False):
+    """State of the draft → review → revise graph (⛔ checkpoint: one run_high takes minutes, no external writes; if it dies the caller just asks again)."""
+    max_rounds: int         # review → revise round-trip limit (including the first review)
+    verdict: str            # previous node's conclusion (routing reads only this)
+    status: str             # HighResult.verdict:approved / unconverged / revise_failed / reviewer_unavailable / drafter_unavailable
+    plan: str               # current plan
+    drafter: str            # which tier produced the current plan (caller-provided draft = empty)
+    initial: str            # first draft (the mistake book records Qwen's raw output)
+    rnd: int                # reviews done
+    review: str             # last reviewer text verbatim (all reviewers failed = summary of attempts)
+    reviewer: str           # backend of the last successful review
+    rounds: list            # per round {round, reviewer, verdict, comments}
+    minor: int              # non-blocking minor comments in the last review
 
-    def qwen(prompt: str, stage: str, rnd: int) -> str | None:
-        r = run_agent(_draft_task(task, scrub_for_cloud(prompt)), backends, chain=DRAFT_CHAIN)   # drafting may land on a cloud tier: scrub first
-        _log(log, {"task": name, "round": rnd, "stage": stage, "ok": r.ok, "attempts": r.summary(),
-                   "detail": "; ".join(a.detail for a in r.attempts if a.detail)[:400], "text": (r.text or "")[:CLIP]})
-        return r.text.strip() if r.ok else None
 
-    plan = (draft or "").strip() or qwen(task.prompt, "draft", 0)
-    initial_draft = plan or ""
-    if draft:
-        _log(log, {"task": name, "round": 0, "stage": "draft", "ok": True, "attempts": "provided", "text": plan[:CLIP]})
-    if not plan:
-        res = HighResult("drafter_unavailable")
-        _log(log, {"task": name, "stage": "final", "verdict": res.verdict})
-        return res
-    res = HighResult("unconverged", plan=plan)
-    review_task = dataclasses.replace(task, level="normal", expect="json", required_keys=("verdict",), tools="none",
-                                      think="", images=(), name=f"{name}-review",
-                                      tier="review", claude_model="", claude_effort="", codex_model="",
-                                      codex_effort="")
-    for rnd in range(1, max_rounds + 1):
-        rv = run_agent(dataclasses.replace(review_task, prompt=REVIEW_PROMPT.format(
-            task=scrub_for_cloud(task.prompt)[:CLIP], plan=scrub_for_cloud(plan)[:CLIP])), backends, chain=REVIEW_CHAIN)
+class HighFlow:
+    """Graph of the level=high tier (design: docs/design/agents-high-graph.md): draft (or use the caller's) → review
+    → comments and under the limit: revise (from the verbatim words) → review again; pass / reviewers down / limit / revise failed / no plan all go to finish.
+    Each node does one step and puts the conclusion in verdict / status; routes are named static methods (one test per edge: tests/test_agents_high_graph.py).
+    Models only via runner.run_agent (fetched at call time, replaceable in tests); only local high.jsonl and the mistake book are written, no external writes → no checkpoint."""
+
+    def __init__(self, task: AgentTask, backends: dict | None, review_task: AgentTask, *, draft: str | None = None,
+                 log: Path | None = None):
+        self.task, self.backends, self.review_task, self.draft, self.log = task, backends, review_task, draft, log
+        self.name = task.name
+
+    def _qwen(self, prompt: str, stage: str, rnd: int) -> tuple[str, str] | None:
+        """Draft / revise: standard chain (Qwen xhigh first), may land on a cloud tier → redact first; one log line per call."""
+        from .runner import active_chain, run_agent
+        # drafting skips the direct-call tier: review uses it, so with drafting on it too one model would review itself when local is up; `fixed` = use the current order as is, no added tiers
+        chain = Chain((x for x in active_chain(DRAFT_CHAIN) if x != "openai_api"), fixed=True)
+        r = run_agent(_draft_task(self.task, scrub_for_cloud(prompt)), self.backends, chain=chain)
+        _log(self.log, {"task": self.name, "round": rnd, "stage": stage, "ok": r.ok, "attempts": r.summary(),
+                        "detail": "; ".join(a.detail for a in r.attempts if a.detail)[:400], "text": (r.text or "")[:CLIP]})
+        return (r.text.strip(), r.backend) if r.ok else None
+
+    def _same_model(self, drafter: str) -> bool:
+        """Is this draft from the same model as the codex review tier? Unreadable tier table = assume yes."""
+        if drafter not in SAME_MODEL:
+            return False
+        from . import modeltiers as MT
+        try:
+            drafted = self.task.codex_model or MT.resolve("codex", self.task.tier).model
+            return drafted == MT.resolve("codex", self.review_task.tier).model
+        except MT.ModelTierError:
+            return True
+
+    def _review_chain(self, drafter: str) -> tuple[str, ...]:
+        """Same model: no direct-call review, codex moves last (reviews itself only if all others fail). Otherwise REVIEW_CHAIN."""
+        if not self._same_model(drafter):
+            return REVIEW_CHAIN
+        from .runner import active_chain
+        now = tuple(active_chain(REVIEW_CHAIN))
+        return Chain((*(x for x in now if x not in SAME_MODEL), *(x for x in now if x == "codex")), fixed=True)
+
+    # ---------------- nodes
+    def draft_node(self, s: HighState) -> HighState:
+        """① Use the caller's draft (non-empty after strip) and log it as provided, else Qwen drafts at xhigh; neither = no plan."""
+        given = (self.draft or "").strip()
+        if given:
+            _log(self.log, {"task": self.name, "round": 0, "stage": "draft", "ok": True, "attempts": "provided",
+                            "text": given[:CLIP]})
+        got = (given, "") if given else self._qwen(self.task.prompt, "draft", 0)
+        if not got or not got[0]:
+            return {"verdict": "no_plan", "status": "drafter_unavailable"}
+        plan, drafter = got
+        return {"verdict": "drafted", "status": "unconverged", "plan": plan, "drafter": drafter, "initial": plan,
+                "rnd": 0, "rounds": []}
+
+    def review(self, s: HighState) -> HighState:
+        """② The review chain (codex → agy → claude) only comments; only verdict exactly pass approves; all reviewers failing ⛔ a pass."""
+        from .runner import run_agent
+        rnd, plan = s["rnd"] + 1, s["plan"]
+        rv = run_agent(dataclasses.replace(self.review_task, prompt=REVIEW_PROMPT.format(
+            task=scrub_for_cloud(self.task.prompt)[:CLIP], plan=scrub_for_cloud(plan)[:CLIP])), self.backends, chain=self._review_chain(s.get("drafter", "")))
         data = rv.data or {}
         verdict, comments = str(data.get("verdict", "")).strip().lower(), str(data.get("comments", "")).strip()
-        _log(log, {"task": name, "round": rnd, "stage": "review", "ok": rv.ok, "reviewer": rv.backend,
-                   "attempts": rv.summary(), "verdict": verdict, "text": comments[:CLIP]})
-        res.rounds.append({"round": rnd, "reviewer": rv.backend, "verdict": verdict or "none", "comments": comments})
-        if not rv.ok:                                           # all reviewers failed: do not pretend it passed
-            res.verdict, res.review = "reviewer_unavailable", rv.summary()
-            break
-        res.reviewer, res.review = rv.backend, comments
+        _log(self.log, {"task": self.name, "round": rnd, "stage": "review", "ok": rv.ok, "reviewer": rv.backend,
+                        "attempts": rv.summary(), "verdict": verdict, "text": comments[:CLIP]})
+        rounds = [*s["rounds"], {"round": rnd, "reviewer": rv.backend, "verdict": verdict or "none", "comments": comments}]
+        if not rv.ok:
+            return {"verdict": "down", "status": "reviewer_unavailable", "review": rv.summary(), "rnd": rnd, "rounds": rounds}
         mn = data.get("minor")
-        res.minor = len([x for x in mn if str(x).strip()]) if isinstance(mn, list) else 0
+        out: HighState = {"rnd": rnd, "rounds": rounds, "reviewer": rv.backend, "review": comments,
+                          "minor": len([x for x in mn if str(x).strip()]) if isinstance(mn, list) else 0}
         if verdict == "pass":
-            res.verdict, res.plan = "approved", plan
-            break
-        if rnd == max_rounds:                                   # not converged: hand over plan + reviewer's words as-is
-            res.verdict = "unconverged"
-            break
-        new = qwen(REVISE_PROMPT.format(task=task.prompt, plan=plan, review=comments or "(审稿未给出具体意见)"), "revise", rnd)
-        if not new:
-            res.verdict = "revise_failed"       # Qwen failed to revise (e.g. xhigh truncated): keep last plan + review as-is, not "no plan"
-            break
-        plan = res.plan = new
-    _log(log, {"task": name, "stage": "final", "verdict": res.verdict, "reviewer": res.reviewer, "rounds": len(res.rounds)})
-    if res.verdict == "approved" and any(r.get("verdict") == "concerns" for r in res.rounds):
-        from . import mistakebook as MB
-        concerns = "; ".join(str(r.get("comments") or "")[:200] for r in res.rounds if r.get("verdict") == "concerns")
-        MB.safe_record(
-            signal=MB.SIGNAL_HIGH_REVISE,
-            source=f"high:{name}",
-            messages=[{"role": "user", "content": task.prompt}],
-            qwen_output=initial_draft,
-            final_answer=res.plan,
-            reason=concerns or "high review: draft had concerns, approved after revision",
-            meta={"task": name, "reviewer": res.reviewer, "rounds": len(res.rounds)},
-        )
-    return res
+            return {**out, "verdict": "pass", "status": "approved"}
+        return {**out, "verdict": "concerns"}
+
+    def revise(self, s: HighState) -> HighState:
+        """③ Feed the verbatim review back to Qwen; if revising fails (e.g. xhigh truncated) keep the last plan + review, ⛔ treating it as no plan."""
+        new = self._qwen(REVISE_PROMPT.format(task=self.task.prompt, plan=s["plan"],
+                                              review=s.get("review") or "(审稿未给出具体意见)"), "revise", s["rnd"])
+        if not new or not new[0]:
+            return {"verdict": "failed", "status": "revise_failed"}
+        return {"verdict": "revised", "plan": new[0], "drafter": new[1]}
+
+    def finish(self, s: HighState) -> HighState:
+        """④ Write the verdict line; plans approved only after revision (a concerns round) go into the mistake book."""
+        status = s["status"]
+        if status == "drafter_unavailable":
+            _log(self.log, {"task": self.name, "stage": "final", "verdict": status})
+            return {"verdict": "done"}
+        rounds = s.get("rounds") or []
+        _log(self.log, {"task": self.name, "stage": "final", "verdict": status, "reviewer": s.get("reviewer", ""),
+                        "rounds": len(rounds)})
+        if status == "approved" and any(r.get("verdict") == "concerns" for r in rounds):
+            from . import mistakebook as MB
+            concerns = "; ".join(str(r.get("comments") or "")[:200] for r in rounds if r.get("verdict") == "concerns")
+            MB.safe_record(
+                signal=MB.SIGNAL_HIGH_REVISE,
+                source=f"high:{self.name}",
+                messages=[{"role": "user", "content": self.task.prompt}],
+                qwen_output=s.get("initial", ""),
+                final_answer=s["plan"],
+                reason=concerns or "high review: draft had concerns, approved after revision",
+                meta={"task": self.name, "reviewer": s.get("reviewer", ""), "rounds": len(rounds)},
+            )
+        return {"verdict": "done"}
+
+    # ---------------- routing (one test per edge)
+    @staticmethod
+    def after_draft(s: HighState) -> str:
+        if s.get("verdict") != "drafted":
+            return "no_plan"
+        return "drafted" if s.get("max_rounds", MAX_ROUNDS) >= 1 else "no_rounds"   # limit < 1: no review at all, unconverged as before
+
+    @staticmethod
+    def after_review(s: HighState) -> str:
+        v = s.get("verdict")
+        if v in ("pass", "down"):
+            return v
+        return "capped" if s.get("rnd", 0) >= s.get("max_rounds", MAX_ROUNDS) else "concerns"   # limit reached without converging: hand over as is
+
+    @staticmethod
+    def after_revise(s: HighState) -> str:
+        return "revised" if s.get("verdict") == "revised" else "failed"
+
+    def build(self):
+        from ..adapters import flowgraph as FG     # imported on demand: this module's redaction helpers are used in dozens of places, ⛔ making them all pay langgraph import
+        nodes = {"draft": self.draft_node, "review": self.review, "revise": self.revise, "finish": self.finish}
+        return FG.build(HighState, nodes, entry="draft", name=FLOW, edges=[("finish", FG.END)],
+                        branches={
+                            "draft": (self.after_draft, {"drafted": "review", "no_plan": "finish", "no_rounds": "finish"}),
+                            "review": (self.after_review, {"pass": "finish", "down": "finish", "capped": "finish",
+                                                           "concerns": "revise"}),
+                            "revise": (self.after_revise, {"revised": "review", "failed": "finish"}),
+                        })
+
+    @staticmethod
+    def result(s: HighState) -> HighResult:
+        if not s.get("status"):          # graph ended without a conclusion (a new edge bypassed draft): ⛔ silently assuming one
+            raise RuntimeError(f"high graph ended without a conclusion: {s.get('verdict')!r}")
+        return HighResult(s["status"], plan=s.get("plan", ""), review=s.get("review", ""), reviewer=s.get("reviewer", ""),
+                          rounds=list(s.get("rounds") or []), minor=s.get("minor", 0))
+
+
+FLOW = "agents-high"
+
+
+def run_high(task: AgentTask, backends: dict | None = None, *, draft: str | None = None, max_rounds: int = MAX_ROUNDS,
+             log: Path | None = None) -> HighResult:
+    """task.prompt = the problem to solve; draft = the caller's existing draft (otherwise Qwen drafts at xhigh). -> HighResult.
+    Runs the graph `HighFlow` (draft → review → revise, at most max_rounds reviews). Review uses the strong review-tier model, ⛔ inheriting the caller's thinking level."""
+    review_task = dataclasses.replace(task, level="normal", expect="json", required_keys=("verdict",), tools="none",
+                                      think="", images=(), name=f"{task.name}-review",
+                                      tier="review", claude_model="", claude_effort="", codex_model="",
+                                      codex_effort="")
+    flow = HighFlow(task, backends, review_task, draft=draft, log=log)
+    # Hard cap on the revise loop: review + revise are two steps per round, plus draft / finish; without a cap a routing bug ends in GraphRecursionError,
+    # ⛔ only after langgraph's default ten thousand steps (= thousands of model calls)
+    final = flow.build().invoke({"max_rounds": max_rounds}, {"recursion_limit": 2 * max(max_rounds, 0) + 10})
+    return flow.result(final)

@@ -25,7 +25,7 @@ Code: `src/gideon/connectors/klasso_reply.py` (send / read back), `services/feis
      ask the owner to use Privately reply (⛔ never create a conversation on their behalf).
    - Duplicate check: within 24 hours, after the teacher's latest message (later of trigger and target conversation), I already sent the same text in the target conversation = `already_sent`, not sent again
      (backup if the receipt is lost). Cost: deliberately repeating identical text within 24h is skipped (the result says so).
-   - "Outcome unknown" marker (`pending_*`): written before Send, deleted after read-back; a marker for the same conversation + text within 24h -> failed, ask the owner to check Klasso. Rules in `klasso-reply-marker.md`.
+   - Send record (`pending_*`): written before Send; the same text to the same conversation gets one Send click within 24h (not deleted even after a confirmed read-back) → failed. See `klasso-reply-marker.md`.
    - One-to-one: the input box aria-label "Send a message to <teacher>…" must contain the teacher name; no input box = failed.
    - Input box already holds a **different** draft -> failed, ⛔ do not clear it (it cannot be recovered); exactly this text (leftover from last time) -> reuse without clearing or retyping;
      only failure paths where this attempt actually typed (`Browser.typed`) clear the box; rehearsal likewise.
@@ -43,18 +43,18 @@ Code: `src/gideon/connectors/klasso_reply.py` (send / read back), `services/feis
 | Error while or after clicking Send | unknown | ⛔ do not re-run; check Klasso first |
 | Send clicked, my latest message is not the text | unknown | ⛔ do not re-run |
 
-Same request_id -> previous receipt; receipt store lost -> duplicate check (24h); new request_id after unknown -> outcome-unknown marker.
+Same request_id -> previous receipt; receipt store lost -> duplicate check (24h); new request_id after unknown -> the send record blocks it.
 
 ## Gate: model entry points without a confirmation step are rejected
 
 `gateway.agent.OWNER_CONFIRM_CAPS` includes this capability: an executor without `holds_writes` (only Feishu `ConfirmGate` has it) -> rejected. `bin/gideon ask` cannot send;
 `bin/gideon run school.klasso_reply conv_id=… body=… --request-id …` in a terminal (all args explicit) still works. Not on the public MCP allowlist.
 
-## Existing-solution review
+## Off-the-shelf evaluation
 
 - ① official API: none for parents. ② call the site's ss2_gql send mutation: undocumented, changes with releases, needs cookies (⛔).
   ③ drive the input box in the logged-in browser on friday + read back via read-only interception (the CDP approach of klasso-watch / school_search): testid changes fail before sending, never mis-send; stdlib `cdp.py`, no new dependency; no cookie reads.
-- Decision: ③; browser call site registered in `config/browser_uses.toml` (`klasso-reply`).
+- Conclusion: build ③; browser call site registered in `config/browser_uses.toml` (`klasso-reply`).
 
 ## Source of truth and cadence
 

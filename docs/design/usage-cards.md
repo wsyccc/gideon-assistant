@@ -63,7 +63,7 @@ Chinese and raised once for English (fewer tokens per char; see the comment in `
   `knowledge/<expert>/<slug>.md`, never the DB on the call path); full text via the knowledge tool. Elsa's
   `knowledge_search` (`readtools.knowledge_search`) reads the local cache in-process and returns the top 3 by keyword
   with bodies; ⛔ not via CLI / Store (that path flushes the outbox and rewrites the cache). **Owner only**: it exposes
-  every expert's knowledge body, same privilege as evidence files; when Sam asks, the tool is absent (`bot._handle`
+  every expert's knowledge body, same privilege as evidence files; when Sam asks, the tool is absent (`turnprompt.build_prompt`
   decides by actor; `test_gaps.py::test_sam_gets_no_knowledge_search_alex_does`).
 
 ## Build vs. buy

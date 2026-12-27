@@ -77,7 +77,7 @@ class PCtx(Ctx):
         self.calls.append((chain[0], task))
         a = self.answers.get(chain[0])
         if a is None:
-            return AgentResult(ok=False, attempts=[Attempt(chain[0], "unavailable", "没部署")])
+            return AgentResult(ok=False, attempts=[Attempt(chain[0], "unavailable", "not deployed")])
         return AgentResult(ok=True, backend=chain[0], text=str(a), data=a, attempts=[Attempt(chain[0], "ok")])
 
 
@@ -148,12 +148,17 @@ def test_unknown_popup_escalates_until_a_tier_heals(tmp_path, monkeypatch):
 
 
 def test_ladder_order_and_agy_gets_web():
-    # Fails if: the escalation order changes / the agy tier lacks web (it refuses work offline, wasting the tier)
+    # Fails if: the escalation order changes (claude before agy inside the Claude priority window, agy before claude after it) / the agy tier lacks web (it refuses work offline, wasting the tier)
+    from gideon.agents import enginepref as EP
     assert MP.LADDER == ("qwen", "codex", "agy", "claude")
     ph = PopupPhone(UNKNOWN)
     ctx = PCtx(ph)
-    MP.heal(ph, UNKNOWN, lambda s: None, ctx, M._settle, GUARD)
-    assert [(c[0], c[1].web) for c in ctx.calls] == [("qwen", False), ("codex", False), ("agy", True), ("claude", False)]
+    MP.heal(ph, UNKNOWN, lambda s: None, ctx, M._settle, GUARD, now=EP.claude_first_until() - 60)
+    assert [(c[0], c[1].web) for c in ctx.calls] == [("qwen", False), ("codex", False), ("claude", False), ("agy", True)]
+    ph2 = PopupPhone(UNKNOWN)
+    ctx2 = PCtx(ph2)
+    MP.heal(ph2, UNKNOWN, lambda s: None, ctx2, M._settle, GUARD, now=EP.claude_first_until() + 60)
+    assert [(c[0], c[1].web) for c in ctx2.calls] == [("qwen", False), ("codex", False), ("agy", True), ("claude", False)]
 
 
 def test_bad_choices_are_not_tapped_and_failed_readback_escalates(tmp_path):

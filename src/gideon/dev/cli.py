@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """`gideon-dev` — Gideon developer tool entry point.
 
-    gideon-dev relay start  [--session SID] [--cwd DIR] [--nudge-idle-min N] [--prompt-file F] [--agent NAME]
+    gideon-dev relay start  [--session SID] [--cwd DIR] [--nudge-idle-min N] [--prompt-file F] [--agent NAME] [--engine claude|agy]
     gideon-dev relay run    (same, in the foreground; this is what start runs in the background)
     gideon-dev relay status [--session SID]
     gideon-dev relay done   [--session SID] --note '...'
@@ -15,12 +15,13 @@
     gideon-dev expert check                                 # size gate for the 7 experts' index packs / knowledge cards / capability usage docs
     gideon-dev landed [<rev>…] | push-hold set|clear|list | prepush   # push trio (pushgate.py)
     gideon-dev gate check                                   # gate self-hardening trio (gatecheck.py): exemption / rule-strength / fixture-list ratchets, for manual checks
-    gideon-dev review [--base REF]   # run one adversarial review of a diff (tier chosen via runner), verdict saved (review.py)
-    gideon-dev ask <expert> --task-file F [--timeout SEC] [--claude-bin NAME]   # let an expert session do it (ask.py);
+    gideon-dev review [--base REF] [--all-batches]   # run one adversarial review of a diff (tier chosen via runner), verdict saved (review.py)
+    gideon-dev ask <expert> --task-file F [--timeout SEC] [--claude-bin NAME] [--engine auto|agy|claude]   # let an expert session do it (ask.py);
       result saved to <state dir>/ask/<id>.md and printed; this is how `bin/gideon run` writes / ssh to managed hosts blocked by the coordination gate should be delegated
 
 `--session` default: receipt commands (context / expert context) use `CLAUDE_CODE_SESSION_ID` / agy's `ANTIGRAVITY_CONVERSATION_ID`
-(whichever is nearest in the process chain, `agyproc.session_from_env`); relay / quota only accept `CLAUDE_CODE_SESSION_ID`.
+(whichever is nearest in the process chain, `agyproc.session_from_env`); relay / quota only accept `CLAUDE_CODE_SESSION_ID`
+(`relay --engine agy` accepts `ANTIGRAVITY_CONVERSATION_ID`).
 """
 from __future__ import annotations
 
@@ -30,10 +31,6 @@ import os
 import sys
 from pathlib import Path
 
-from . import quota as Q
-from . import relay as R
-
-
 def _env_session(explicit: bool = True) -> str:
     """GIDEON_SESSION (explicit) -> Claude / agy session id; when nested, the nearest one wins (rule in `agyproc.session_from_env`)."""
     from .agyproc import session_from_env
@@ -41,11 +38,13 @@ def _env_session(explicit: bool = True) -> str:
 
 
 def _sid(a) -> str:
-    """For relay / quota: only Claude sessions (resume works on session files under ~/.claude); agy relay is not wired yet.
-    Never fall back to ANTIGRAVITY_CONVERSATION_ID — that would start a relay resuming a nonexistent Claude session."""
-    sid = a.session or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    """For relay / quota: Claude sessions use `CLAUDE_CODE_SESSION_ID`; `relay --engine agy` uses agy's
+    `ANTIGRAVITY_CONVERSATION_ID`. ⛔ cross-fallback between engine and session id — that would start a relay resuming a nonexistent session."""
+    agy = getattr(a, "engine", "") == "agy"
+    sid = a.session or os.environ.get("ANTIGRAVITY_CONVERSATION_ID" if agy else "CLAUDE_CODE_SESSION_ID", "")
     if not sid:
-        sys.exit("--session required (or run inside a Claude Code session to use CLAUDE_CODE_SESSION_ID; relay for agy sessions is not wired yet)")
+        sys.exit("--session required (or run inside a Claude Code session to use CLAUDE_CODE_SESSION_ID; "
+                 "for agy sessions add --engine agy to use ANTIGRAVITY_CONVERSATION_ID)")
     return sid
 
 
@@ -62,7 +61,9 @@ def _unknown_cards(ids: list[str]) -> list[str]:
     return [i for i in ids if i not in known]
 
 
-def _relay_from_args(a) -> R.Relay:
+def _relay_from_args(a):
+    from . import quota as Q
+    from . import relay as R
     sid = _sid(a)
     cfg = _config_dir(a)
     cwd = Path(a.cwd) if a.cwd else None
@@ -73,9 +74,23 @@ def _relay_from_args(a) -> R.Relay:
                 cwd = Path(rec["cwd"])
         cwd = cwd or Path.cwd()
     prompt = Path(a.prompt_file).read_text(encoding="utf-8") if a.prompt_file else ""
+    kw: dict = {}
+    if getattr(a, "engine", "") == "agy":      # watch an agy session: session id = agy's, resume with agy --conversation
+        from . import agydev as AD
+        if why := AD.hooks_problem(cwd):        # resume uses --dangerously-skip-permissions: no hooks = no gate, ⛔ start
+            raise SystemExit(f"relay --engine agy: {why}")
+        kw["codex"] = AD.AgySession(worktree=cwd, agent=a.agent, agy_bin=AD.agy_exe(),
+                                    sdir=R.session_dir(sid), conversation_id=sid)
     return R.Relay(session_id=sid, cwd=cwd, config_dir=cfg, prompt=prompt,
                    permission_mode=a.permission_mode, nudge_idle_min=a.nudge_idle_min,
-                   max_rounds=a.max_rounds, claude_bin=a.claude_bin, notify=not a.no_notify, agent=a.agent)
+                   max_rounds=a.max_rounds, claude_bin=a.claude_bin, notify=not a.no_notify, agent=a.agent, **kw)
+
+
+def _ext_done_root(cur):
+    """`backlog done` run inside an external repo worktree (item's expert is that repo's expert, cwd is it) → (repo registration, worktree root); else None."""
+    from . import dispatch as D
+    from . import extrepo as EX
+    return EX.done_root(cur, Path.cwd(), want=D.worktree_dir(cur.id))
 
 
 def _pushgate(a) -> int:
@@ -121,8 +136,42 @@ def _pushgate(a) -> int:
     return 0
 
 
+def _gate_registry(a) -> int:
+    """`gate list`: reconcile the gate table + counts; `gate replay`: replay the deny ledger (gates.py)."""
+    from . import denyledger as DL
+    from . import gates as G
+    from .. import config as C
+    try:
+        reg = G.load(C.REPO_ROOT)
+    except G.GateError as e:
+        print(f"⛔ {e}")
+        return 1
+    if a.verb == "list":
+        problems = G.reconcile(reg, C.REPO_ROOT)
+        st = G.stats(reg, C.REPO_ROOT)
+        for g in reg.gates:
+            print(f"{'🔴' if g.red_line else '  '} {g.id:15} {g.name}: {len(g.checks)} checks"
+                  + (f" ({sum(1 for c in g.checks if c.plan)} to merge)" if any(c.plan for c in g.checks) else ""))
+        print(f"{st['gates']} gates, {st['checks']} checks ({st['pending']} to merge / move); code {st['files']} files {st['lines']} lines")
+        for p in problems:
+            print("⛔ " + p)
+        return 1 if problems else 0
+    dirs = [Path(d) for d in (a.ledger or [str(C.REPO_ROOT / DL.LEDGER_DIR)])]
+    recs = [r for r in G.load_ledger(dirs) if str(r.get("at", "")).startswith(a.month or "")]
+    rows = G.replay(reg, recs)
+    for gid, row in sorted(rows.items()):
+        print(f"{gid:15} still blocked {row['still']:3}  allowed {row['allowed']:3}  not replayable {row['n/a']:3}")
+    allowed = [(r, why) for r in recs for v, why in [G.replay_one(reg, r)] if v == "allowed"]
+    for r, why in allowed:
+        print(f"  allowed: {r.get('at')} {r.get('gate')} {str(r.get('target'))[:100]} -- {why}")
+    print(f"{len(recs)} blocks in total; {len(allowed)} would be allowed now (allowing something that should block means the slimming broke it; check each)")
+    return 1 if allowed and a.strict else 0
+
+
 def _gate(a) -> int:
     """Gate self-hardening trio (gatecheck.py): for manual checks after editing rules / adding fixtures without an actual git push."""
+    if a.verb in ("list", "replay"):
+        return _gate_registry(a)
     from . import gatecheck as GC
     rc, msg = GC.check(Path.cwd())
     if msg:
@@ -162,13 +211,125 @@ def _disk_clean(a) -> int:
     return 1 if rep.errors else 0
 
 
+def _scratch(a) -> int:
+    from . import scratch as SC
+    root = SC.configured_root()
+    if a.verb == "status":
+        if root is None:
+            print("no external-drive location registered for this machine (config/machines.toml scratch_root); main disk unrestricted")
+            return 0
+        st = SC.probe(root)
+        print(f"location {root}: {st.line() if not st.ok else 'ok (mount / mkdir / write + readback all pass)'}")
+        for name, p in SC.dirs(root).items():
+            print(f"  {name}: {p}")
+        return 0 if st.ok else 1
+    if a.verb == "audit":
+        roots = SC.watch_roots()
+        print("Gideon temp / state entries on the main disk (current; the dispatcher compares automatically before and after each order):")
+        for path in sorted(SC.snapshot(roots)):
+            print("  " + path)
+        return 0
+    cands = SC.legacy_candidates()
+    for line in SC.sweep_legacy(cands, apply=a.apply) or ["no leftovers to clean"]:
+        print(line)
+    return 0
+
+
+def _graph(a) -> int:
+    import subprocess
+    from .. import config as C
+    from . import graphops as GO
+    from ..adapters.flowgraph import FlowError
+    try:
+        if a.verb == "status":
+            print(json.dumps(GO.status(C.REPO_ROOT), ensure_ascii=False))
+            return 0
+        if a.verb == "prune":
+            rep = GO.prune(C.REPO_ROOT, days=a.days, execute=a.execute)
+            print(GO.summarize_prune(rep))
+            return 1 if (rep["left"] or rep["busy"] or rep["changed"] or rep["errors"]) else 0
+        if a.verb == "flowcheck":
+            from . import flowcheck as FC
+            st = FC.ledger_stats(FC.read_ledger(C.REPO_ROOT))
+            print(f"ledger: {st['hints']} hits; waived as false positive {st['waived_na']}, deferred {st['deferred']}, turned into graphs / ignored {st['fixed']}")
+            rows = FC.replay(C.REPO_ROOT, since=a.since, rev=a.rev)
+            for sha, subj, h in rows:
+                print(f"{sha} {h.kind:5} {h.path}::{h.func}  {h.why}  ← {subj[:60]}")
+            print(f"replay of {a.rev} since {a.since}: {len(rows)} hits (judge false positives one by one in docs/design/langgraph-flows-notes.md)")
+            return 0
+        rep = GO.selftest(C.REPO_ROOT, keep=a.keep)
+        print(json.dumps(rep, ensure_ascii=False, indent=1, default=str))
+        return 0 if rep["ok"] else 1
+    except (FlowError, RuntimeError, OSError, subprocess.SubprocessError) as e:
+        print(f"rejected / failed: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # broad on purpose — psycopg.Error etc.: the scheduled shim wants rc 2 + one line, ⛔ a traceback
+        print(f"failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+
+
 def _dispatch(a) -> int:
     from . import dispatch as D
-    if a.verb in ("run", "start", "queue", "tick", "pause", "resume", "order") and (msg := D.server_gate()) and not (a.verb == "order" and not a.ids and not a.clear):
+    from . import relay as R
+    from . import dispatchhost as DH
+    if getattr(a, "forwarded", False) and a.verb != "coord" and D.server_gate():   # coord is refused as JSON by run_local
+        # forwarded from another machine: this must be the dispatch host; if not (configs disagree) refuse, ⛔ forwarding back and forth / writing state that doesn't count here
+        print(f"⛔ forwarded to a non-dispatch host (this machine's config says {D.dispatch_host()}): machines.toml differs between the two; git pull both first")
+        return 2
+    if a.verb in ("status", "order", "pause", "resume", "drain"):
+        try:                       # dispatch state is in the DB: every machine reads / writes it directly; DB unreachable = error, ⛔ passing off old local files
+            in_db = D.state_in_db()
+        except D.DS.StateDown as e:
+            print(f"⛔ dispatch state DB unreachable: {e}")
+            return 1
+    else:
+        in_db = False
+    if (a.verb in ("status", "order", "pause", "resume") and not in_db and not getattr(a, "local", False)
+            and D.server_gate()):
+        # not the dispatch host: queue state only counts there → run the same command over ssh; drain stays a local switch
+        argv = ["dispatch", a.verb, *(getattr(a, "ids", None) or []), *(["--clear"] if getattr(a, "clear", False) else [])]
+        try:
+            rc, out, err = DH.forward(argv)
+        except DH.ForwardError as e:
+            print(f"⛔ forwarding to dispatch host {D.dispatch_host()} failed: {e}" + (" (write result unknown, check status before deciding)" if a.verb != "status" else ""))
+            return 1
+        print(out)
+        if err:
+            print(err, file=sys.stderr)
+        return rc
+    if a.verb == "tick" and (msg := D.server_gate()):
+        print(f"not the dispatch host ({D.dispatch_host()}), skipping")      # tick is installed on both; switching only edits machines.toml
+        return 0
+    if a.verb in ("run", "start", "queue") and (msg := D.server_gate()):
         print(msg)
         return 2
     if a.verb == "status":
-        print(json.dumps(D.status(), ensure_ascii=False, indent=1, default=str))
+        try:
+            st = D.status()
+        except D.DS.StateDown as e:
+            print(f"⛔ dispatch state DB unreachable: {e}")
+            return 1
+        print(json.dumps(st, ensure_ascii=False, indent=1, default=str))
+        return 0
+    if a.verb == "host":
+        from ..hostid import HostUnknown, host_id
+        try:
+            me = host_id()
+        except HostUnknown as e:
+            me = f"unknown ({e})"
+        print(f"{D.dispatch_host()}  (this machine {me})")
+        return 0
+    if a.verb == "export-state":
+        sys.stdout.buffer.write(DH.export_state(D.state_dir()))
+        sys.stdout.buffer.flush()
+        return 0
+    if a.verb == "move-to":
+        rep = DH.move_to(a.host, a.src, wait_min=a.wait_min)
+        print(rep.text())
+        return 0 if rep.ok else 1
+    if a.verb == "coord":
+        from ..coord import ops as CO
+        print(json.dumps(CO.run_local(a.op, json.loads(a.args or "{}")), ensure_ascii=False, default=str))
         return 0
     if a.verb == "clean":
         problem = D.Dispatcher().clean(a.id)
@@ -201,7 +362,11 @@ def _dispatch(a) -> int:
         return 0
     if a.verb == "order":
         if a.ids or a.clear:
-            D.set_order(a.ids)
+            try:
+                D.set_order(a.ids)
+            except D.OrderConflict as e:
+                print(f"⛔ {e}")
+                return 1
         ids = D.order_ids()
         print("\n".join(ids) if ids else "(no order set: by priority -> creation time)")
         return 0
@@ -212,7 +377,10 @@ def _dispatch(a) -> int:
         return 0
     if a.verb == "drain":
         D.set_drain(not a.off, a.note)
-        print("drain released" if a.off else f"draining: the queue stops after the current item; tick no longer starts it ({D.state_dir() / D.DRAIN})")
+        where = "dispatch_flag in the NAS gideon DB, shared by all machines" if in_db else str(D.state_dir() / D.DRAIN)
+        print("drain released" if a.off else f"draining: the queue stops after the current item; tick no longer starts it ({where})")
+        if D.server_gate() and not in_db:      # file-mode drain is a local switch (move-to drains the old host with it); say it doesn't affect the dispatch host
+            print(f"(this is not the dispatch host, so only this machine is affected; to pause dispatch on {D.dispatch_host()} use `dispatch pause`)")
         return 0
     if a.verb == "tick":
         rc, msg = D.tick(a.max)
@@ -269,6 +437,59 @@ def _context(a) -> int:
     for f in pack:
         rec.mark(f)
     print(f"\n(receipts recorded: session {sid}, {len(pack)} files)")
+    return 0
+
+
+def _models(a) -> int:
+    """`models …`: arguments and printing only; logic in agents/modeltiers, modelprefs, modelcatalog, modelpanel."""
+    from ..agents import modelcatalog as MC, modelpanel as PN, modelprefs as MP, modeltiers as MT
+    from . import backlogdb as BD
+    prefs = MP.ModelPrefs()
+    mt = prefs.tiers
+
+    def chain(order) -> str:
+        return " → ".join(order) if order else "default"
+    try:
+        if a.verb == "show":
+            t = mt.table()
+            for n in sorted(t):
+                print(f"{n:16} {t[n].model or '(empty)':20} effort={t[n].effort or '-'}")
+            print(f"source: {mt.source}" + (f"  ⚠ {mt.note}" if mt.note else ""))
+        elif a.verb == "set":
+            old, new = MC.set_model(a.tier, model=a.model, effort=a.effort, actor="cli", catalog=MC.Catalog(prefs))
+            print(f"{a.tier}: {old.model if old else '(new)'}/{old.effort if old else ''} → {new.model}/{new.effort} ({'value unchanged' if old == new else 'read back + audited'})")
+        elif a.verb == "panel":
+            view = PN.build(prefs=prefs)
+            print(json.dumps(view, ensure_ascii=False, indent=1) if a.json else PN.render(view))
+        elif a.verb in ("order", "reset"):
+            old, new = prefs.set_order(a.level, a.engines.split(",") if a.verb == "order" else None, actor="cli")
+            print(f"{MP.LEVELS[a.level].label}: {chain(old)} → {chain(new)} (read back; takes effect on the next call)")
+        elif a.verb == "undo":
+            got = prefs.undo(actor="cli")
+            print(f"undone {got['key']}: {json.dumps(got['old'], ensure_ascii=False)} → {json.dumps(got['new'], ensure_ascii=False)}")
+        elif a.verb == "log":
+            for r in prefs.history(a.limit):
+                print(f"{r['at']}  {r['by']:14} {r['key']:16} {json.dumps(r['old'], ensure_ascii=False)} → "
+                      f"{json.dumps(r['new'], ensure_ascii=False)}")
+        elif a.verb == "catalog":
+            cat = MC.Catalog(prefs)
+            for engine in MC.ENGINES:
+                got = cat.get(engine, refresh=not a.cached)
+                print(f"== {MP.ENGINE_LABELS[engine]} (fetched {got['fetched_at'] or '-'}){'  ⚠ ' + got['note'] if got['note'] else ''}")
+                for m in MC.selectable(got["models"], engine):
+                    print(f"  {m['id']:32} {'/'.join(m.get('efforts') or []) or '-'}")
+        else:
+            t = mt.table()                        # tiers missing on a DB read are initialized from the seed
+            if mt.source != "db":
+                raise MT.ModelTierError(f"DB unreadable ({mt.note or mt.source}); not writing")
+            missing = sorted(set(MT.seed()) - mt.in_db)
+            if missing:
+                raise MT.ModelTierError(f"these tiers were not written to the DB: {', '.join(missing)}")
+            for n in mt.seeded:
+                print(f"written {n} = {t[n].model}/{t[n].effort}")
+    except (MT.ModelTierError, MP.PrefError, BD.DbError) as e:
+        print(f"⛔ {e}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -425,6 +646,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--max-rounds", type=int, default=40)
         p.add_argument("--claude-bin", default="claude")
         p.add_argument("--agent", default="", help="pass --agent when resuming (for sessions started with --agent, e.g. gideon-dev)")
+        p.add_argument("--engine", choices=("claude", "agy"), default="claude",
+                       help="whose session to watch: claude (default) / agy (session id from ANTIGRAVITY_CONVERSATION_ID, resume with agy --conversation)")
         p.add_argument("--no-notify", action="store_true", help="don't push Bark at the end")
     for verb in ("status", "stop"):
         rsub.add_parser(verb).add_argument("--session")
@@ -473,10 +696,39 @@ def build_parser() -> argparse.ArgumentParser:
     x = ksub.add_parser("clean", help="dispatch worktrees / allow-listed intermediate dirs and backups / old logs already shipped to the NAS: dry run with a list by default")
     x.add_argument("--execute", action="store_true", help="really delete; also requires armed = true in config/diskclean.toml")
     x.add_argument("--no-notify", action="store_true", help="don't push Bark (for manual runs)")
+    sc = sub.add_parser("scratch", help="external-drive location (the main disk only holds software, docs/design/scratch.md): status probes / audit shows the main disk / sweep cleans leftovers")
+    scsub = sc.add_subparsers(dest="verb", required=True)
+    scsub.add_parser("status", help="is the location usable (mount / read-write probe with timeout); rc 1 if not")
+    scsub.add_parser("audit", help="list Gideon-prefixed entries in the main disk's system temp dirs and top-level entries of the Gideon state dir")
+    x = scsub.add_parser("sweep", help="clean leftover Gideon temp dirs on the main disk (empty test dirs / dead temp DBs / pytest base dirs / mutate copies): list only by default")
+    x.add_argument("--apply", action="store_true", help="really delete (read back after)")
+    gp = sub.add_parser("graph", help="LangGraph checkpoints (NAS PG gideon_graph): status / prune / selftest (docs/design/graph-checkpoint.md)")
+    gsub = gp.add_subparsers(dest="verb", required=True)
+    gsub.add_parser("status", help="thread counts per status in the registry + threads with checkpoints")
+    x = gsub.add_parser("prune", help="delete checkpoints of threads done for N days (unfinished / awaiting decision never deleted); list only by default")
+    x.add_argument("--days", type=int, default=None, help="≥1; default config/backlog.toml [graph].keep_done_days")
+    x.add_argument("--execute", action="store_true", help="really delete (read back the remaining count)")
+    x = gsub.add_parser("flowcheck", help="LangGraph gate false-positive rate: ledger stats + replay of what recent commits would hit")
+    x.add_argument("--since", default="7 days ago", help="replay start (git --since syntax), default 7 days ago")
+    x.add_argument("--rev", default="origin/main", help="which line to replay, default origin/main")
+    x = gsub.add_parser("selftest", help="sample graph with interrupt on the real DB: kill the process → resume in a new one → trigger again, readback table")
+    x.add_argument("--keep", action="store_true", help="keep the selftest thread (deleted after readback by default)")
     dp = sub.add_parser("dispatch", help="dispatch backlog items to gideon-dev sessions started in separate worktrees, one at a time (docs/design/dispatch.md)")
     dsub = dp.add_subparsers(dest="verb", required=True)
     dsub.add_parser("next")
-    dsub.add_parser("status")
+    x = dsub.add_parser("status", help="dispatch status; on a non-dispatch host, read from the dispatch host over ssh")
+    x.add_argument("--local", action="store_true", help="read only the local state dir, don't forward (move-to uses it to read the old host)")
+    x.add_argument("--forwarded", action="store_true", help=argparse.SUPPRESS)
+    dsub.add_parser("host", help="print the dispatch host (machines.toml dispatcher) and this machine's id")
+    dsub.add_parser("export-state", help="for move-to: tar the local queue state (order / history / events / blocked / heal) to stdout")
+    x = dsub.add_parser("move-to", help="run on the new dispatch host: move dispatch over from the old one (drain old → wait to stop → copy state → check config → read back and release)")
+    x.add_argument("host", help="new dispatch host = this machine's id (machines.toml dispatcher must already name it)")
+    x.add_argument("--from", dest="src", required=True, help="old dispatch host id (connected via its ssh alias)")
+    x.add_argument("--wait-min", type=float, default=30, help="max minutes to wait while the old host is still dispatching (default 30; stops if exceeded, rerun later)")
+    x = dsub.add_parser("coord", help="internal: coordinator operations forwarded over ssh from a non-dispatch host, run on the dispatch host, prints JSON")
+    x.add_argument("op")
+    x.add_argument("--args", default="{}", help="JSON arguments")
+    x.add_argument("--forwarded", action="store_true", help=argparse.SUPPRESS)
     x = dsub.add_parser("clean", help="clean up worktrees left by failed verification (must be committed clean and merged into origin/main; never force-deletes)")
     x.add_argument("id")
     x = dsub.add_parser("unpark", help="manually confirm that a status=done item still marked blocked really "
@@ -485,12 +737,13 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--reason", required=True, help="how it was confirmed (e.g. \"pushed manually with git push, landed verified\")")
     x = dsub.add_parser("tick", help="for the scheduler: not running, auto items present, enough memory, an account available, cross-machine lock free -> start the queue in the background")
     x.add_argument("--max", type=int, default=5, help="max items the started queue dispatches")
-    dsub.add_parser("pause", help="pause dispatching (= drain)")
-    dsub.add_parser("resume", help="resume dispatching (= drain --off)")
+    for verb, h in (("pause", "pause dispatching (= drain on the dispatch host; forwarded over ssh from other hosts)"), ("resume", "resume dispatching (= drain --off on the dispatch host)")):
+        dsub.add_parser(verb, help=h).add_argument("--forwarded", action="store_true", help=argparse.SUPPRESS)
     dsub.add_parser("heal", help="show the self-heal ledger: failure identities / items in backoff / pending summaries")
     x = dsub.add_parser("order", help="show / set the manual dispatch order (order.txt). No ids = show only")
     x.add_argument("ids", nargs="*", help="item ids in order; once written, next follows this order and named items need not be auto; none = show only")
     x.add_argument("--clear", action="store_true", help="clear the manual order")
+    x.add_argument("--forwarded", action="store_true", help=argparse.SUPPRESS)
     x = dsub.add_parser("drain", help="drain: the queue stops after the current item and tick no longer starts it (--off to release)")
     x.add_argument("--off", action="store_true")
     x.add_argument("--note", default="")
@@ -509,9 +762,9 @@ def build_parser() -> argparse.ArgumentParser:
         x.add_argument("--config-dir", default="")
         x.add_argument("--auth", choices=("login", "managed"), default="",
                        help="Claude account: managed = account managed from the NAS source of truth (server default), login = the account logged in via config-dir (default elsewhere)")
-        x.add_argument("--engine", choices=("auto", "claude", "codex"), default="",
-                       help="engine for the session: auto (default; codex when every Claude account is >= 90%% of weekly quota or cooling down) / claude / codex; "
-                            "default from env GIDEON_DEV_ENGINE (docs/design/codex-dev.md)")
+        x.add_argument("--engine", choices=("auto", "agy", "codex", "claude"), default="",
+                       help="engine for the session: auto (default; claude → agy → codex before month end, agy → codex → claude after; switches on quota)"
+                            " / agy / codex / claude; default from env GIDEON_DEV_ENGINE (docs/design/agy-dev.md)")
         x.add_argument("--no-notify", action="store_true")
     bp = sub.add_parser("backlog", help="Gideon backlog (separate from work backlogs; source of truth = the NAS gideon DB, planning/backlog/ is a cache)")
     bsub = bp.add_subparsers(dest="verb", required=True)
@@ -528,6 +781,11 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--depends-on", action="append", default=[], dest="depends_on",
                    help="ids of items this depends on (repeatable); not dispatched until dependencies are done; dependencies "
                         "blocked/dropped mark it blocked too — commonly used to wire up the half an intake failed to create")
+    x.add_argument("--distinct", action="append", default=[],
+                   help="the item found as duplicate really is something else: give its id (repeatable) to not merge into it")
+    x = bsub.add_parser("search", help="search open backlog items by keyword / id (full title + id; for checking duplicates before creating)")
+    x.add_argument("query", nargs="+")
+    x.add_argument("--with-done", action="store_true", help="include recently done ones")
     x = bsub.add_parser("intake", help="split a one-sentence request into items automatically: by ownership into "
                                        "a code change (gideon-dev) + a config change (domain expert) with a dependency")
     x.add_argument("text", help="the owner's one-sentence request, e.g. \"add X to HA\"")
@@ -542,6 +800,9 @@ def build_parser() -> argparse.ArgumentParser:
         x = bsub.add_parser(verb)
         x.add_argument("id")
         x.add_argument("--text", default="", help={"cards": "comma-separated feature card ids, replaces all", "prioritize": "P0..P3"}.get(verb))
+        if verb in ("block", "note"):
+            x.add_argument("--until", default="", help="machine criterion for awaiting a live test: 'cap=<capability> [actor=…] [principal=feishu]' "
+                                                       "or 'run=\"<read-only capability> k=v\" expect=<substring>'; backlog unblock checks daily")
     x = bsub.add_parser("recast", help="change an item's kind / expert (set wrong at creation); status / evidence unchanged")
     x.add_argument("id")
     x.add_argument("--kind", default="")
@@ -550,6 +811,8 @@ def build_parser() -> argparse.ArgumentParser:
     x = bsub.add_parser("done")
     x.add_argument("id")
     x.add_argument("--evidence", required=True)
+    x = bsub.add_parser("unblock", help="stuck items unblock themselves: reopen when dependencies are done, check live-test criteria, remind after 7 days (docs/design/backlog-unblock.md)")
+    x.add_argument("--execute", action="store_true", help="really write the backlog / push Alex (default: list only)")
     x = bsub.add_parser("defer", help="after 3 dev-review rounds, attach this branch's remaining blockers to a follow-up item to allow done (without --blocker = list numbers)")
     x.add_argument("id", help="id of the follow-up item taking them over (must exist and not be done / dropped)")
     x.add_argument("--blocker", default="", help="comma-separated blocker numbers (from 1) or all")
@@ -596,6 +859,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     rvp = sub.add_parser("review", help="run one adversarial review of a diff (tier chosen via runner); verdict saved to .rules-gate/review/")
     rvp.add_argument("--base", default="", help="default: review the index if anything is staged, else merge-base with origin/main..HEAD")
+    rvp.add_argument("--all-batches", action="store_true",
+                     help="when the diff exceeds the batch limit (big migrations), review all batches without limit; one model call each")
 
     dp = sub.add_parser("doctor", help="gideon-doctor self-learning expert: list / show / ledger / run / trigger, see docs/design/doctor.md")
     dp.add_argument("rest", nargs=argparse.REMAINDER)
@@ -621,14 +886,26 @@ def build_parser() -> argparse.ArgumentParser:
     fsub.add_parser("sync", help="refresh the local cache from the DB (hooks read it)")
     fsub.add_parser("export", help="export a per-feature snapshot page to the NAS ~/memory/personal/gideon/findings/ and read back (nightly)")
 
-    mp = sub.add_parser("models", help="Gideon model tier table (NAS gideon.model_tier; read by runner on every call): show / set / seed")
+    mp = sub.add_parser("models", help="cloud model choice (NAS; effective on the next call): panel / change model / change order / undo / catalog (docs/design/model-panel.md)")
     msub = mp.add_subparsers(dest="verb", required=True)
     msub.add_parser("show", help="list all tiers and the data source (db / cache / seed)")
-    x = msub.add_parser("set", help="change one tier (read back after write, audited, one push to the owner)")
+    x = msub.add_parser("set", help="change a tier's model (only ones really in the catalog; read back after write, audited, one push to the owner)")
     x.add_argument("tier", help="e.g. codex.default / codex.review / claude.review")
     x.add_argument("--model")
     x.add_argument("--effort")
-    msub.add_parser("seed", help="write tiers from the repo's config/models.toml that the DB doesn't have yet (existing ones untouched)")
+    x = msub.add_parser("panel", help="which model order each tier and feature uses now")
+    x.add_argument("--json", action="store_true")
+    x = msub.add_parser("order", help="change a tier's engine order (engines may be removed; ⛔ leaving none)")
+    x.add_argument("level", help="default / review / code_review / dev / ops / doctor")
+    x.add_argument("engines", help="comma-separated, e.g. claude,agy,codex")
+    x = msub.add_parser("reset", help="restore a tier's default order")
+    x.add_argument("level")
+    msub.add_parser("undo", help="undo the last change (order or model; repeat to go further back)")
+    x = msub.add_parser("log", help="recent changes: who / when / from what to what")
+    x.add_argument("--limit", type=int, default=20)
+    x = msub.add_parser("catalog", help="models each engine offers now (fetched live and stored)")
+    x.add_argument("--cached", action="store_true", help="don't fetch, show the last stored list")
+    msub.add_parser("seed", help="initialize DB tiers that are missing from config/models.toml (existing ones untouched; a DB read does this anyway)")
 
     lp = sub.add_parser("landed", help="landing check: is the commit on origin/<branch> (rc 0 yes / 1 no / 2 undecidable)")
     lp.add_argument("revs", nargs="*", default=["HEAD"])
@@ -644,13 +921,20 @@ def build_parser() -> argparse.ArgumentParser:
     gp = sub.add_parser("gate", help="gate self-hardening trio (gatecheck.py): exemption / rule-strength / fixture-list ratchets")
     gsub = gp.add_subparsers(dest="verb", required=True)
     gsub.add_parser("check", help="check the three ratchets manually (prepush runs this automatically; this is the shortcut without git push)")
+    gsub.add_parser("list", help="gate table (config/gates.toml): checks per gate, counts / lines, reconciled (gates.py)")
+    x = gsub.add_parser("replay", help="replay the deny ledger against current criteria: is what should be blocked still blocked")
+    x.add_argument("--ledger", action="append", default=[], help="ledger dir (repeatable; default this repo's deny ledger dir)")
+    x.add_argument("--month", default="", help="replay only this month (e.g. 2026-12)")
+    x.add_argument("--strict", action="store_true", help="rc 1 if anything is allowed")
 
     dp = sub.add_parser("deploy", help="install the scheduled jobs this machine should run per config/services.toml")
-    dp.add_argument("verb", choices=["plan", "apply", "check", "audit", "autosync", "env-check", "reload", "restart-idle"])
+    dp.add_argument("verb", choices=["plan", "apply", "check", "audit", "autosync", "env-check", "reload", "restart-idle",
+                                     "stagger"])
     dp.add_argument("sid", nargs="?", help="restart-idle only: pm2 service id (wait until it has no work in progress, then restart)")
     dp.add_argument("--wait-sec", type=float, default=600, help="restart-idle only: max wait")
     dp.add_argument("--since", help="apply only: after autosync pulls new commits, pass the previous commit sha "
                                      "to also handle resident components whose code changed in this pull (pm2 restart / drain the dispatch queue to swap code)")
+    dp.add_argument("--crontab", help="stagger only: replay this crontab file as \"before\" (default: read crontab -l)")
 
     flp = sub.add_parser("fleet", help="capability snapshot of the dev_clone machines in machines.toml: "
                                        "measured python/venv/psql/adb/claude/codex + ssh reachability; check before writing code")
@@ -663,8 +947,11 @@ def build_parser() -> argparse.ArgumentParser:
     chsub = chp.add_subparsers(dest="verb", required=True)
     x = chsub.add_parser("status", help="human-readable report: trustStatus per hook, with pasteable fix TOML when untrusted")
     x.add_argument("--cwd", help="default: this repo's root")
+    x.add_argument("--session", action="store_true",
+                   help="check the dispatch session dir: build a throwaway CODEX_HOME the way dispatch does, trust, read back, delete")
     x = chsub.add_parser("oneline", help="one-line machine-readable status (embedded by fleet probe)")
     x.add_argument("--cwd", help="default: this repo's root")
+    x.add_argument("--session", action="store_true", help="like status --session, one line only (fleet's codex_session_hooks)")
 
     from .catalog_collect import PREFIX as CATALOG_EXPERTS      # choices live in one place; experts with new collectors follow automatically
     ctp = sub.add_parser("catalog", help="expert capability catalog: rerun collectors; query / search via `bin/gideon catalog`")
@@ -682,7 +969,7 @@ def build_parser() -> argparse.ArgumentParser:
     y.add_argument("--dry-run", action="store_true", help="look only: no push, no push record")
 
     hp = sub.add_parser("hook", help="Claude Code hook entry (wired in .claude/settings.json)")
-    from .hooks import EVENTS as HOOK_EVENTS      # one event list (a missing entry = rc 2 blocking every call)
+    from .hookrecovery import EVENTS as HOOK_EVENTS
     hp.add_argument("event", choices=list(HOOK_EVENTS))
     x = sub.add_parser("context", help="assemble the read pack (rules + feature cards) before changing these files, for Qwen etc. to read at once; --session records receipts")
     x.add_argument("--files", nargs="+", required=True)
@@ -725,43 +1012,33 @@ def build_parser() -> argparse.ArgumentParser:
     ak.add_argument("--task-file", required=True, help="task description file (passed verbatim to the expert session)")
     ak.add_argument("--timeout", type=int, default=600)
     ak.add_argument("--claude-bin", default="claude")
+    ak.add_argument("--engine", choices=("auto", "agy", "claude"), default="",
+                    help="auto (default; claude first before month end, agy first after) / agy / claude; default from env GIDEON_DEV_ENGINE")
 
-    pl = sub.add_parser("pool", help="model_accounts pool: account picking / model order / board")
+    pl = sub.add_parser("pool", help="account pool (via the MCP interface): pick / model order / board / retirement schedule")
     plsub = pl.add_subparsers(dest="verb", required=True)
-    x = plsub.add_parser("pick", help="ask the pool for an account per src/gideon/modelorders.json (public fields only; never prints tokens)")
-    x.add_argument("--site", required=True, help="call site (e.g. gideon/dispatch / gideon/runner)")
+    x = plsub.add_parser("pick", help="ask the pool for an account using the call-site order generated from the tier table (public fields only, never prints tokens; returned at once, no quota held)")
+    x.add_argument("--site", required=True, help="call site (e.g. gideon/dispatch / gideon/claude)")
     x.add_argument("--category", default="default")
     x.add_argument("--size", default="")
     x.add_argument("--task-id", default="")
-    x.add_argument("--start", type=int, default=0)
     x.add_argument("--avoid", action="append", default=[])
-    x = plsub.add_parser("order-show", help="show a call site's model order in src/gideon/modelorders.json")
+    x = plsub.add_parser("order-show", help="show a call site's current model order (generated from the tier table; change with models set)")
     x.add_argument("--site", default="")
     x.add_argument("--category", default="")
-    x = plsub.add_parser("order-set", help="write src/gideon/modelorders.json per the owner's reply (capped at high, astra forbidden)")
-    x.add_argument("--site", required=True)
-    x.add_argument("--category", default="")
-    x.add_argument("--chain", required=True)
-    x.add_argument("--by", default="owner")
-    x.add_argument("--note", default="")
-    x.add_argument("--commit", action="store_true")
-    plsub.add_parser("board", help="print the pool quota board read-only (model_accounts.quotaboard.load)")
-
-    mb = sub.add_parser("mistakebook", help="Gideon redacted mistake-book collection (6 categories) and weekly offline blind review")
-    mbsub = mb.add_subparsers(dest="verb", required=True)
-    x = mbsub.add_parser("stats", help="redacted mistake-book stats (total / mistakes / positive samples / by signal)")
-    x.add_argument("--json", action="store_true")
-    x = mbsub.add_parser("audit", help="sample 10-15 live Qwen4 answers for an offline blind review by the cloud high tier")
-    x.add_argument("--count", type=int, default=12)
-    x.add_argument("--days", type=int, default=7)
-    x.add_argument("--dry-run", action="store_true")
-    x.add_argument("--json", action="store_true")
-    x = mbsub.add_parser("flag", help="record one redacted mistake manually (redaction enforced locally)")
-    x.add_argument("--qwen-output", required=True)
-    x.add_argument("--final-answer", default="")
+    plsub.add_parser("board", help="print the pool quota board read-only (pool MCP interface pool_status board)")
+    x = plsub.add_parser("retire", help="schedule / cancel / show account retirement times in the pool (registry_set_retire; scheduling needs owner confirmation)")
+    x.add_argument("--tool", choices=("claude", "codex"), default="")
+    x.add_argument("--name", default="", help="account name; * = all of this engine")
+    x.add_argument("--at", default="", help="ISO-8601 with offset, e.g. 2027-01-01T00:00:00-07:00 (default: only list current state)")
     x.add_argument("--reason", default="")
-    x.add_argument("--signal", default="feishu_flag")
-    x.add_argument("--source", default="cli")
+    x.add_argument("--clear", action="store_true", help="cancel this retirement schedule")
+    x.add_argument("--confirm", default="", help="confirmation string the pool requires (from the owner)")
+    x = plsub.add_parser("reap", help="check and release orphaned in-flight pool tickets whose issuing process died")
+    x.add_argument("--dry-run", action="store_true", help="look only, close nothing")
+
+    from ..agents import mbcli
+    mbcli.add_parser(sub)
 
     return ap
 
@@ -769,6 +1046,26 @@ def build_parser() -> argparse.ArgumentParser:
 def _embedder():
     from . import embed as E
     return E.http_embedder()
+
+
+def _pool_pick(a) -> int:
+    """`pool pick`: one `flow_start` pick in call-site order, print public fields, return it unused at once (⛔ holding quota, ⛔ printing env / tokens)."""
+    from ..agents import poolclient as PC, poolflow as PF, poolpick as PP
+    cands = PP.order_for(a.site, a.category)
+    if not cands:
+        print(json.dumps({"kind": "undefined", "site": PP.site_key(a.site, a.category)}, ensure_ascii=False))
+        return 78
+    key = PP.site_key(a.site, a.category)
+    orders = {"version": 1, "sites": {key: {"chain": [c.text() for c in cands], "by": "gideon", "at": "2026-12-06T00:00:00Z"}}}
+    step = PF.Flow().start(site=a.site, category=a.category, task_id=a.task_id, orders=orders, size=a.size, avoid=tuple(a.avoid))
+    out = {"kind": step.kind, "flow": step.flow, "ticket": step.ticket, "account": step.account, "tier": step.tier,
+           "model": step.model, "effort": step.effort, "until": step.until, "reasons": step.reasons, "why": step.why}
+    if step.is_ticket:
+        PC.send_or_spool("flow_report", {"flow": step.flow, "ticket": step.ticket, "outcome": "failed", "cost_usd": 0})
+    elif step.kind == PF.WAIT:
+        PC.send_or_spool("flow_report", {"flow": step.flow, "outcome": "abandon"})
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+    return {PF.WAIT: 75, PF.UNDEFINED: 78}.get(step.kind, 0 if step.is_ticket else 1)
 
 
 def main(argv=None) -> int:
@@ -799,6 +1096,9 @@ def main(argv=None) -> int:
     if a.cmd == "swscan":
         from . import swscan as SW
         rep = SW.scan(Path(a.home) if a.home else Path.home(), get=SW.live_get())
+        from ..hostid import host_id
+        from .swscan_fleet import annotate_local_apt
+        annotate_local_apt(host_id(), rep)   # write into the finding who upgrades apt security packages, ⛔ printing the internal `_uu` as is
         if a.fix:
             from . import swscan_fix as FX
             from ..hostid import host_id
@@ -812,6 +1112,10 @@ def main(argv=None) -> int:
         return 1 if (SW.severe(rep) or rep["bad_sources"]) else 0
     if a.cmd == "disk":
         return _disk_clean(a)
+    if a.cmd == "scratch":
+        return _scratch(a)
+    if a.cmd == "graph":
+        return _graph(a)
     if a.cmd == "logs":
         from . import logship as L
         if a.verb == "readme":
@@ -836,63 +1140,47 @@ def main(argv=None) -> int:
         print(json.dumps(rep.as_dict(), ensure_ascii=False, indent=1))
         return 0 if rep.ok else 1
     if a.cmd == "mistakebook":
-        from ..agents import mistakebook as MB
-        if a.verb == "stats":
-            st = MB.stats()
-            if a.json:
-                print(json.dumps(st, ensure_ascii=False, indent=1))
-            else:
-                print(f"mistake book: {st['path']}, {st['total']} total ({st['errors']} mistakes / {st['positives']} positive samples)")
-                for k, v in sorted(st["by_signal"].items()):
-                    print(f"  {k:24} {v}")
-            return 0
-        if a.verb == "audit":
-            rep = MB.run_blind_audit(count=a.count, days=a.days, dry_run=a.dry_run)
-            if a.json:
-                print(json.dumps(rep, ensure_ascii=False, indent=1))
-            else:
-                print(f"blind-review candidates {rep['candidates']}, reviewed {rep['audited']} (flagged {rep['flagged']} / ok {rep['ok']} / failed {rep['failed']}, effort={rep['effort']})")
-            return 0 if rep["failed"] == 0 else 1
-        rec = MB.record_sample(
-            signal=a.signal, source=a.source,
-            messages=[{"role": "user", "content": a.reason or "(cli flag)"}],
-            qwen_output=a.qwen_output, final_answer=a.final_answer, reason=a.reason,
-        )
-        print(json.dumps({"recorded": rec is not None, "id": rec["id"] if rec else None}, ensure_ascii=False))
-        return 0 if rec is not None else 1
+        from ..agents import mbcli
+        return mbcli.main(a, list(sys.argv[1:] if argv is None else argv))
     if a.cmd == "pool":
-        from ..agents import poolhost as PH, poolpick as PP
-        PH.ensure_installed()
+        from ..agents import poolpick as PP
         if a.verb == "order-show":
-            from model_accounts import modelorder as MO
             if a.site:
                 cands = PP.order_for(a.site, a.category)
                 out = {"site": PP.site_key(a.site, a.category),
                        "chain": [c.text() for c in cands] if cands else None}
             else:
-                out = MO.load(str(PP.orders_path()))
+                out = PP.load_table()
             print(json.dumps(out, ensure_ascii=False, indent=1))
             return 0
-        if a.verb == "order-set":
-            res = PP.apply_owner_reply(a.site, a.chain, category=a.category, by=a.by, note=a.note, commit=a.commit)
-            print(json.dumps(res, ensure_ascii=False, indent=1))
-            return 0
         if a.verb == "board":
-            from model_accounts import quotaboard as QB
-            print(json.dumps(QB.load(PH.PgCli(read_only=True)), ensure_ascii=False, indent=1))
+            from ..agents import poolclient
+            print(json.dumps(poolclient.board(), ensure_ascii=False, indent=1))
             return 0
+        if a.verb == "reap":
+            from ..agents import poolflow as PF          # pool flow tickets: ones whose issuing process died are reported to the pool as failed
+            res = PF.reap_orphans(dry_run=a.dry_run)
+            print(json.dumps(res, ensure_ascii=False, indent=1))
+            return 1 if res["errors"] else 0
+        if a.verb == "retire":
+            from ..agents import poolclient as PC
+            if not (a.tool and a.name):
+                print(json.dumps(PC.account_list(), ensure_ascii=False, indent=1))
+                return 0
+            if not (a.at or a.clear):                  # a name without an action = no write (⛔ calling a write tool with empty args: how the pool reads a missing at is unclear)
+                print("⛔ pool retire: to schedule pass --at <time with offset>, to cancel pass --clear; to only list, omit --tool / --name", file=sys.stderr)
+                return 2
+            args = {"tool": a.tool, "name": a.name, "at": a.at or None, "reason": a.reason or None, "by": "gideon-dev",
+                    "clear": True if a.clear else None, "confirm": a.confirm or None}
+            try:
+                out = PC.call("registry_set_retire", args)
+            except PC.PoolError as e:
+                print(f"⛔ pool retire: the pool didn't take it ({type(e).__name__}: {str(e)[:200]})", file=sys.stderr)
+                return 1
+            print(json.dumps(out, ensure_ascii=False, indent=1))
+            return 0 if isinstance(out, dict) and out.get("rc", 0) == 0 else 1
         if a.verb == "pick":
-            from model_accounts import pool as _P
-            res = PP.pick_task(a.site, a.category, size=a.size, task_id=a.task_id, start=a.start,
-                               claude={"token_source": "store", "config_dir": _P.PER_ACCOUNT})
-            print(json.dumps(res.public(), ensure_ascii=False, indent=1))
-            if isinstance(res, _P.Wait):
-                return 75
-            if isinstance(res, _P.Undefined):
-                return 78
-            if isinstance(res, _P.External):
-                return 79
-            return 0
+            return _pool_pick(a)
         return 2
     if a.cmd == "dispatch":
         return _dispatch(a)
@@ -904,11 +1192,24 @@ def main(argv=None) -> int:
                 bad = _unknown_cards(a.card)
                 if bad:
                     raise B.BacklogError(f"no such feature cards (docs/features/<id>.md missing): {', '.join(bad)}")
-                it = bl.add(a.title, kind=a.kind, priority=a.priority, expert=a.expert, feature=a.feature,
-                            cards=a.card, acceptance=a.accept, notes=a.note, auto=a.auto,
-                            depends_on=a.depends_on)
+                from ..coord import filing
+                it = filing.file(bl, a.title, kind=a.kind, priority=a.priority, expert=a.expert, feature=a.feature,
+                                 cards=a.card, acceptance=a.accept, notes=a.note, auto=a.auto,
+                                 depends_on=a.depends_on, exclude=a.distinct)
                 where = f"{B.DIR}/{it.id}.toml (remember to commit)" if bl.db is None else "backlog DB (no commit needed)"
-                print(f"created {it.id}: {it.title}  -> {where}")
+                if it.created:
+                    print(f"created {it.id}: {it.title}  -> {where}")
+                    if it.also():
+                        print(it.also())
+                else:
+                    print(f"nothing created. {it.reused()}\nIf it really is something else: the same command plus --distinct {it.id} "
+                          "(--card / --depends-on were not attached to the existing item)")
+            elif a.verb == "search":
+                from ..coord import ops
+                try:
+                    print(ops.search(bl, " ".join(a.query), with_done=a.with_done)["text"])
+                except ops.CoordError as e:
+                    raise B.BacklogError(str(e)) from None
             elif a.verb == "intake":
                 from . import intake as IN
                 res = IN.intake(a.text, bl=bl, priority=a.priority)
@@ -925,6 +1226,19 @@ def main(argv=None) -> int:
                         print(f"{it.id}  {it.priority} {it.status:7} {'auto' if it.auto else '    '} {it.expert:16} {it.title}")
             elif a.verb == "show":
                 print(B.dumps(bl.get(a.id)))
+            elif a.verb == "done" and (ext := _ext_done_root(bl.get(a.id))) is not None:
+                # external repo item closed in that repo's worktree: commit ids / HEAD checked against that repo's origin/main, knowledge receipt against its files;
+                # Gideon's dev-review / findings / diagram receipts only apply to the Gideon repo
+                from . import extrepo as EX
+                from .backlogdedup import unseen_problem      # requirements merged in after work started must be accounted for (internal items: unblock.done_gates)
+                bad, ev, remapped = EX.done_gates(ext[0], ext[1], a.evidence)
+                bad = unseen_problem(bl.get(a.id), a.evidence) or bad
+                if bad:
+                    print(f"⛔ done rejected: {bad}", file=sys.stderr)
+                    return 2
+                for old, new in remapped.items():
+                    print(f"commit {old} is from before the rebase; evidence now has {new[:12]} on origin/main", file=sys.stderr)
+                print(bl.transition(a.id, "done", ev).id, "→ done")
             elif a.verb == "done":
                 from . import review as RV
                 from .. import config as C
@@ -932,12 +1246,15 @@ def main(argv=None) -> int:
                 if bad:
                     print(f"⛔ done refused: {bad}", file=sys.stderr)
                     return 2
-                from . import findings as FD
-                cur = bl.get(a.id)
-                if bad := FD.receipt_problem(a.evidence, cur.kind, notes=cur.notes, item_id=cur.id):
+                from . import unblock as UB        # finding receipt → commit in main → diagram receipt,
+                cur = bl.get(a.id)                 # shared with backlog unblock's automatic close
+                bad, ev, remapped = UB.done_gates(C.REPO_ROOT, cur, a.evidence)
+                if bad:
                     print(f"⛔ done rejected: {bad}", file=sys.stderr)
                     return 2
-                print(bl.transition(a.id, "done", a.evidence + (f";{rel}" if rel else "")).id, "→ done")
+                for old, new in remapped.items():
+                    print(f"commit {old} is from before the rebase; evidence now has {new[:12]} on origin/main", file=sys.stderr)
+                print(bl.transition(a.id, "done", ev + (f";{rel}" if rel else "")).id, "→ done")
             elif a.verb == "defer":           # blockers left after dev-review round 3 -> follow-up item
                 from . import review as RV
                 from .. import config as C
@@ -962,6 +1279,11 @@ def main(argv=None) -> int:
                 except ValueError as e:
                     raise B.BacklogError(str(e)) from None
                 print(f"linked {len(picked)} blockers -> {fid} (the allowance lapses once that item is done / dropped)")
+            elif a.verb == "unblock":          # stuck items unblock themselves (docs/design/backlog-unblock.md)
+                from . import unblock as UB
+                text, rc = UB.run_cli(a.execute)
+                print(text)
+                return rc
             elif a.verb == "recast":
                 it = bl.recast(a.id, kind=a.kind, expert=a.expert, text=a.text)
                 print(f"{it.id} → kind={it.kind}, expert={it.expert}")
@@ -973,6 +1295,15 @@ def main(argv=None) -> int:
                 it = bl.prioritize(a.id, a.text)
                 print(f"{it.id} → {it.priority}")
             else:
+                if getattr(a, "until", ""):     # machine criterion for awaiting a live test: validated, normalized, appended to the reason / note
+                    from . import unblock as UB
+                    from .. import config as C
+                    if a.verb == "block" and not a.text.strip():
+                        raise B.BacklogError("block --until also needs a --text reason (\"awaiting live test: <the step Alex must do>\")")
+                    try:
+                        a.text = UB.with_criterion(a.text, a.until, C.registry())
+                    except UB.CriterionError as e:
+                        raise B.BacklogError(f"bad --until criterion: {e}") from None
                 if a.verb == "cards":
                     bad = _unknown_cards([c.strip() for c in a.text.split(",") if c.strip()])
                     if bad:
@@ -1031,30 +1362,7 @@ def main(argv=None) -> int:
         from ..doctor import cli as DC
         return DC.main(a.rest)
     if a.cmd == "models":
-        from ..agents import modeltiers as MT
-        mt = MT.ModelTiers()
-        try:
-            if a.verb == "show":
-                t = mt.table()
-                for n in sorted(t):
-                    print(f"{n:16} {t[n].model or '(empty)':20} effort={t[n].effort or '-'}")
-                print(f"source: {mt.source}" + (f"  ⚠ {mt.note}" if mt.note else ""))
-            elif a.verb == "set":
-                old, new = mt.set_tier(a.tier, model=a.model, effort=a.effort)
-                print(f"{a.tier}: {old.model if old else '(new)'}/{old.effort if old else ''} -> {new.model}/{new.effort} (read back + audited + pushed to the owner)")
-            else:
-                mt.table()
-                if mt.source != "db":
-                    raise MT.ModelTierError(f"DB unreadable ({mt.note or mt.source}); not writing")
-                have = set(mt.in_db)
-                for n, t in MT.seed().items():
-                    if n not in have:
-                        mt.set_tier(n, model=t.model, effort=t.effort, notify=lambda *x: None)
-                        print(f"written {n} = {t.model}/{t.effort}")
-        except MT.ModelTierError as e:
-            print(f"⛔ {e}", file=sys.stderr)
-            return 1
-        return 0
+        return _models(a)
     if a.cmd == "mutate":
         from . import mutate as M
         rc, msg = M.probe(a.file, a.find, a.replace, a.test)
@@ -1067,10 +1375,12 @@ def main(argv=None) -> int:
     if a.cmd == "review":
         from . import review as RV
         from .. import config as C
-        v, path = RV.run(C.REPO_ROOT, base=a.base)
+        v, path = RV.run(C.REPO_ROOT, base=a.base, all_batches=a.all_batches)
         for f in v.findings:
             print(f"  - [{f.get('severity', '?')}] {f.get('file', '?')}:{f.get('summary', '')}")
         ran = bool(v.backend) or v.detail == "no code changes to review"
+        if v.fallbacks:                          # why earlier tiers didn't review: put it in the output, ⛔ switching silently
+            print("  ↪ tiers that didn't review: " + "; ".join(v.fallbacks))
         print(("✅" if ran else "⛔") + f" dev-review:{v.detail or ('backend=' + v.backend)}" +
              (f"  [reviewer {v.backend}/{v.model}]" if v.model else "") +
              (f"  → {path}" if path else ""))
@@ -1078,7 +1388,8 @@ def main(argv=None) -> int:
     if a.cmd == "ask":
         from . import ask as A
         task = Path(a.task_file).read_text(encoding="utf-8")
-        r = A.ask(a.expert, task, timeout_sec=a.timeout, claude_bin=a.claude_bin)
+        from . import devengine as DE
+        r = A.ask(a.expert, task, timeout_sec=a.timeout, claude_bin=a.claude_bin, engine=DE.requested(a.engine))
         if r.ok:
             print(r.text)
             print(f"\n— saved: {r.path}", file=sys.stderr)
@@ -1126,6 +1437,15 @@ def main(argv=None) -> int:
                 ER.record_allow(C.REPO_ROOT, allow)
             print(msg if msg else "no new env keys to register")
             return 1 if rc else 0
+        if a.verb == "stagger":
+            from . import stagger as SG
+            h = host_id()
+            before = Path(a.crontab).read_text(encoding="utf-8") if a.crontab else D._read_crontab()
+            sv = D.load_services(C.REPO_ROOT)
+            after = D.merge_crontab(before, D.installed_here(sv, h), C.REPO_ROOT, D.host_slots(sv, h))
+            for ln in SG.report(before, after):
+                print(ln)
+            return 0
         if a.verb == "audit":
             from . import inventory as I
             h = host_id()
@@ -1188,8 +1508,15 @@ def main(argv=None) -> int:
     if a.cmd == "codex-hooks":
         from . import codexhooks as CH
         from .. import config as C
+        from . import codexdev as CXD
         cwd = a.cwd or str(C.REPO_ROOT)
-        result = CH.query(cwd)
+        exe = CXD.codex_exe()
+        if a.session:
+            from . import dispatch as DSP
+            line, bad = CXD.probe_trust(Path(cwd), exe, DSP.state_dir() / "codex-hook-probe", timeout=10)
+            print(line if a.verb == "oneline" else f"dispatch session dir: {line}" + (f"\n{bad}" if bad else ""))
+            return 0 if a.verb == "oneline" or not bad else 1
+        result = CH.query(cwd, codex_bin=exe)
         if a.verb == "oneline":
             print(CH.status_line(result))
             return 0
@@ -1265,10 +1592,11 @@ def main(argv=None) -> int:
     if a.cmd == "expert":
         return _expert(a)
     if a.cmd == "hook":
-        from . import hooks
-        return hooks.main(a.event)
+        from . import hookrecovery as HC
+        return HC.run(a.event)
     if a.cmd == "status":
         from . import hooks
+        from . import relay as R
         print(hooks.session_context())
         sid = os.environ.get("CLAUDE_CODE_SESSION_ID")          # the rate-limit relay only handles Claude sessions (same as _sid)
         if sid and R.session_dir(sid).exists():
@@ -1276,6 +1604,7 @@ def main(argv=None) -> int:
             print(f"\n### Rate-limit relay for this session\n- relay running: {st['relay_alive']}; marker: {st['marker']}; session: {st.get('session_state')}")
         return 0
     if a.cmd == "quota":
+        from . import quota as Q
         sid = _sid(a)
         sf = Q.find_session_file(sid, _config_dir(a))
         if not sf:
@@ -1286,6 +1615,17 @@ def main(argv=None) -> int:
                           "resets_at_local": st.resets_at.astimezone().isoformat(timespec="minutes") if st.resets_at else None,
                           "limit_type": st.limit_type, "detail": st.detail[:200]}, ensure_ascii=False, indent=1))
         return 0
+
+    if a.verb in ("done", "block"):
+        from . import relaystate as state
+        kind, note = (state.DONE, a.note) if a.verb == "done" else (state.BLOCKED, a.reason)
+        try:
+            print(state.write_marker(_sid(a), kind, note))
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+        return 0
+    from . import relay as R
 
     if a.verb in ("run", "start") and (msg := R.dispatch_owned(a.session)):
         print(msg)
@@ -1298,7 +1638,7 @@ def main(argv=None) -> int:
         r = _relay_from_args(a)
         argv2 = ["--session", r.session_id, "--cwd", str(r.cwd), "--config-dir", str(r.config_dir),
                  "--permission-mode", r.permission_mode, "--nudge-idle-min", str(r.nudge_idle_min),
-                 "--max-rounds", str(r.max_rounds), "--claude-bin", r.claude_bin]
+                 "--max-rounds", str(r.max_rounds), "--claude-bin", r.claude_bin, "--engine", a.engine]
         if a.no_notify:
             argv2.append("--no-notify")
         if r.agent:
@@ -1312,12 +1652,6 @@ def main(argv=None) -> int:
     sid = _sid(a)
     if a.verb == "status":
         print(json.dumps(R.status(sid), ensure_ascii=False, indent=1, default=str))
-        return 0
-    if a.verb == "done":
-        print(R.write_marker(sid, R.DONE, a.note))
-        return 0
-    if a.verb == "block":
-        print(R.write_marker(sid, R.BLOCKED, a.reason))
         return 0
     if a.verb == "clear":
         for k in (R.DONE, R.BLOCKED):

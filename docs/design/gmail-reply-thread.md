@@ -45,22 +45,16 @@ code:
 4. **Code pins args**: `ConfirmGate(fill={gmail.send_reply: {to, in_reply_to}})` — recipient / in_reply_to from the
    model are overridden by code and subject is dropped (stay in the thread); the model only writes the body. Then
    `pin_thread`, park, and show Alex the full text as before.
-5. **Exit gate**: model did not park a reply → bounce once with a system hint (round 2 only accepts the reply; other
-   writes parked in round 1 are kept, duplicates proposed in round 2 are not parked again, so nothing runs twice;
-   writes parked in round 2 before an LLMUnavailable are still filtered via try/finally). Still nothing → fallback
-   draft (see 8); still nothing → replaced by a code-written factual note (no draft, no mail sent, whether the
-   original was read). ⛔ Never relay the model's own sentence (it may ask for the address, claim Gmail is not
-   connected, or claim it drafted).
-6. **After confirmation**: Alex must still reply "do it" or press the card button (⛔ "reply for me" is not
-   confirmation — he has not seen the draft; "never send unconfirmed" stands). After sending, a plain-language line
-   (`mailreply.sent_line`): to whom, and whether it was read back in Gmail Sent; unknown says so, ⛔ no resend, check
-   Sent.
-7. **Settled time**: if Alex picks one of the other party's proposed options in the reply, both sides agreed; on its
-   next run convo-cal reads the sent reply, writes the family calendar as "proposed by them, accepted by us" and
-   notifies the courses group (convo-cal's same-day dedup recognizes an existing session).
+5. **Exit gate**: if the model only wrote the draft to send in its chat reply, or asked Alex to type a confirmation, code reads back the original mail of this thread, goes to the body-draft fallback (see 8) and parks it by calling the reply capability.
+   An ordinary off-target answer still gets one tool-turn correction. Actions prepared in the first round are kept; the retry only accepts the reply. If the original can't be read or parking fails, say which stage failed.
+6. **The first message is the card**: one message shows the full reply, recipient, 「✅ 确认」 (confirm) and 「❌ 取消」 (cancel). Code writes the card summary. The typed 「做」 (do it) path still matches the original card and delivery time.
+   An unclear card delivery only reports that the card wasn't attached. After confirmation the original card is updated with the recipient and whether Sent read it back (`mailreply.sent_line`). Unclear result: check Sent.
+7. **Linked calendar**: if Alex asked for a calendar change in the same sentence, the calendar write args are prepared in the same turn and put on the same card. `confirmwrites` sends the reply first and
+   runs the calendar actions listed on the card only after the Sent readback succeeds; both use executor receipts. A button claim is written to `executing.json` first, so a restart reads receipts by the same actions and request IDs, resumes and updates the card.
+   Without prepared calendar args the card says so. Course decisions in ordinary mail are still made by convo-cal after reading Sent.
 8. **Model busy** (HTTP 503, `LLMUnavailable`): the Feishu fallback `fallback.cloud_answer` is text-only without
    tools and would just say "the reply tool is unavailable". In reply mode it uses `mailreply.draft_body` instead:
-   the runner (codex → claude; default chain if still no draft after the bounce) returns only `{"body": …}`; code
+   the runner (cloud chain; default chain if still no draft after the bounce; `no_search` → no agy) returns only `{"body": …}`; code
    validates it (non-empty, ≤ 1500, no Chinese, has Latin letters) and parks it via `ConfirmGate`; invalid / all
    failed → say honestly no draft was produced (agent use `elsa-mail-draft`).
 
@@ -89,8 +83,7 @@ code:
 
 - Card without `mail` (old card / other source) → fall back to "<address>" in the body; neither → not reply mode,
   handled as a normal thread.
-- Alex uses a phrasing the regex misses → the model still has the gmail tool (no pre-read block in the prompt); add
-  the phrasing to `mailreply.INTENT_RE` + a test.
+- Alex uses a phrasing the intent regex misses → the exit still checks this mail thread for a draft the model generated, reads the original and parks it.
 
 ## Tests
 

@@ -1,0 +1,10 @@
+{
+  "domain": "gideon_models",
+  "name": "Gideon 模型面板",
+  "version": "1.0.0",
+  "codeowners": [],
+  "documentation": "https://github.com/example/gideon-assistant",
+  "dependencies": ["http", "frontend", "websocket_api", "panel_custom"],
+  "iot_class": "local_polling",
+  "requirements": []
+}

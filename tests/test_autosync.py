@@ -88,8 +88,9 @@ def test_other_branch_only_updates_main_ref(tmp_path):
 
 def test_registered_on_runtime_hosts_only():
     sv = {s.id: s for s in D.load_services(ROOT)}
-    assert sv["repo-autosync-server"].host == "server" and "repo-autosync-rusty" not in sv   # Rusty is retired
-    assert "repo-autosync-friday" not in sv   # friday only hosts models; no clone installed
+    assert sv["repo-autosync-server"].host == "server"
+    assert sv["repo-autosync-rusty"].host == "rusty"   # rusty has session archiving back, its code must keep up
+    assert sv["repo-autosync-friday"].host == "friday" and sv["repo-autosync-friday"].kind == "launchd"   # dispatch moved to friday, code must follow automatically
     assert not [s for s in sv.values() if s.command == "bin/gideon-dev deploy autosync" and s.host == "mac"]
 
 

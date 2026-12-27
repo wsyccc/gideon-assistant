@@ -46,16 +46,13 @@ as unknown -- handing to a human is cleaner.
 
 ## Do-not-upgrade conditions (decided on the server)
 
-- Dependency owned by dev-harness (node / node@N / pm2), pinned, in-use version crossing a major, or formula older than installed (would be
+- Dependency owned by dev-harness (node / node@N / pm2, only while dev-harness is awake; see the last section), pinned, in-use version crossing a major, or formula older than installed (would be
   replaced by an older version). `allow_major` only covers the target, never dependencies.
-- **Major judged by the in-use keg**: never take the max of installed_versions -- with 1.x in use, an unlinked 2.0 kept and formula 2.1, brew
-  installs and links 2.1 = the in-use version crosses a major. In-use keg = what `<prefix>/opt/<dep>` really points to (`dep_active`): the
-  kernel can traverse it (`os.path.isdir(opt)`; Python `realpath` folds `..` literally for missing segments, so alone it would accept
-  `missing/../2.0`), the last two realpath segments = `<dep>/<version>`, and that version is installed; no assumption about Cellar location
-  (`/opt/homebrew/Cellar`, Intel `/usr/local/Cellar` or `/usr/local/Homebrew/Cellar`).
-- Unreadable / inconsistent (cask has no opt link, dangling, points at another formula) -> `_dep_in_use` falls back to "every installed keg must
-  share the formula's major"; never guess the largest.
-- "Formula older than installed" still compares against the largest installed. Receipt `deps` entries = [in-use version, formula version].
+- **Major judged by the in-use keg**, never the max of installed_versions (1.x in use + unlinked 2.0 + formula 2.1 = the in-use version
+  crosses a major). In-use keg = what `<prefix>/opt/<dep>` points to (`dep_active`): `os.path.isdir(opt)` must hold (`realpath` alone
+  would accept `missing/../2.0`), the last two segments = `<dep>/<version>` of an installed version; no Cellar location assumed.
+- Unreadable / inconsistent opt link → `_dep_in_use` requires every installed keg to share the formula's major; never guess the largest.
+- "Formula older than installed" compares against the largest installed. Receipt `deps` = [in-use version, formula version].
 
 ## Fresh read right before apply
 
@@ -84,3 +81,8 @@ a change = changed, nothing done. Any mismatch = nothing done (failed); retry wi
 - Derivation: major = first numeric component (`swscan_brew.bmajor`); version comparison `bkey`. No agent calls.
 - If Homebrew changes the opt link shape or outdated JSON fields -> `dep_active` cannot read -> falls back to stricter judgment (over-blocks,
   never under-blocks); see `tests/test_hostupgrade.py`.
+
+## node / pm2 ownership
+
+Same dormancy criterion as swscan (including `retire_after` expiry and the manual switch); the drill switch doesn't count; unreadable = awake.
+Judged again on target + dependencies after plan; unless caused by the switch / expiry, rusty must read the dormancy marker itself before starting brew, and does nothing if it can't.

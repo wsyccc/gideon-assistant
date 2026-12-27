@@ -4,6 +4,7 @@ campus are pushed, once per diff (stable request_id); other campuses' changes ar
 reminder fires once per June-August. Chinese test data mirrors the family-facing pushes and LLM verdicts."""
 from __future__ import annotations
 
+import functools
 import importlib.util
 from datetime import date
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 spec = importlib.util.spec_from_file_location("school_watch", Path(__file__).with_name("watch.py"))
 W = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(W)
+W.run = functools.partial(W.run, get=lambda rid: None)   # empty receipt store; tests needing read-back pass their own get
 
 EC_CLOSURE = {"uid": "u1", "summary": "EC: Pro-D (no school)", "start": "2026-11-27", "end": "2026-11-28",
               "description": ""}
@@ -387,9 +389,8 @@ def test_run_calls_family_hook_with_campus(tmp_path):
 # ---------------- school-day time blocks ----------------
 
 def _sd(lines, *, todo=("exs-fri",), action="update", real_status="succeeded", plan_status="succeeded", boom=False,
-        extra=None):
-    """Fake executor: dry_run -> plan (todo = segments to write, lines = per-day changes); real write -> real_status
-    (boom = process crashes after writing)."""
+        extra=None, queued=False):
+    """Fake executor: dry_run -> plan (todo = segments to write, lines = per-day changes); real write -> real_status (boom = process crashes after writing)."""
     calls = []
 
     def ex(cap, params, rid):
@@ -400,6 +401,8 @@ def _sd(lines, *, todo=("exs-fri",), action="update", real_status="succeeded", p
                 result={"segments": segs, "sig": "s1", "changes": [{"line": x} for x in lines], **(extra or {})}))
         if boom:
             raise KeyboardInterrupt
+        if queued:        # failed before writing (calendar read timeout), auto retry queued: unknown + pending, receipt phase=retry
+            return SimpleNamespace(status="unknown", message="已排队", pending=True, receipt=SimpleNamespace(result={}, phase="retry"))
         return SimpleNamespace(status=real_status, message="x", receipt=SimpleNamespace(result={}))
     return ex, calls
 
@@ -468,6 +471,24 @@ def test_school_day_unknown_write_pushed_as_unconfirmed(tmp_path):
     assert "没读回确认" in log[0][1]
 
 
+def test_school_day_queued_retry_not_announced_until_receipt_settles(tmp_path):
+    # Red if: a write that failed before writing and is queued for retry (calendar unchanged) pushes "may have changed" to the EXS group;
+    # a final retry failure could not correct that notice. pending stays until the next round verifies by receipt: succeeded -> confirmed push, failed -> silent
+    log, path = [], tmp_path / "sd.json"
+    ex, _ = _sd(["11-27 改了"], queued=True)
+    W.school_days(ex, _push(log), TODAY, path=path)
+    assert log == []
+    ex2, _ = _sd([], todo=())
+    W.school_days(ex2, _push(log), TODAY, path=path, get=lambda r: SimpleNamespace(status="succeeded"))
+    assert len(log) == 1 and "11-27 改了" in log[0][1] and "没读回确认" not in log[0][1]
+    log2, path2 = [], tmp_path / "sd2.json"
+    ex3, _ = _sd(["11-27 改了"], queued=True)
+    W.school_days(ex3, _push(log2), TODAY, path=path2)
+    ex4, _ = _sd([], todo=())
+    W.school_days(ex4, _push(log2), TODAY, path=path2, get=lambda r: SimpleNamespace(status="failed"))
+    assert log2 == []
+
+
 def test_school_day_push_failure_kept_and_retried_with_new_id(tmp_path):
     # Fails if: a failed push drops the change notice (calendar already changed, next diff is empty)
     log, path = [], tmp_path / "sd.json"
@@ -519,3 +540,315 @@ def test_school_day_logs_incomplete_newsletter(tmp_path, capsys):
     assert W.school_days(ex, _push([]), TODAY, path=tmp_path / "sd.json", real=False) == 0
     out = capsys.readouterr().out
     assert "EC News - Nov 10, 2026" in out and "Hero ~ 13/11" in out and "reverts frozen" in out
+
+
+def test_pause_capability_notes_pushed_by_next_round_per_its_receipt(tmp_path):
+    # Red: the pause capability reconciles and writes the calendar itself and nobody tells the EXS group (next dry-run sees "same", no push);
+    # a failed pause (calendar unchanged) is pushed too; its notes not deleted after pushing -> re-pushed next day
+    from gideon.connectors import school_day as SD
+    log, path = [], tmp_path / "sd.json"
+    SD.add_notes(["After school:12-21(周一) 起暂停(恢复日待定)"], "pz-ok")
+    SD.add_notes(["After school:没写成的那次"], "pz-bad")
+    ex, _ = _sd([], todo=())
+    W.school_days(ex, _push(log), TODAY, path=path, get=lambda r: SimpleNamespace(status="succeeded" if r == "pz-ok" else "failed"))
+    assert len(log) == 1 and "12-21(周一) 起暂停" in log[0][1] and "没写成" not in log[0][1] and "没读回确认" not in log[0][1]
+    assert SD.take_notes() == []
+    W.school_days(ex, _push(log), TODAY, path=path, get=lambda r: SimpleNamespace(status="succeeded"))
+    assert len(log) == 1
+    SD.add_notes(["开发会话不碰"], "pz-dev")
+    W.school_days(ex, _push(log), TODAY, path=path, real=False)
+    assert len(SD.take_notes()) == 1 and len(log) == 1
+
+
+# ---------------- leftovers fixed during the move to graphs ----------------
+
+class RidCal(FamCal):
+    """Write results by request_id (unlisted = succeeded); receipts carry error / updated_at (family days use them to pick the retry id)."""
+    def __init__(self, outcomes=None):
+        super().__init__()
+        self.outcomes, self.errors = dict(outcomes or {}), {}
+
+    def execute(self, cap, params, rid):
+        self.status = self.outcomes.get(rid, "succeeded")
+        out = super().execute(cap, params, rid)
+        out.receipt.error = self.errors.get(rid, "")
+        return out
+
+    def get(self, rid):
+        if rid not in self.recs:
+            return None
+        return SimpleNamespace(status=self.recs[rid], error=self.errors.get(rid, ""), updated_at="2020-01-01T00:00:00+00:00")
+
+
+def _fam_run(c, pushed, path, events=(FAM,), results=None):
+    it = iter(results or [])
+
+    def push(t, b, rid):
+        pushed.append((b, rid))
+        return next(it, "succeeded")
+    return W.family_days(c.execute, push, list(events), TODAY, "EC", path=path, get=c.get)
+
+
+BASE = "school-familyday-exs-20261125"
+NOTE = "school-familyday-note-20261125"
+
+
+def test_family_note_sent_when_retry_id_succeeds_after_first_failed(tmp_path):
+    # Red if: "fresh" only looks at a receipt for the first request_id -> after a first failure a successful -r2 is not pushed and the family never knows
+    c, pushed, p = RidCal({BASE: "failed"}), [], tmp_path / "f.json"
+    assert _fam_run(c, pushed, p) == 1 and pushed == []
+    assert _fam_run(c, pushed, p) == 0
+    assert [w[3] for w in c.writes] == [BASE, BASE + "-r2"]
+    assert len(pushed) == 1 and "已加日历:2026-11-25" in pushed[0][0] and pushed[0][1] == NOTE + "-r2"
+    assert W.load_state(p)["pending"] == {}
+
+
+def test_family_note_sent_when_stale_exists_recheck_rewrites(tmp_path):
+    # Red if: an expired "exists" receipt is rebuilt under a new id but not pushed; or the rebuild notice reuses the first notice id (replay / rejected, never received)
+    from gideon.connectors.calendar_write import SAME_DAY_ALL_DAY_MARK
+    c, pushed, p = RidCal(), [], tmp_path / "f.json"
+    c.recs[BASE], c.errors[BASE] = "failed", SAME_DAY_ALL_DAY_MARK
+    assert _fam_run(c, pushed, p) == 0
+    assert [w[3] for w in c.writes] == [BASE + "-r2"]
+    assert len(pushed) == 1 and "已加日历:2026-11-25" in pushed[0][0] and pushed[0][1] == NOTE + "-r2"
+
+
+def test_family_recheck_still_exists_is_silent(tmp_path):
+    # Red if: judging "fresh" by this round's id, an expired re-check that finds "exists" again pushes "already in calendar" daily
+    from gideon.connectors.calendar_write import SAME_DAY_ALL_DAY_MARK
+    c, pushed, p = RidCal({BASE + "-r2": "failed"}), [], tmp_path / "f.json"
+    c.recs[BASE], c.errors[BASE] = "failed", SAME_DAY_ALL_DAY_MARK
+    c.errors[BASE + "-r2"] = SAME_DAY_ALL_DAY_MARK
+    assert _fam_run(c, pushed, p) == 0 and pushed == [] and W.load_state(p)["pending"] == {}
+
+
+def test_family_first_detection_exists_still_announced_once(tmp_path):
+    # Red if: the one line for "exists" on the very first id disappears (behaviour must match before and after)
+    from gideon.connectors.calendar_write import SAME_DAY_ALL_DAY_MARK
+    c, pushed, p = RidCal({BASE: "failed"}), [], tmp_path / "f.json"
+    c.errors[BASE] = SAME_DAY_ALL_DAY_MARK
+    assert _fam_run(c, pushed, p) == 0
+    assert len(pushed) == 1 and "日历里已有" in pushed[0][0] and pushed[0][1] == NOTE
+
+
+@pytest.mark.parametrize("receipt,expect", [("succeeded", "已加日历:2026-11-25"), ("unknown", "没读回确认"), ("failed", None), (None, None)])
+def test_family_writing_left_by_crash_resolved_from_receipt_when_day_gone(tmp_path, receipt, expect):
+    # Red if: crash before writing and the next snapshot lacks the day -> "writing" is never updated
+    c, pushed, p = RidCal(), [], tmp_path / "f.json"
+    if receipt:
+        c.recs[BASE] = receipt
+    W.save_state(p, {"pending": {"2026-11-25": "writing"}, "note_try": 0})
+    assert _fam_run(c, pushed, p, events=()) == 0 and c.writes == []
+    assert W.load_state(p)["pending"] == {}
+    assert (len(pushed) == 1 and expect in pushed[0][0]) if expect else pushed == []
+
+
+def test_family_stuck_writing_does_not_block_other_days(tmp_path):
+    # Red if: one undecidable "writing" (no receipt store) blocks other days' notices
+    c, pushed, p = RidCal(), [], tmp_path / "f.json"
+    W.save_state(p, {"pending": {"2026-11-25": "writing", "2026-12-02": "succeeded"}, "note_try": 0})
+
+    def push(t, b, rid):
+        pushed.append((b, rid))
+        return "succeeded"
+    assert W.family_days(c.execute, push, [], TODAY, "EC", path=p, get=None) == 0
+    assert len(pushed) == 1 and "2026-12-02" in pushed[0][0] and "2026-11-25" not in pushed[0][0]
+    assert W.load_state(p)["pending"] == {"2026-11-25": "writing"}
+
+
+class ReplayPush:
+    """Like the executor: the same id again returns the previous result without resending; same id with new content = rejected; get = receipt read-back."""
+    def __init__(self, *results):
+        self.results, self.recs, self.sent = list(results), {}, []
+
+    def __call__(self, title, body, rid):
+        if rid in self.recs:
+            st, old = self.recs[rid]
+            return st if old == (title, body) else "rejected"
+        st = self.results.pop(0) if self.results else "succeeded"
+        self.recs[rid] = (st, (title, body))
+        self.sent.append((rid, st, body))
+        return st
+
+    def get(self, rid):
+        return SimpleNamespace(status=self.recs[rid][0]) if rid in self.recs else None
+
+
+def _day(push, p, events, today=TODAY, **kw):
+    return W.run(fake_execute(events), push, state_path=p, today=today, get=push.get, **kw)
+
+
+def test_failed_diff_push_really_resent_with_new_id(tmp_path):
+    # Red if: after a failed push the same request_id is reused -> the executor replays failed, the closure notice never goes out and the baseline never moves
+    p, push = tmp_path / "s.json", ReplayPush("failed", "failed")
+    _day(push, p, [])
+    assert [_day(push, p, [EC_CLOSURE]) for _ in range(3)] == [1, 1, 0]
+    base = W.request_id_for({"added": [EC_CLOSURE], "removed": [], "changed": []})
+    assert [(r, s) for r, s, _ in push.sent] == [(base, "failed"), (base + "-t1", "failed"), (base + "-t2", "succeeded")]
+    assert "u1" in W.load_state(p)["digest"]
+    assert _day(push, p, [EC_CLOSURE]) == 0 and len(push.sent) == 3
+
+
+@pytest.mark.parametrize("first", ["succeeded", "unknown"])
+def test_crash_after_send_does_not_send_twice_even_if_agent_wording_changed(tmp_path, first):
+    # Red if: crash after sending but before the snapshot is saved -> on rerun the agent words it differently, the id is rejected and a new id sends again
+    p, verdicts = tmp_path / "s.json", iter(["A", "B"])
+
+    def judge(**kw):
+        return {"situation": kw["situation"], "judged": True, "verdict": next(verdicts), "label": "l", "attempts": "a"}
+    push = ReplayPush(first)
+    _day(push, p, [], agent_judge=judge)
+    baseline = p.read_text()
+    assert _day(push, p, [UNRECOGNIZED_WORDING], agent_judge=judge) == 0
+    p.write_text(baseline)                                                     # = crashed before saving
+    assert _day(push, p, [UNRECOGNIZED_WORDING], agent_judge=judge) == 0
+    assert len(push.sent) == 1 and "u10" in W.load_state(p)["digest"]
+
+
+def test_running_push_is_not_resent(tmp_path):
+    # Red if: a still-running previous push gets a new id / resend -> possibly sent twice (never rerun unknown)
+    p, push = tmp_path / "s.json", ReplayPush("running")
+    _day(push, p, [])
+    assert [_day(push, p, [EC_CLOSURE]) for _ in range(2)] == [1, 1]
+    assert len(push.sent) == 1 and "u1" not in W.load_state(p)["digest"]
+
+
+def test_failed_year_reminder_really_resent_with_new_id(tmp_path):
+    # Red if: after a failed new-school-year reminder the fixed id replays failed, never received that year and the job exits non-zero daily
+    p, push = tmp_path / "s.json", ReplayPush("failed")
+    assert _day(push, p, [], date(2027, 6, 1)) == 1
+    assert _day(push, p, [], date(2027, 6, 2)) == 0
+    assert [r for r, _, _ in push.sent] == ["school-year-reminder-2027", "school-year-reminder-2027-t1"]
+    assert W.load_state(p)["last_reminder_year"] == 2027
+
+
+def test_main_passes_receipt_reader(monkeypatch):
+    # Red if: main() does not hand the receipt store to run -> the read-backs above have no effect in production
+    import gideon.core.executor as E
+    import gideon.core.store as S
+    got = {}
+    monkeypatch.setattr(S, "Store", lambda *a, **k: SimpleNamespace(get="receipt-store"))
+    monkeypatch.setattr(E, "Executor", lambda *a, **k: None)
+    monkeypatch.setattr(W, "run", lambda execute, push, **kw: got.update(kw) or 0)
+    assert W.main() == 0 and got["get"] == "receipt-store"
+
+
+def test_family_writing_with_running_receipt_waits(tmp_path):
+    # Red if: a write still queued for retry (running, calendar maybe never written) is pushed as "submitted" and cleared
+    c, pushed, p = RidCal(), [], tmp_path / "f.json"
+    c.recs[BASE] = "running"
+    W.save_state(p, {"pending": {"2026-11-25": "writing"}, "note_try": 0})
+    assert _fam_run(c, pushed, p, events=()) == 0
+    assert pushed == [] and W.load_state(p)["pending"] == {"2026-11-25": "writing"}
+
+
+def test_family_writing_resolved_only_from_the_id_it_used(tmp_path):
+    # Red if: after a crash the recorded -r2 is not checked (first id reads failed, notice dropped), or a later write by another source is taken as ours
+    c, pushed, p = RidCal(), [], tmp_path / "f.json"
+    c.recs[BASE], c.recs[BASE + "-r2"] = "failed", "succeeded"
+    W.save_state(p, {"pending": {"2026-11-25": "writing"}, "rids": {"2026-11-25": BASE + "-r2"}, "note_try": 0})
+    assert _fam_run(c, pushed, p, events=()) == 0
+    assert len(pushed) == 1 and "已加日历:2026-11-25" in pushed[0][0]
+    W.save_state(p, {"pending": {"2026-11-25": "writing"}, "note_try": 0})     # not recorded = first id (failed): not written, cleared
+    assert _fam_run(c, pushed, p, events=()) == 0 and len(pushed) == 1 and W.load_state(p)["pending"] == {}
+
+
+def test_family_writes_with_the_id_it_recorded(tmp_path, monkeypatch):
+    # Red if: one id is picked when recording pending and picked again when writing -> used by someone in between, after a crash the wrong receipt is read
+    import gideon.school_family_day as FD
+    c, pushed = RidCal(), []
+    monkeypatch.setattr(FD, "next_rid", lambda d, get: BASE + "-r2")
+    assert _fam_run(c, pushed, tmp_path / "f.json") == 0
+    assert [w[3] for w in c.writes] == [BASE + "-r2"] and pushed[0][1] == NOTE + "-r2"
+
+
+def test_family_writing_rewritten_with_new_id_records_it(tmp_path, monkeypatch):
+    # Red if: last round's "writing" id already failed, this round writes -r2 but still records the old id -> crash after writing, day gone -> cleared as not written
+    import gideon.school_family_day as FD
+    c, pushed, p = RidCal(), [], tmp_path / "f.json"
+    c.recs[BASE] = "failed"
+    W.save_state(p, {"pending": {"2026-11-25": "writing"}, "note_try": 0})
+    orig = FD.write
+
+    def write_then_die(*a, **k):
+        orig(*a, **k)
+        raise SystemExit("crash")
+    monkeypatch.setattr(FD, "write", write_then_die)
+    with pytest.raises(SystemExit):
+        _fam_run(c, pushed, p)
+    monkeypatch.setattr(FD, "write", orig)
+    assert W.load_state(p)["rids"] == {"2026-11-25": BASE + "-r2"}
+    assert _fam_run(c, pushed, p, events=()) == 0
+    assert len(pushed) == 1 and "已加日历:2026-11-25" in pushed[0][0]
+
+
+@pytest.mark.parametrize("phase,announced", [("retry", False), ("rhandover", False), ("handover", True)])
+def test_family_queued_retry_before_write_not_announced(tmp_path, phase, announced):
+    # Red if: a failure before writing that is queued for retry pushes "submitted" and clears the todo; a final failure cannot be corrected
+    c, pushed, p = RidCal({BASE: "unknown"}), [], tmp_path / "f.json"
+    get = c.get
+
+    def queued(rid):
+        rec = get(rid)
+        return SimpleNamespace(status="running", phase=phase, error="", updated_at=rec.updated_at) if rec else None
+    c.get = queued
+    assert _fam_run(c, pushed, p) == 0
+    assert bool(pushed) is announced
+    assert W.load_state(p)["pending"] == ({} if announced else {"2026-11-25": "writing"})
+
+
+def test_family_note_crash_after_send_does_not_resend_with_more_days(tmp_path):
+    # Red if: sent, crashed before clearing, next round one more day is ready -> a new notice id that resends the sent day
+    c, p, push = RidCal(), tmp_path / "f.json", ReplayPush()
+    W.save_state(p, {"pending": {"2026-11-25": "succeeded"}, "note_try": 0})
+
+    def die_after_send(t, b, rid):
+        push(t, b, rid)
+        raise SystemExit("crash")
+    with pytest.raises(SystemExit):
+        W.family_days(c.execute, die_after_send, [], TODAY, "EC", path=p, get=c.get)
+    st = W.load_state(p)
+    st["pending"]["2026-12-02"] = "succeeded"
+    W.save_state(p, st)
+    for _ in range(2):
+        assert W.family_days(c.execute, push, [], TODAY, "EC", path=p, get=c.get) == 0
+    assert [b.count("2026-11-25") for _, _, b in push.sent] == [1, 0] and "2026-12-02" in push.sent[1][2]
+    assert W.load_state(p) == {"pending": {}, "note_try": 0}
+
+
+@pytest.mark.parametrize("later", ["day_passed", "status_changed"])
+def test_family_note_claim_replayed_verbatim(tmp_path, later):
+    # Red if: only dates are recorded, not the whole entry -> on recovery a day expiring changes the id / a status change rejects the body, and sent ones go again
+    c, p, push = RidCal(), tmp_path / "f.json", ReplayPush()
+    W.save_state(p, {"pending": {"2026-11-25": "unknown", "2026-12-02": "unknown"}, "note_try": 0})
+
+    def die_after_send(t, b, rid):
+        push(t, b, rid)
+        raise SystemExit("crash")
+    with pytest.raises(SystemExit):
+        W.family_days(c.execute, die_after_send, [], TODAY, "EC", path=p, get=c.get)
+    today = date(2026, 11, 26) if later == "day_passed" else TODAY
+    if later == "status_changed":
+        st = W.load_state(p)
+        st["pending"] = {d: "succeeded" for d in st["pending"]}
+        W.save_state(p, st)
+    for _ in range(2):
+        assert W.family_days(c.execute, push, [], today, "EC", path=p, get=c.get) == 0
+    assert len(push.sent) == 1 and W.load_state(p) == {"pending": {}, "note_try": 0}
+
+
+def test_family_queued_retry_by_another_source_not_announced(tmp_path):
+    # Red if: the recorded id is the old (failed) one but another source's queued -r2 is what replays, and status is read with the old id -> "submitted" before the calendar was written
+    c, pushed, p = RidCal(), [], tmp_path / "f.json"
+    c.recs[BASE], c.recs[BASE + "-r2"] = "failed", "unknown"
+    W.save_state(p, {"pending": {"2026-11-25": "writing"}, "note_try": 0})
+    get = c.get
+
+    def queued(rid):
+        rec = get(rid)
+        if rec is not None and rid.endswith("-r2"):
+            return SimpleNamespace(status="running", phase="retry", error="", updated_at=rec.updated_at)
+        return rec
+    c.get = queued
+    assert _fam_run(c, pushed, p) == 0
+    assert pushed == [] and W.load_state(p)["pending"] == {"2026-11-25": "writing"}

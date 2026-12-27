@@ -1,0 +1,20 @@
+# The three "open a Claude session" entries in MacBook Raycast (doc: docs/design/cc-open.md).
+default_dir = "~/cc"                  # directory when the third field is left empty (created if missing); ⛔ not the dev-harness repo
+rex_session = "cc"                    # which Rex session these tabs go into
+broker_ssh = "server-remote"          # MacBook has no account pool keys: ask the pool through this machine (ssh alias on the MacBook)
+broker_repo = "~/Personal/Gideon"     # the Gideon clone on that machine
+
+[machine.mac]
+ssh = ""                              # empty = run locally, no tmux
+pool = "mac"                          # name in the account table's fleet.machines
+short = "mac"
+
+[machine.server]
+ssh = "server-remote"
+pool = "server"
+short = "srv"
+
+[machine.rusty]
+ssh = "rusty"                         # alias with ProxyJump in the MacBook's ~/.ssh/config
+pool = "rusty"
+short = "rusty"

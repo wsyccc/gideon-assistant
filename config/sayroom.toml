@@ -3,7 +3,7 @@
 # Design decision: the living room shares the kitchen HomePod; nobody present, or the occupied room has no
 # speaker -> all Google speakers in [fallback] play together.
 # Default Chinese voice = [voice] (Azure SSML, synthesized on HA by node/ha_say.py); only if Azure fails do we fall
-# back to HA's built-in tts.microsoft_say (no speaking style).
+# back to HA's built-in tts.speak (tts.microsoft_text_to_speech, no speaking style).
 max_chars = 200
 # Speakers not yet verified on hardware to actually play: the room mapping stays, but plan treats them as absent
 # (fallback). The HomePod cannot read back playback state; remove it from here once verified to restore it for the
@@ -27,6 +27,28 @@ dir = "/config/www/gideon_tts"             # HA /local/gideon_tts/ is unauthenti
 url_base = "http://10.0.1.252:8123/local/gideon_tts/"
 keep_files = 5                             # keep at most this many recent files
 delete_after_s = 300                       # delete this long after playback
+
+# Cloned voice (bl-d1722896, synthesized by the voice-speak graph, docs/design/voice-speak.md). Master bedroom only for now; add to speakers after Alex has listened.
+# The cloned voice is used only when every speaker of the message is in speakers (several rooms at once = Xiaoxiao, never two voices together)
+[clone]
+speakers = ["media_player.bedroom"]
+select = "input_select.gideon_voice"       # HA dropdown; read before every playback, default if unreadable
+voices = ["elsa", "mia", "sam", "xiaoxiao"]
+default = "elsa"
+names = ["Mia", "Elsa", "Alex", "Sam", "Gideon"]     # any other English word → Xiaoxiao (the word check can pass a misreading, bl-3cd6e001)
+alert_words = ["警报", "告警", "报警", "起火", "着火", "火灾", "烟雾", "燃气", "煤气", "一氧化碳", "漏水", "漏电", "闯入", "入侵"]  # Chinese by design: matched in speech text
+[clone.origins]                            # authenticated principal class → voice-speak origin; unlisted ones (public MCP, e.g. in-car Grok) always Xiaoxiao
+cli = "broadcast"
+ha_user = "broadcast"
+feishu = "chat"
+feishu_system = "chat"
+
+# Temporary audio service reachable only from home (node/ha_say.py starts it per playback on the HA host, exits on time; not the unauthenticated /local)
+[local]
+host = "10.0.1.252"                     # bind only to HA's home-network address
+allow = "10.0.1.0/24"
+deny = ["10.0.1.1", "10.0.1.4"]      # router (source address of hairpin / port-forwarded traffic), reverse proxy
+replay_s = 300                             # how long 「没听清」 (didn't catch that) can replay; then audio and record are deleted
 
 # Announcement tone is kept gentle (sayroom.sweeten runs over every ha.say_room text): harsh words softened,
 # exclamation marks dropped, and a sentence-final particle (哦 "oh") appended when missing. Deterministic replacements

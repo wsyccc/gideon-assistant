@@ -120,10 +120,12 @@ def test_env_lines_are_not_services(monkeypatch):
     assert I.discover() == ["cron:*/5 * * * * echo hi"]
 
 
-def test_rusty_gideon_jobs_are_retired_not_registered():
-    # Rusty retired. Red when: services.toml registers a rusty job again / inventory misses these three labels (deploy wouldn't bootout them)
+def test_rusty_only_runs_session_archive_the_rest_stays_retired():
+    # Rusty retired; only session archiving came back, plus the autosync that keeps its code current and log shipping. Red when: rusty registers another job /
+    # inventory misses a still-retired label (deploy wouldn't bootout it) / the reinstalled ones are still listed as retired (booted out right after install)
     from gideon.dev import deploy as D
-    assert not [s.id for s in D.load_services(ROOT) if s.host == "rusty"]
-    au = I.audit("rusty", ["launchd:com.example.gideon.repo-autosync-rusty", "launchd:com.example.gideon.service-health-rusty",
-                           "launchd:com.example.gideon.logship-rusty"], ROOT)
-    assert len(au.residue) == 3
+    assert sorted(s.id for s in D.load_services(ROOT) if s.host == "rusty") == ["logship-rusty", "repo-autosync-rusty", "sessions-sync-rusty"]
+    au = I.audit("rusty", ["launchd:com.example.gideon.repo-autosync-rusty", "launchd:com.example.gideon.sessions-sync-rusty",
+                           "launchd:com.example.gideon.service-health-rusty", "launchd:com.example.gideon.logship-rusty"],
+                 ROOT)
+    assert sorted(r.label.rsplit(".", 1)[-1] for r in au.residue) == ["service-health-rusty"]

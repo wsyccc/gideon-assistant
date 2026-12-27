@@ -35,6 +35,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import Any, TypedDict, cast
 from urllib.parse import quote, urlparse
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -43,9 +44,11 @@ sys.path.insert(0, str(ROOT / "services" / "deals_watch"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import answer as A  # answer format / model-output validation / exit gate
+import flow as F  # KB first → judge validity → live search if not enough → summarize; four-tier model fallback; results go into the method library
 import watch as W  # read-only fetch / safe parsing / plain-language push body style (source of truth there)
 import zsxq as ZS  # paid community local post cache
 from gideon import plainout
+from gideon.adapters import flowgraph as FG
 from gideon.deals import catalog as C
 from gideon.deals import kb as K
 from gideon.deals import live as L
@@ -65,17 +68,15 @@ MAX_TAGS = 3
 GAP_S = 3                      # delay between forum requests (several site-wide RSS requests in a row trigger a temporary challenge, deals-digest.md)
 READ_MAX = 3                   # max threads read with a model (OP + newest 25 posts); at most MAX_TAGS + READ_MAX forum requests per job
 MAX_AGE_DAYS = 400             # forum threads older than this are dropped (yearly benefits: last year's method is still a useful reference)
+KB_KEEP_MAX = 3                      # KB not enough, searching live: max lead slots for entries the KB judged doable
 MAX_FORUM, MAX_ZSXQ, MAX_WEB, MAX_LEADS = 5, 5, 3, 8     # 5 community posts: on-site search covers all history, guides are mostly there
 RECENT_DAYS = 90             # concept-group ranking: posts within this many days get a bonus (recent DPs first)
 MATCH_CHARS = 400            # filter / rank only look at the title + this many opening chars (a passing mention deep in a long post is not relevant)
 STAR_STALE_S = 86400         # community cache not updated for this long (watcher runs every 2h) = watcher stopped; the DM says "N 天没更新" (not updated for N days)
 QUERY_SHOW = 30
-#: Model synthesis (make_agent): must push within RUNNING_MAX_S of claiming (begin_push refuses after timeout); the model may use up to "start + RUNNING_MAX_S - MODEL_MARGIN_S"
-MODEL_MARGIN_S = 120         # time kept between the model returning and the push (build body + exit gate; quick failures of earlier accounts during runner account switching are not counted in timeout)
-MODEL_TRY_MIN_S = 90         # minimum time per tier; if less remains, skip the tier (xhigh reading thousands of chars cannot finish, wasting the account)
-MODEL_LATER_S = 180          # time each earlier tier leaves for every later tier (if Codex hits its timeout, Claude still has time)
-MODEL_TIER_TRIES = 2         # a tier result rejected by validation -> retry the same tier with the reason this many times (failures are usually one small issue)
-MODEL_ATTEMPT_MAX_S = 300    # max wait per call (Codex xhigh takes about 1 min; every account gets this full budget when switching)
+#: model time-limit constants live in flow.py (shared by the four-tier chain); re-exported here for old callers / tests
+MODEL_MARGIN_S, MODEL_TRY_MIN_S, MODEL_LATER_S = F.MODEL_MARGIN_S, F.MODEL_TRY_MIN_S, F.MODEL_LATER_S
+MODEL_TIER_TRIES, MODEL_ATTEMPT_MAX_S = F.MODEL_TIER_TRIES, F.MODEL_ATTEMPT_MAX_S
 CATEGORY = "deals"
 SERVICE = "deals-live"
 #: Searchers the background job knows (every connected searcher in the source table must be here; a test locks both sides)
@@ -456,14 +457,15 @@ def method_items(mkb, query: str, now: datetime) -> tuple[list[dict], dict]:
     """Deals method library: locate the question in the method catalog -> usable methods as leads (link = first https source)."""
     if mkb is None:
         return [], {"status": "failed", "why": "这次没连上库"}
-    r = mkb.search(query=query, now=now)
+    r = mkb.search(query=L.expand(query), now=now)        # expand with associations, then locate (merchant + airline → the flight-reimbursement kind)
     items = []
     for v in r.get("methods") or []:
         link = next((str(s.get("url")) for s in v.get("sources") or [] if str(s.get("url") or "").startswith("https://")), "")
         text = f"{v.get('title', '')}:{v.get('content', '')} {v.get('reward', '')} 条件:{v.get('conditions', '')} 风险:{v.get('risks', '')}"
         items.append({"title": f"〔{v['ref']}〕{v.get('title', '')}", "link": link, "published": _iso(v.get("status_day")),
                       "category": "方法库", "excerpt": text[:MATCH_CHARS * 2], "text": text, "source": "methods"})
-    return items, {"status": "ok", "note": f"{len(items)} 个能用的玩法" if items else "没有对口的能用玩法"}
+    # ⛔ keep "能用": it goes into the source coverage of Elsa's answer; without a number the exit gate rejects it as advice to act
+    return items, {"status": "ok", "note": f"{len(items)} 条对口的玩法" if items else "没有对口的玩法"}
 
 
 def kb_result(kb) -> dict:
@@ -471,7 +473,12 @@ def kb_result(kb) -> dict:
     if not isinstance(kb, dict):
         return {"status": "skipped", "why": "这次没带知识库结果"}
     v, x = int(kb.get("valid_n") or 0), int(kb.get("inactive_n") or 0)
-    note = "没收录" if not v and not x else "、".join(t for t in (f"{v} 条有效" if v else "", f"{x} 条已失效" if x else "") if t)
+    # no deadline written ⛔ does not count as "valid"; old records without active_n stay as before
+    a, u = (int(kb.get("active_n") or 0), int(kb.get("unverified_n") or 0)) if "active_n" in kb else (v, 0)
+    up = int(kb.get("upcoming_n") or 0)
+    note = "没收录" if not v and not x else "、".join(t for t in (f"{a} 条有效" if a else "", f"{u} 条没写截止日期" if u else "",
+                                                                 f"{up} 条还没到开始日" if up else "",
+                                                                 f"{x} 条已失效" if x else "") if t)
     return {"status": "ok", "note": note}
 
 
@@ -652,7 +659,9 @@ def pick(items: list[dict], words: list[str], merch: list[str], now: datetime, g
     specific = [w for w in words if w not in merch] or list(words)
     best: dict[str, dict] = {}            # same thread (by _canon) keeps the higher score: tag RSS OP vs full-text reply hit
     for it in items:
-        c = _canon(it["link"])
+        # a method-library entry counts as its own item by id (its source link is often the same forum thread; merging by link would push out
+        # the live hit, the thread is not read and new "expired" replies never reach the summary)
+        c = f"methods|{it['title']}" if it.get("source") == "methods" else _canon(it["link"])
         blob = _blob(it)
         # Most recent activity of the thread: post date, or the date of the post matched by full-text search (new replies in old threads)
         pub = max((d for d in (it.get("published"), it.get("active")) if d is not None), default=None)
@@ -744,9 +753,12 @@ def compose(query: str, rec: dict, leads: list[dict], threads: dict, results: di
     """-> (title, body, exit-gate verdict, reason the synthesis was not used - empty = synthesized version sent). Synthesized version fails the exit gate -> fall back to degraded and re-check
     (⛔ push a synthesis with missing sections / sources)."""
     q = shown_terms(query, list(rec.get("terms") or []), list(rec.get("merchants") or []))
-    title = W._head(f"撸毛 · {'怎么撸' if rec.get('qtype') == 'method' else '实时搜'}:{q or '你问的'}")
     about = _about(query, rec)
     mat = A.material(leads, threads)
+
+    def head(tail: str) -> str:
+        """Card title = summary of the content (Q&A card rule), so it shows what it is about."""
+        return W._head(f"撸毛 · {q or '你问的'}:{tail}")
 
     def one(d, w):
         body = A.render(about=about, mat=mat, results=results, table=tbl, data=d, why=w, now=now, complete=complete)
@@ -754,145 +766,364 @@ def compose(query: str, rec: dict, leads: list[dict], threads: dict, results: di
     if data is not None:
         body, bad = one(data, "")
         if not bad:
-            return title, body, None, ""
+            return head("现在最可行的做法"), body, None, ""
         log(f"synthesized version failed the exit check ({bad}), sending the degraded version")
         why = "整理没过出口核对"
     body, bad = one(None, why)
-    return title, body, bad, why
+    # zero leads: when sources were not all searched ⛔ the title must not say "没搜到相关的" (nothing found); the body says the search failed
+    return head(f"{len(leads)} 条线索,还没整理成做法" if leads else "实时搜没搜到相关的" if complete else "实时搜这次没搜全"), body, bad, why
 
 
 # ---------------------------------------------------------------- one run
 
+class AskState(TypedDict, total=False):
+    """State of the ask graph = how far this question got (⛔ checkpoint: the record file is the only source of truth; claim → pushing → final state is the resume point)."""
+    verdict: str            # conclusion of the previous node (routing looks only at it)
+    leads: list             # leads handed to synthesis / the DM
+    results: dict           # {source id: result}
+    threads: dict           # {lead number: thread read}
+    data: dict | None       # validated synthesis; None = not synthesized
+    why: str                # reason not synthesized / synthesis tier
+    info: dict              # path (kb / live), kb_n, judge
+    kleads: list            # what the KB-first lookup found (offers + method library)
+    mres: dict              # result of the method-library source
+    keep: list              # KB entries judged doable that pass the gate as they are
+    dropped: set            # ids the KB judged not doable (removed from the live method-library source)
+
+
+class AskFlow:
+    """Deals Q&A graph (design: docs/design/deals-flow-graph.md):
+    kb (KB first) → judge (thinking tier judges validity) → enough: kb_synth (summarize KB entries only) / not enough: gather (live search per source table) → read (threads) → synth (summarize).
+    No model (judge_agent / agent is None, the peek default) = old path: live search directly, degraded version. A node does one step and puts its conclusion in verdict; routers are named static methods;
+    no checkpointer (a question takes minutes; if it dies midway `live.decide` restarts it from the record). `rec` lives on the instance: `_fresh` edits it in place during judging (own-card question)."""
+
+    def __init__(self, rec: dict, tbl: S.Table, *, fetch, search, load_star, now: datetime, sleep=time.sleep, log=_log,
+                 extra: dict | None = None, search_star=None, agent=None, judge_agent=None):
+        self.rec, self.tbl, self.now, self.sleep, self.log = rec, tbl, now, sleep, log
+        self.fetch, self.search, self.load_star, self.search_star = fetch, search, load_star, search_star
+        self.extra, self.agent, self.judge_agent = extra or {}, agent, judge_agent
+        self.query = str(rec.get("query") or "")
+
+    # ---------------- nodes
+    def kb(self, s: AskState) -> AskState:
+        """① KB first (`flow.kb_leads`: offers in the record + method library, including what earlier live searches saved). No validity-judging model → live search directly (old path)."""
+        _fresh(self.rec, self.extra)
+        info = {"path": "live", "kb_n": 0, "judge": None}
+        base: AskState = {"info": info, "keep": [], "dropped": set()}
+        if self.judge_agent is None:
+            return {**base, "verdict": "no_model"}
+        kleads, mres = F.kb_leads(self.rec, self.extra.get("mkb"), self.now, log=self.log)
+        info["kb_n"] = len(kleads)
+        return {**base, "verdict": "found" if kleads else "empty", "kleads": kleads, "mres": mres}
+
+    def judge(self, s: AskState) -> AskState:
+        """② The thinking tier judges each entry: still doable? (`flow.judge`, four-tier fallback); doable ones must also pass the exit gate as they are (putting in one without a clickable
+        link gets the whole DM rejected); "enough" was judged over all yes entries: dropping any of them means not enough."""
+        kleads = s["kleads"]
+        v = F.judge(model_question(self.query), A.material(kleads, {}), self.judge_agent, self.now, log=self.log)
+        info = {**s["info"], "judge": {k: v[k] for k in ("done", "enough", "yes", "why")}}
+        self.log(f"{len(kleads)} KB entries, validity judged: {'enough' if v['enough'] else 'not enough'} (doable {v['yes']}; {v['why'][:80]})")
+        yes = [kleads[n - 1] for n in v["yes"]]
+        keep = renderable(yes, self.now)
+        enough = v["enough"] and len(keep) == len(yes)
+        _fresh(self.rec, self.extra)                     # upgraded to an own-card question while judging
+        if self.rec.get("intent") == "owncard":
+            # card-opening task for an own-card question: a KB with only no-deadline entries for this card = unverified, ⛔ answer from it alone and skip the live search
+            enough = enough and any(x.get("source") == "kb" and x.get("kb_status") == "active" for x in keep)
+        dropped = {kleads[e["n"] - 1]["kb_ref"] for e in v["items"] if e["valid"] == "no"}
+        return {"verdict": "enough" if enough and keep else "short", "info": info, "keep": keep, "dropped": dropped}
+
+    def kb_synth(self, s: AskState) -> AskState:
+        """③ Doable KB entries are enough → summarize only those, ⛔ no live search (live sources in the source table are still listed as "库里的条目够答"); summary failed → normal live search."""
+        keep = s["keep"]
+        results = F.kb_results(self.tbl, self.rec, s.get("mres") or {}, kb_result)
+        data, why = A.synthesize(model_question(self.query), A.material(keep, {}), self.rec.get("kb"), self.agent, self.now,
+                                 gate=exit_gate(self.query, self.rec, keep, {}, results, self.tbl, self.now), log=self.log)
+        if data is None:
+            self.log(f"KB was enough but the summary failed ({why}), searching live as usual")
+            return {"verdict": "unmade"}
+        return {"verdict": "made", "leads": keep, "results": results, "threads": {}, "data": data, "why": why,
+                "info": {**s["info"], "path": "kb"}}
+
+    def gather(self, s: AskState) -> AskState:
+        """④ Not enough / cannot tell → search all sources live per the source table; KB entries judged doable go first (at most KB_KEEP_MAX slots, ⛔ not all of them),
+        the same M id is removed from the live method-library source (already in keep or judged not doable); live leads ⛔ are not deduped by a KB entry's link (a method's source link
+        is often the same forum thread; removing the live hit means the thread is not read and new "expired" replies never reach the summary)."""
+        leads, results = gather(self.rec, self.tbl, fetch=self.fetch, search=self.search, load_star=self.load_star, now=self.now,
+                                sleep=self.sleep, log=self.log, extra=self.extra, search_star=self.search_star)
+        leads = renderable(leads, self.now)
+        keep, dropped = s.get("keep") or [], s.get("dropped") or set()
+        if keep or dropped:
+            refs = set(dropped) | {x["kb_ref"] for x in keep if x.get("source") == "methods"}
+            rest = [x for x in leads if not (x.get("source") == "methods" and any(x["title"].startswith(f"〔{r}〕") for r in refs if r))]
+            leads = (keep[:KB_KEEP_MAX] + rest)[:MAX_LEADS]
+        return {"verdict": "gathered", "leads": leads, "results": results}
+
+    def read(self, s: AskState) -> AskState:
+        """Read threads only with a model (OP + newest 25 posts); reread intent and KB snapshot from the record before synthesis."""
+        leads = s["leads"]
+        threads = read_threads(leads, fetch=self.fetch, sleep=self.sleep, log=self.log) if self.agent is not None and leads else {}
+        _fresh(self.rec, self.extra)
+        return {"verdict": "read", "threads": threads}
+
+    def synth(self, s: AskState) -> AskState:
+        """⑤ The thinking tier summarizes "most feasible now" (`answer.synthesize`, exit gate checked each time); no model / failed → data None + reason (degraded version)."""
+        leads, threads = s["leads"], s["threads"]
+        data, why = A.synthesize(model_question(self.query), A.material(leads, threads), self.rec.get("kb"), self.agent, self.now,
+                                 gate=exit_gate(self.query, self.rec, leads, threads, s["results"], self.tbl, self.now),
+                                 log=self.log)
+        return {"verdict": "synthesized", "data": data, "why": why}
+
+    # ---------------- routing (one test per edge: tests/test_deals_graph.py)
+    @staticmethod
+    def after_kb(s: AskState) -> str:
+        v = s.get("verdict")
+        return v if v in ("no_model", "empty") else "found"
+
+    @staticmethod
+    def after_judge(s: AskState) -> str:
+        return "enough" if s.get("verdict") == "enough" else "short"
+
+    @staticmethod
+    def after_kb_synth(s: AskState) -> str:
+        return "made" if s.get("verdict") == "made" else "unmade"
+
+    def build(self) -> Any:
+        nodes = {n: getattr(self, n) for n in ("kb", "judge", "kb_synth", "gather", "read", "synth")}
+        return FG.build(AskState, nodes, entry="kb", name=ASK_FLOW,
+                        edges=[("gather", "read"), ("read", "synth"), ("synth", FG.END)],
+                        branches={
+                            "kb": (self.after_kb, {"no_model": "gather", "empty": "gather", "found": "judge"}),
+                            "judge": (self.after_judge, {"enough": "kb_synth", "short": "gather"}),
+                            "kb_synth": (self.after_kb_synth, {"made": FG.END, "unmade": "gather"}),
+                        })
+
+
+ASK_FLOW, JOB_FLOW = "deals-answer", "deals-live-job"
+#: "not synthesized" reasons counted as temporary (model unavailable / rate-limited / timeout; search took too long to leave synthesis time): a how-to question is then recorded failed, retryable
+RETRYABLE_WHY = (A.WHY_DOWN, A.WHY_LATE)
+
+
+def answer_flow(rec: dict, tbl: S.Table, *, fetch, search, load_star, now: datetime, sleep=time.sleep, log=_log,
+                extra: dict | None = None, search_star=None, agent=None, judge_agent=None):
+    """Run the ask graph `AskFlow` once → (leads, source results, threads read, validated synthesis | None, reason not synthesized, flow info). peek uses it directly;
+    run_job uses it in node `JobFlow.answer` (on error DMs that the search failed). Errors from nodes are raised to the caller as they are."""
+    s = AskFlow(rec, tbl, fetch=fetch, search=search, load_star=load_star, now=now, sleep=sleep, log=log, extra=extra,
+                search_star=search_star, agent=agent, judge_agent=judge_agent).build().invoke({})
+    return s["leads"], s["results"], s.get("threads") or {}, s.get("data"), s.get("why", ""), s["info"]
+
+
+def _fresh(rec: dict, extra: dict) -> None:
+    """Before synthesis reread the intent and KB snapshot from the record (the same card may first start a job as a rewritten generic search; when the original own-card question arrives,
+    `live.start` hands "what is being asked this time" to the running job); unreadable → keep what was claimed."""
+    f = extra.get("fresh")
+    try:
+        r = f() if callable(f) else None
+    except Exception:  # the reread is incidental: a broken state file keeps what was claimed
+        r = None
+    if isinstance(r, dict):
+        for k in ("intent", "kb"):
+            if r.get(k) is not None:
+                rec[k] = r[k]
+
+
+class JobState(TypedDict, total=False):
+    """State of the background job graph (⛔ checkpoint: the record file claim → pushing → done / failed is the only source of truth; pushing is recorded before the push)."""
+    verdict: str
+    rc: int                 # exit code: 0 finished; 1 bad record / cannot claim / pre-push check failed
+    leads: list
+    results: dict
+    threads: dict
+    data: dict | None
+    why: str
+    info: dict
+    complete: bool          # every connected source was fully searched
+    done: bool              # record done (same question not searched again for 6 h) / False = record failed (searchable again after 10 min)
+    title: str
+    body: str
+    unmade: str             # reason not synthesized; empty = the synthesized version was sent
+    st: str                 # push result
+
+
+class JobFlow:
+    """Deals live-search background job graph: claim → answer (`AskFlow`, errors count as search failed) → tally (fully searched?) → compose
+    (build + exit gate) → begin (re-check under lock, record pushing) → push (push, record final state) → [sediment into the method library] → report.
+    No checkpointer: pushing is recorded before the push (exiting before recording = outcome unknown, `live.decide` says unsure, ⛔ immediately search and push again);
+    the two external side effects, push and method-library write, each have their own node (push / sediment); the job record is saved by the node concerned; a process dying after push and before saving =
+    the record stays pushing (also unsure, ⛔ rely on a node rerun)."""
+
+    def __init__(self, store: L.Store, job: str, *, fetch, search, push, agent=None, load_star=None, tbl: S.Table | None = None,
+                 extra: dict | None = None, clock=lambda: datetime.now(timezone.utc), sleep=time.sleep, log=_log,
+                 search_star=None, judge_agent=None):
+        self.store, self.job, self.push_fn, self.clock, self.sleep = store, job, push, clock, sleep
+        self.fetch, self.search, self.load_star, self.search_star = fetch, search, load_star, search_star
+        self.agent, self.judge_agent, self.tbl, self.extra = agent, judge_agent, tbl, extra
+        self.log = lambda m: log(f"{job}: {m}")
+        self.rec: dict = {}
+        self.now = clock()
+
+    # ---------------- nodes
+    def claim(self, s: JobState) -> JobState:
+        """Claim (under lock, only one process runs)."""
+        rec = L.claim(self.store, self.job, self.now, os.getpid())
+        if rec is None:
+            self.log("record missing / not running / claimed by another process, not running")
+            return {"verdict": "gone", "rc": 1}
+        self.rec, self.tbl, self.load_star = rec, self.tbl or table(), self.load_star or _real_star
+        return {"verdict": "claimed"}
+
+    def answer(self, s: JobState) -> JobState:
+        """Run the ask graph; an unexpected search error → treat all sources as failed and still DM that the search failed (Elsa promised a DM after searching)."""
+        try:
+            leads, results, threads, data, why, info = answer_flow(
+                self.rec, self.tbl, fetch=self.fetch, search=self.search, load_star=self.load_star, now=self.now, sleep=self.sleep,
+                log=self.log, extra={**(self.extra or {}), "fresh": lambda: self.store.load(self.job)},
+                search_star=self.search_star, agent=self.agent, judge_agent=self.judge_agent)
+        except FG.FlowError:          # the graph definition / routing is wrong: every job would hit it, ⛔ swallow it as "search failed"
+            raise
+        except Exception as e:  # a parse / filter bug ⛔ leaves the job stuck in running with no DM
+            self.log(f"error while searching {type(e).__name__}: {str(e)[:160]}, DMing as search failed")
+            return {"verdict": "crashed", "leads": [], "threads": {}, "data": None, "why": "模型整理还没接上", "info": {"path": "live"},
+                    "results": {x.id: ({"status": "failed", "why": "这次没查成", "detail": type(e).__name__} if x.connected
+                                       else {"status": "pending", "why": x.why}) for x in self.tbl.sources}}
+        return {"verdict": "answered", "leads": leads, "results": results, "threads": threads, "data": data, "why": why, "info": info}
+
+    def tally(self, s: JobState) -> JobState:
+        """Found something / every connected source fully searched → done; nothing found but some connected source incomplete (a tag blocked, web search failed) → failed
+        (searchable again after 10 min, ⛔ cache as "nothing found" for 6 hours). skipped (source cannot answer this kind of question / no local cache yet) is not incomplete;
+        source table unreadable and only the three fallbacks queried ⛔ cache as complete."""
+        live = [(x, s["results"].get(x.id) or {}) for x in self.tbl.sources if x.connected]
+        complete = not any(r.get("status") == "failed" or (r.get("status") == "ok" and r.get("why")) for _x, r in live)
+        live_ok = any(r.get("status") == "ok" for x, r in live if x.kind == "live")
+        complete = complete and not is_fallback(self.tbl)
+        return {"verdict": "tallied", "complete": complete, "done": bool(s["leads"]) or (complete and live_ok)}
+
+    def compose(self, s: JobState) -> JobState:
+        """Build the DM + exit gate. Send even if it fails (Elsa promised a DM after searching), but ⛔ record as searched and cache for 6 hours: record failed.
+        A how-to question with a model that was not synthesized for a temporary reason (model unavailable / rate-limited / timeout, no synthesis time, only degraded leads sent) is also recorded failed:
+        restartable after 10 min, ⛔ reuse the unsynthesized one for 6 hours. Synthesis rejected by validation / exit gate, likely the same next time, is still recorded done
+        (⛔ search every 10 minutes and send the same degraded version)."""
+        leads, done = s["leads"], s["done"]
+        title, body, bad, unmade = compose(str(self.rec.get("query") or ""), self.rec, leads, s["threads"], s["results"], self.tbl,
+                                           s.get("data"), s.get("why", ""), self.now, s["complete"], log=self.log)
+        if bad:
+            self.log(f"⚠ DM body failed the exit check ({bad}), sending anyway (the exit gate may hand it to a model for rewriting, links may be lost), recorded as incomplete")
+            done = False
+        elif done and leads and unmade.startswith(RETRYABLE_WHY) and self.rec.get("qtype") == "method":
+            self.log(f"a how-to question, not synthesized this time ({unmade[:80]}), recorded as retryable (asking again after 10 min synthesizes anew)")
+            done = False
+        return {"verdict": "composed", "title": title, "body": body, "unmade": unmade, "done": done}
+
+    def begin(self, s: JobState) -> JobState:
+        """Before pushing re-check under lock (still claimed by me, not timed out) and record pushing + result summary; check failed → no push (another job may have started)."""
+        leads, unmade, info = s["leads"], s["unmade"], s["info"]
+        rec = L.begin_push(self.store, self.job, os.getpid(), self.clock(), {
+            "sources": s["results"], "leads_n": len(leads), "push_rid": self.rid(), "analysis": bool(leads) and not unmade,
+            "analysis_why": unmade if leads else "", "path": info.get("path", "live"), "kb_judge": info.get("judge"),
+            "leads": [{"title": it["title"][:120], "link": it["link"], "source": it["source"]} for it in leads]})
+        if rec is None:
+            self.log("pre-push check: record no longer claimed by me / job timed out (another job may have started), not pushing")
+            return {"verdict": "lost", "rc": 1}
+        self.rec = rec
+        return {"verdict": "pushing"}
+
+    def push(self, s: JobState) -> JobState:
+        """Push (to the thread / DM Alex last asked in) → save the final state before sedimenting (a process exit during the KB write ⛔ leaves it pushing, and the same question would be pushed again after the cooldown)."""
+        rec, rid = self.rec, self.rid()
+        rt = rec.get("reply_to")          # reread under lock by begin_push: the thread Alex last asked in; none = DM
+        try:
+            st = self.push_fn(s["title"], s["body"], rid, reply_to=rt) if rt else self.push_fn(s["title"], s["body"], rid)
+        except Exception as e:  # push raised = unknown whether it went out: record unknown, ⛔ push again
+            self.log(f"DM raised {type(e).__name__}: {str(e)[:120]}, recorded as outcome unknown")
+            st = "unknown"
+        if isinstance(st, tuple):          # (status, where it actually went: thread / dm): thread reply refused, fell back to DM; later answers ⛔ say it was posted in the thread
+            st, rec["delivered_via"] = st
+        rec.update(status="done" if s["done"] else "failed", push=st, finished_at=self.clock().isoformat())
+        self.store.save(rec)
+        return {"verdict": "pushed", "st": st}
+
+    def sediment(self, s: JobState) -> JobState:
+        """Put the synthesized live-search conclusion into the KB; written after the push, ⛔ delay the DM. The result only goes into the record, ⛔ no rewrite."""
+        self.rec["sediment"] = F.sediment((self.extra or {}).get("mkb"), self.rec, s["data"],
+                                          A.material(s["leads"], s["threads"]), self.now, log=self.log)
+        self.store.save(self.rec)
+        return {"verdict": "sedimented"}
+
+    def report(self, s: JobState) -> JobState:
+        leads, done, unmade, rec = s["leads"], s["done"], s["unmade"], self.rec
+        self.log(f"{'KB was enough, ' if s['info'].get('path') == 'kb' else ''}"
+                 f"{'found ' + str(len(leads)) + ' leads' if leads else ('none relevant' if done else 'search failed / incomplete')}"
+                 f"{(', synthesized' if not unmade else ', not synthesized (' + unmade + ')') if leads else ''}, DM {s['st']}"
+                 f"{'; ' + rec['sediment'] if rec.get('sediment') else ''}")
+        return {"verdict": "reported", "rc": 0}
+
+    def rid(self) -> str:
+        return "deals-live-" + self.job
+
+    # ---------------- routing
+    @staticmethod
+    def after_claim(s: JobState) -> str:
+        return "claimed" if s.get("verdict") == "claimed" else "gone"
+
+    @staticmethod
+    def after_begin(s: JobState) -> str:
+        return "pushing" if s.get("verdict") == "pushing" else "lost"
+
+    @staticmethod
+    def after_push(s: JobState) -> str:
+        """Sediment only when the live path was synthesized and the DM confirmed delivered (dev sessions default to dry-run pushes returning failed, ⛔ a rehearsal writes into
+        the real method library; unknown = the same question may be searched and pushed again after 30 min, do not treat the unconfirmed one as answered)."""
+        ok = (s.get("data") is not None and not s.get("unmade") and (s.get("info") or {}).get("path") == "live"
+              and s.get("st") == "succeeded")
+        return "sediment" if ok else "skip"
+
+    def build(self) -> Any:
+        nodes = {n: getattr(self, n) for n in ("claim", "answer", "tally", "compose", "begin", "push", "sediment", "report")}
+        return FG.build(JobState, nodes, entry="claim", name=JOB_FLOW,
+                        edges=[("answer", "tally"), ("tally", "compose"), ("compose", "begin"), ("sediment", "report"),
+                               ("report", FG.END)],
+                        branches={
+                            "claim": (self.after_claim, {"gone": FG.END, "claimed": "answer"}),
+                            "begin": (self.after_begin, {"lost": FG.END, "pushing": "push"}),
+                            "push": (self.after_push, {"sediment": "sediment", "skip": "report"}),
+                        })
+
+
+def graphs() -> tuple[Any, Any]:
+    """The two compiled graphs (ask graph, job graph) (for doc reconciliation / tests; real runs go through answer_flow / run_job)."""
+    ask = AskFlow({}, cast(S.Table, None), fetch=None, search=None, load_star=None, now=datetime.now(timezone.utc)).build()
+    return ask, JobFlow(cast(L.Store, None), "x", fetch=None, search=None, push=None).build()
+
+
 def run_job(store: L.Store, job: str, *, fetch, search, push, agent=None, load_star=None, tbl: S.Table | None = None, extra: dict | None = None,
-            clock=lambda: datetime.now(timezone.utc), sleep=time.sleep, log=_log, search_star=None) -> int:
-    """Run one running record: claim (under lock, only one process runs) -> search per the source table -> (with a model) read threads + synthesize -> build + exit gate -> push -> record.
-    Record pushing before the push (exiting before recording = outcome unknown, ⛔ immediately search and push again). Unexpected search errors -> treat all sources as failed,
-    still DM that the search failed (Elsa promised a DM after searching). agent(prompt, check) -> (data | None, info); None = no model (degraded version)."""
-    now = clock()
-    rec = L.claim(store, job, now, os.getpid())
-    if rec is None:
-        log(f"{job}: record missing / not running / claimed by another process, not running")
-        return 1
-    tbl = tbl or table()
-    load_star = load_star or _real_star
-    query = str(rec.get("query") or "")
-    data, why, threads = None, "模型整理还没接上", {}
-    try:
-        leads, results = gather(rec, tbl, fetch=fetch, search=search, load_star=load_star, now=now, sleep=sleep, log=log, extra=extra,
-                                search_star=search_star)
-        leads = renderable(leads, now)
-        if agent is not None and leads:
-            threads = read_threads(leads, fetch=fetch, sleep=sleep, log=log)
-        data, why = A.synthesize(model_question(query), A.material(leads, threads), rec.get("kb"), agent, now,
-                                 gate=exit_gate(query, rec, leads, threads, results, tbl, now), log=lambda m: log(f"{job}:{m}"))
-    except Exception as e:  # a parse / filter bug ⛔ leaves the job stuck in running with no DM
-        log(f"{job}: error while searching {type(e).__name__}: {str(e)[:160]}, DMing as search failed")
-        leads, threads, data = [], {}, None
-        results = {s.id: ({"status": "failed", "why": "这次没查成", "detail": type(e).__name__} if s.connected
-                          else {"status": "pending", "why": s.why}) for s in tbl.sources}
-    # Found something / every connected source fully searched -> done; nothing found but some connected source incomplete (a tag blocked, web search failed) -> failed
-    # (searchable again after 10 min, ⛔ cache as "nothing found" for 6 hours). skipped (source cannot answer this kind of question / no local cache yet) is not incomplete.
-    live = [(s, results.get(s.id) or {}) for s in tbl.sources if s.connected]
-    complete = not any(r.get("status") == "failed" or (r.get("status") == "ok" and r.get("why")) for _s, r in live)
-    live_ok = any(r.get("status") == "ok" for s, r in live if s.kind == "live")
-    complete = complete and not is_fallback(tbl)          # source table unreadable, queried the three fallbacks: ⛔ cache as complete
-    done = bool(leads) or (complete and live_ok)
-    title, body, bad, unmade = compose(query, rec, leads, threads, results, tbl, data, why, now, complete,
-                                       log=lambda m: log(f"{job}:{m}"))
-    if bad:
-        # Still send (Elsa promised a DM after searching), but ⛔ record as searched and cache for 6 hours: record failed, searchable again after 10 min
-        log(f"{job}: ⚠ DM body failed the exit check ({bad}), sending anyway (the exit gate may hand it to a model for rewriting, links may be lost), recorded as incomplete")
-        done = False
-    rid = f"deals-live-{job}"
-    rec = L.begin_push(store, job, os.getpid(), clock(), {
-        "sources": results, "leads_n": len(leads), "push_rid": rid, "analysis": bool(leads) and not unmade,
-        "analysis_why": unmade if leads else "",
-        "leads": [{"title": it["title"][:120], "link": it["link"], "source": it["source"]} for it in leads]})
-    if rec is None:
-        log(f"{job}: pre-push check: record no longer claimed by me / job timed out (another job may have started), not pushing")
-        return 1
-    try:
-        st = push(title, body, rid)
-    except Exception as e:  # push raised = unknown whether it went out: record unknown, ⛔ push again
-        log(f"{job}: DM raised {type(e).__name__}: {str(e)[:120]}, recorded as outcome unknown")
-        st = "unknown"
-    rec.update(status="done" if done else "failed", push=st, finished_at=clock().isoformat())
-    store.save(rec)
-    log(f"{job}: {'found ' + str(len(leads)) + ' leads' if leads else ('none relevant' if done else 'search failed / incomplete')}"
-        f"{(', synthesized' if not unmade else ', not synthesized (' + unmade + ')') if leads else ''}, DM {st}")
-    return 0
+            clock=lambda: datetime.now(timezone.utc), sleep=time.sleep, log=_log, search_star=None, judge_agent=None) -> int:
+    """Run one running record (graph `JobFlow`): claim → ask graph (KB validity first → live search per source table if not enough → summarize) → build + exit gate →
+    push → record → synthesized live results go into the method library. agent / judge_agent(prompt, check) → (data | None, info); None = no model (degraded version).
+    → exit code (0 finished; 1 record missing / claimed by others / pre-push check failed). The ask graph is compiled once before claiming: a graph definition error (FlowError) ⛔ must not be raised after claiming,
+    leaving the record stuck in running for half an hour."""
+    graphs()
+    final = JobFlow(store, job, fetch=fetch, search=search, push=push, agent=agent, load_star=load_star, tbl=tbl, extra=extra,
+                    clock=clock, sleep=sleep, log=log, search_star=search_star, judge_agent=judge_agent).build().invoke({})
+    if "rc" not in final:          # the graph ended without an exit code (a new edge bypassed report): ⛔ treat as finished
+        raise RuntimeError(f"job graph of {job} ended without an exit code: {final.get('verdict')!r}")
+    return final["rc"]
 
 
-RETRY_AT = "\n只输出一个 JSON 对象"      # start of the JSON-requirement paragraph in answer.PROMPT; rejection reasons are inserted before it
-
-
-def _with_retry_note(text: str, why: str) -> str:
-    """When validation rejects the previous synthesis -> insert the reason before the JSON requirement (append at the end if not found) so the next tier avoids it; reasons accumulate across tiers.
-    The reason may contain model output (e.g. the post field): collapsed to one line, fence markers removed, cut to 200 chars (callers also run scrub_for_cloud before sending to the cloud)."""
-    why = A.DG._fenced(" ".join(str(why).split()))[:200]
-    note = f"\n【上一次整理被代码核对打回:{why}。照上面的要求改,别再犯】\n"   # retry note is part of the Chinese prompt
-    i = text.rfind(RETRY_AT)
-    return text + note if i < 0 else text[:i] + note + text[i:]
+RETRY_AT = F.RETRY_AT
+_with_retry_note = F.with_retry_note
 
 
 def make_agent(deadline: datetime, *, run_agent_fn=None, clock=lambda: datetime.now(timezone.utc), log=_log):
-    """-> agent(prompt, check) -> (validated data | None, info), passed to `answer.synthesize`.
-    Runs `gideon.agents.runner` tier by tier: Codex (tier codex.review) -> Claude (claude.review) - design decision: analysis goes Codex (gpt-6.2-sol
-    xhigh) -> Claude, ⛔ Qwen first; each tier is `run_agent_fn(task, chain=(tier,))`, and the returned JSON must pass check (`answer.check`: every sentence cites 〔n〕,
-    verbatim quotes, amounts present in the source, no links), otherwise drop to the next tier (same per-tier check as deepanswer; runner itself only checks JSON keys).
-    Per-tier timeout = time left until deadline - MODEL_LATER_S reserved for each later tier; below MODEL_TRY_MIN_S the tier is skipped (⛔ exceed RUNNING_MAX_S:
-    begin_push would refuse and Elsa would treat the job as dead and start another). Prompts go through `scrub_for_cloud` before the cloud (model_question already removed numbers / family names).
-    tools=none: code queries the source table and numbers the material; every sentence must cite 〔n〕, so anything the model searched itself cannot be cited (runner's Codex has web access off too).
-    Rejected by check -> the reason is written into the prompt (`_with_retry_note`; both tiers tended to repeat the same mistake) and the same tier retries (at most MODEL_TIER_TRIES,
-    time computed as above), then the next tier (carrying accumulated reasons); a tier with no result (unavailable / rate-limited / timeout) moves on immediately.
-    runner reports invalid_output (JSON missing keys) = rejected; the Claude tier also reports this as failed (cannot tell a format error from a crash) -> retry the same tier with the format
-    requirement, counted as "not synthesized". Each timeout is also capped at MODEL_ATTEMPT_MAX_S, Claude switches at most 2 accounts (the runner gives every account the full
-    timeout; the proper fix of switching within a total budget belongs in the runner). The Claude tier passes the prompt as one `claude -p` argument: above
-    answer.PROMPT_MAX_BYTES the tier is skipped (⛔ E2BIG; the proper fix is passing it via stdin).
-    On failure the info starts with answer.WHY_BAD / WHY_DOWN / WHY_LATE (the plain-language reason written in the DM)."""
-    def agent(prompt: str, check):
-        nonlocal run_agent_fn
-        from gideon.agents.high import scrub_for_cloud
-        from gideon.agents.runner import REVIEW_CHAIN, AgentTask
-        if run_agent_fn is None:
-            from gideon.agents.runner import run_agent as run_agent_fn
-        shape_why = f"要一个 JSON 对象,键:{'、'.join(A.KEYS)}"   # fed back to the Chinese prompt
-        text, notes, bad, tried = scrub_for_cloud(prompt), [], False, False
-        for i, name in enumerate(REVIEW_CHAIN):
-            for k in range(MODEL_TIER_TRIES):
-                left = int((deadline - clock()).total_seconds() - MODEL_LATER_S * (len(REVIEW_CHAIN) - 1 - i))
-                if left < MODEL_TRY_MIN_S:
-                    notes.append(f"{name}: only {max(left, 0)}s left, not called")
-                    break
-                if name == "claude" and len(text.encode()) > A.PROMPT_MAX_BYTES:
-                    notes.append(f"{name}: prompt is {len(text.encode())} bytes, too large for a single command-line argument, not called")
-                    break
-                tried = True
-                task = AgentTask(name="deals-answer", prompt=text, expect="json", required_keys=A.KEYS, tools="none",
-                                 timeout_sec=min(left, MODEL_ATTEMPT_MAX_S), priority="background", tier="review",
-                                 max_claude_attempts=2)
-                res = run_agent_fn(task, chain=(name,))
-                st = res.attempts[-1].status if res.attempts else ""
-                if res.ok:
-                    why = check(res.data)
-                    if not why:
-                        return res.data, f"{name} synthesized" + (f" (attempt {k + 1})" if k else "")
-                    bad = True
-                elif st == "invalid_output":
-                    why, bad = shape_why, True
-                elif st == "failed" and k + 1 < MODEL_TIER_TRIES:
-                    notes.append(f"{name}:{res.summary()}"[:160])
-                    text = _with_retry_note(text, scrub_for_cloud(shape_why))
-                    continue
-                else:                             # tier unavailable / rate-limited / timeout: retrying the same tier would not help, move on
-                    notes.append(f"{name}:{res.summary()}"[:160])
-                    break
-                notes.append(f"{name}: rejected ({why})"[:160])
-                text = _with_retry_note(text, scrub_for_cloud(why))
-        head = A.WHY_BAD if bad else (A.WHY_DOWN if tried else A.WHY_LATE)
-        log(f"model synthesis failed: {';'.join(notes)}")
-        return None, f"{head};{';'.join(notes)}"
-    return agent
+    """agent(prompt, check) → (validated data | None, info) for the summarize step, passed to `answer.synthesize`: `flow.chain_agent` tries ANSWER_CHAIN tier by tier
+    (local Qwen with thinking → Codex high → agy gemini high → Claude opus high). Each tier's answer must pass check (`answer.check` + exit gate); the rejection reason goes into the prompt and the same tier retries;
+    MODEL_LATER_S is reserved before the deadline for each later tier."""
+    return F.chain_agent("deals-answer", A.KEYS, deadline, run_agent_fn=run_agent_fn, clock=clock, log=log)
+
+
+def make_judge(deadline: datetime, *, run_agent_fn=None, clock=lambda: datetime.now(timezone.utc), log=_log):
+    """Agent for the validity-judging step (same four-tier chain, shorter limits: JUDGE_*)."""
+    return F.chain_agent("deals-judge", F.JUDGE_KEYS, deadline, run_agent_fn=run_agent_fn, clock=clock, log=log,
+                         later_s=F.JUDGE_LATER_S, try_min_s=F.JUDGE_TRY_MIN_S, attempt_max_s=F.JUDGE_ATTEMPT_MAX_S)
 
 
 def _real_fetch(url: str) -> bytes:
@@ -975,9 +1206,22 @@ def real_extra(log=_log) -> dict:
 
 
 def _real_push(real: bool):
-    def push(title: str, body: str, rid: str) -> str:
+    def push(title: str, body: str, rid: str, reply_to: dict | None = None):
+        """→ status; with reply_to → (status, where it actually went: thread / dm)."""
         from gideon import notifyclient
-        return notifyclient.push(title, body, CATEGORY, rid, service=SERVICE, to=L.OWNER, real=real)
+        got: dict = {}
+        st = notifyclient.push(title, body, CATEGORY, rid, service=SERVICE, to=L.OWNER, real=real, reply_to=reply_to, result=got)
+        if not reply_to:
+            return st
+        # same-thread same-text 24h dedup hit (`notify._same_place` only accepts a previous one that really replied into this thread) = the result is in the thread; previous one unconfirmed (still running /
+        # read-back mismatch) → record this one as unconfirmed too
+        if got.get("deduped"):            # destination follows where the previous one actually went (a system-bot thread may hit Elsa's same-text DM)
+            return ("succeeded" if got.get("dedup_status") == "succeeded" else "unknown"), (got.get("dedup_via") or "unknown")
+        ds = [d for d in got.get("deliveries") or [] if isinstance(d, dict)]
+        if any(d.get("via") == "thread" for d in ds):
+            return st, "thread"
+        # a delivery list without a thread reply = fell back to DM; no list (timeout unknown / not sent) = destination unknown, ⛔ say DM and make them wait for one never sent
+        return st, ("dm" if ds else "unknown")
     return push
 
 
@@ -994,7 +1238,7 @@ def main(argv: list[str] | None = None, *, store: L.Store | None = None, fetch=N
     r.add_argument("--real", action="store_true", help="really DM even in a dev session (default dry-run)")
     p = sub.add_parser("peek", help="search only; print the DM body and exit-gate verdict; no push, no record")
     p.add_argument("--query", required=True)
-    p.add_argument("--model", action="store_true", help="also read threads + synthesize with a model (Codex -> Claude, takes minutes)")
+    p.add_argument("--model", action="store_true", help="also judge KB validity first, read threads + synthesize with a model (four-tier fallback, takes minutes)")
     a = ap.parse_args(argv)
     st = store or L.Store()
     fetch, search, load_star = fetch or _real_fetch, search or _real_search, load_star or _real_star
@@ -1003,6 +1247,7 @@ def main(argv: list[str] | None = None, *, store: L.Store | None = None, fetch=N
     extra = real_extra() if store is None else None       # tests (injected store) do not connect to the DB or read local mail
     t0 = clock()
     agent = make_agent(t0 + timedelta(seconds=L.RUNNING_MAX_S - MODEL_MARGIN_S), run_agent_fn=run_agent_fn, clock=clock)
+    judge_agent = make_judge(t0 + timedelta(seconds=F.JUDGE_MAX_S), run_agent_fn=run_agent_fn, clock=clock)
     cat = C.load()
     rec = L.new_record(a.query, cat, actor=L.OWNER, now=t0) if a.query else None
     if a.query and rec is None:
@@ -1010,16 +1255,15 @@ def main(argv: list[str] | None = None, *, store: L.Store | None = None, fetch=N
         return 1
     if a.cmd == "peek":
         now, tbl = clock(), table()
-        leads, results = gather(rec, tbl, fetch=fetch, search=search, load_star=load_star, now=now, sleep=sleep, extra=extra,
-                                search_star=search_star)
-        leads = renderable(leads, now)
-        data, why, threads = None, "peek 不调模型", {}
-        if a.model and leads:
-            threads = read_threads(leads, fetch=fetch, sleep=sleep)
-            data, why = A.synthesize(model_question(a.query), A.material(leads, threads), rec.get("kb"), agent, now,
-                                     gate=exit_gate(a.query, rec, leads, threads, results, tbl, now), log=_log)
+        leads, results, threads, data, why, info = answer_flow(
+            rec, tbl, fetch=fetch, search=search, load_star=load_star, now=now, sleep=sleep, extra=extra, search_star=search_star,
+            agent=agent if a.model else None, judge_agent=judge_agent if a.model else None)
+        if not a.model:
+            why = "peek 不调模型"
+        made_by = why if data is not None else ""
         title, body, bad, why = compose(a.query, rec, leads, threads, results, tbl, data, why, now)
-        out(f"question type: {rec['qtype']}; search terms: {' '.join(rec['terms'])}; web search: {rec['web']}; "
+        out(f"path: {'KB was enough, no live search' if info.get('path') == 'kb' else 'live search'}; validity judge: {info.get('judge')}; synthesis tier: {made_by or 'none'}\n"
+            f"question type: {rec['qtype']}; search terms: {' '.join(rec['terms'])}; web search: {rec['web']}; "
             f"community search: {', '.join(L.star_words(rec.get('groups') or []))}; forum full-text: {L.forum_query(rec.get('groups') or [])}\nsources: {results}\n"
             f"synthesis: {'pass' if a.model and leads and not why else (why or 'no leads')}\n"
             f"exit check: {bad or 'pass'}\n— {title}\n{body}")
@@ -1039,7 +1283,7 @@ def main(argv: list[str] | None = None, *, store: L.Store | None = None, fetch=N
         out(str(e))
         return 1
     return run_job(st, job, fetch=fetch, search=search, push=push or _real_push(a.real), agent=agent, load_star=load_star,
-                   search_star=search_star,
+                   search_star=search_star, judge_agent=judge_agent,
                    clock=clock, sleep=sleep, extra=extra)
 
 

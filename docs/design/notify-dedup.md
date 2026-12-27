@@ -1,9 +1,11 @@
 # Bark push dedup / dev-session dry-run
 
+> The functions now live in `notifyflow.py`; three more fixes are in `notify-flow.md`.
+
 ## Failure mode
 
 A dev session repeatedly validating `onboard.py` business logic ran, at least 9 times, `rm -f ~/.local/state/gideon/onboard/asked.json && bin/gideon say
-"特斯拉电量/特斯拉车电量/Tesla Fleet 怎么配"` (a Chinese "Tesla battery / how to set up Tesla Fleet" question) — deleting its own "already asked" local state file and rerunning,
+"特斯拉电量/特斯拉车电量/Tesla Fleet 怎么配"` (a "Tesla battery / how to set up Tesla Fleet" question) — deleting its own "already asked" local state file and rerunning,
 which really pushed the same "set up Tesla Fleet" prompt to the owner's phone 8–10 times.
 
 ## Root cause
@@ -88,3 +90,9 @@ The `notify.owner_push` body first passes `gideon.plainout.gate` (three plain se
 
 ## Readback for split long pushes
 `verify_push`: when a Feishu delivery has `parts` (long body continued in a thread), `parts_readback` must have as many entries as `parts` and all ok to count as confirmed, otherwise unknown (⛔ no rerun). See `lark-long.md`.
+
+## Verbatim-relay category
+Dedup only honors older receipts of the same category that already have a result; see `owner-dm.md`.
+
+## Replies to the original thread
+Same-text dedup only honors pushes sent to the same place (`notify._same_place`: thread / DM; an unknown destination counts as the same place); the dedup result carries `dedup_via`. See `reply-to-thread.md`.

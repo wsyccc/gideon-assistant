@@ -11,6 +11,9 @@
 - `positive_sample`       clean high-quality answers sampled at 15-20% (default 18%) to prevent catastrophic forgetting
 - `blind_audit`           weekly sample of 10-15 production Qwen4 answers blind-audited offline by a cloud high tier (capped at high, via the account pool)
 - `feishu_flag`           Feishu quick-flag entry (Alex only, e.g. "标错 ..." / "/错题 ...", i.e. flag a mistake)
+- `manual_record`         model mistakes Alex points out in the main session (`mistakebook record`)
+
+What may enter training, correction and withdrawal and the export gate: `mbquality.py`; placeholders for third-party names / LAN IPs / schools and classes: `mbmask.py`.
 
 ## Zero overhead and safety invariants
 - Redact-and-append only runs when a signal fires or a positive sample is drawn; otherwise zero disk I/O;
@@ -34,6 +37,7 @@ from typing import Any, Mapping, Sequence
 from ..config import REPO_ROOT, config_dir
 from .base import state_dir
 from . import high as H
+from . import mbmask as MK
 from . import modeltiers as MT
 
 SIGNAL_EXIT_GATE = "exit_gate_cloud_pass"
@@ -45,6 +49,7 @@ SIGNAL_TOOL_LOOP = "tool_loop_stalled"
 SIGNAL_POSITIVE = "positive_sample"
 SIGNAL_BLIND_AUDIT = "blind_audit"
 SIGNAL_FEISHU_FLAG = "feishu_flag"
+SIGNAL_MANUAL = "manual_record"
 
 AUTO_ERROR_SIGNALS = frozenset({
     SIGNAL_EXIT_GATE,
@@ -58,6 +63,7 @@ SIGNALS = AUTO_ERROR_SIGNALS | frozenset({
     SIGNAL_POSITIVE,
     SIGNAL_BLIND_AUDIT,
     SIGNAL_FEISHU_FLAG,
+    SIGNAL_MANUAL,
 })
 
 PATH_ENV = "GIDEON_MISTAKEBOOK_PATH"
@@ -173,11 +179,28 @@ def _replace_word(text: str, needle: str, token: str) -> str:
     return pat.sub(token, text)
 
 
-def redact_text(text: str, *, extra_names: Sequence[str] = (), extra_addresses: Sequence[str] = ()) -> str:
-    """Mandatory local masking: address / postcode / phone / email / real names / accounts / token / password / JWT / PEM / Cookie."""
+def names_path(path: Path | str | None = None, *, env: Mapping[str, str] | None = None) -> Path:
+    return store_path(path, env=env).parent / "names.json"
+
+
+def new_mask(extra_names: Sequence[str] = (), *, path: Path | str | None = None,
+             env: Mapping[str, str] | None = None) -> MK.Mask:
+    """One placeholder table per record: family from actors.toml + third-party names learned before."""
+    names = names_path(path, env=env)
+    return MK.Mask(known=MK.load_names(names), family=(*_load_dynamic_pii()[0], *extra_names),
+                   ignore=MK.load_names(names.with_name("names-ignore.json")))
+
+
+def redact_text(text: str, *, extra_names: Sequence[str] = (), extra_addresses: Sequence[str] = (),
+                mask: MK.Mask | None = None) -> str:
+    """Mandatory local masking: address / postcode / phone / email / accounts / token / password / JWT / PEM / Cookie / names / LAN IPs / schools and classes.
+
+    `mask` is the placeholder table shared by the whole record (the caller scans first); called alone it sees only this text."""
     s = str(text or "")
     if not s:
         return ""
+    if mask is None:                        # name recognition needs the original: once the email in "name <email>" is replaced the name is lost
+        mask = new_mask(extra_names).scan(s)
     # 1. Reuse the strictest existing cloud masking (credential labels, fenced secret blocks, Cookie, PEM, Bearer, sk-, 32+ hex)
     s = H.scrub_for_cloud(s)
     # 2. JWT and platform token / open_id / union_id
@@ -192,17 +215,15 @@ def redact_text(text: str, *, extra_names: Sequence[str] = (), extra_addresses: 
     s = _ACCT_LABEL_RE.sub(r"\g<1><ACCOUNT>", s)
     s = _KNOWN_ACCT_IDS_RE.sub("<ACCOUNT>", s)
     # 4. Addresses and postcodes (exact configured addresses first, then regex addresses)
-    dyn_names, dyn_addrs = _load_dynamic_pii()
+    dyn_addrs = _load_dynamic_pii()[1]
     for addr in (*extra_addresses, *dyn_addrs):
         s = _replace_word(s, addr, "<ADDRESS>")
     s = _ADDR_EN_RE.sub("<ADDRESS>", s)
     s = _ADDR_POSTAL_RE.sub("<ADDRESS>", s)
     s = _ADDR_UNIT_RE.sub("<ADDRESS>", s)
     s = _ADDR_CN_RE.sub("<ADDRESS>", s)
-    # 5. Real names (longest first, so "Sam Lee" is not half-masked)
-    for name in sorted({*dyn_names, *extra_names}, key=len, reverse=True):
-        s = _replace_word(s, name, "<PERSON>")
-    return s
+    # 5. Names / LAN IPs / schools and classes (same person, same placeholder)
+    return mask.apply(s)
 
 
 def leak_categories(text: str) -> list[str]:
@@ -222,26 +243,54 @@ def leak_categories(text: str) -> list[str]:
     return hits
 
 
-def _safe_redact_str(text: str, *, clip: int = MAX_FIELD_CHARS,
+def _safe_redact_str(text: str, *, clip: int = MAX_FIELD_CHARS, mask: MK.Mask | None = None,
                      extra_names: Sequence[str] = (), extra_addresses: Sequence[str] = ()) -> str:
-    out = redact_text(text[:clip * 2], extra_names=extra_names, extra_addresses=extra_addresses)[:clip]
+    kw = {"extra_names": extra_names, "extra_addresses": extra_addresses, "mask": mask}
+    out = redact_text(text[:clip * 2], **kw)[:clip]
     if leak_categories(out):
-        out = redact_text(out, extra_names=extra_names, extra_addresses=extra_addresses)
+        out = redact_text(out, **kw)
         if leak_categories(out):
             return "<REDACTED_FALLBACK>"
     return out
 
 
-def redact_value(val: Any, *, extra_names: Sequence[str] = (), extra_addresses: Sequence[str] = ()) -> Any:
-    """Recursively redact any JSON structure (keys untouched; values get mandatory local masking + re-check)."""
+def _strings(val: Any) -> list[str]:
     if isinstance(val, str):
-        return _safe_redact_str(val, extra_names=extra_names, extra_addresses=extra_addresses)
+        return [val]
     if isinstance(val, Mapping):
-        return {str(k): redact_value(v, extra_names=extra_names, extra_addresses=extra_addresses)
-                for k, v in val.items()}
+        return [x for v in val.values() for x in _strings(v)]
     if isinstance(val, (list, tuple)):
-        return [redact_value(v, extra_names=extra_names, extra_addresses=extra_addresses) for v in val]
+        return [x for v in val for x in _strings(v)]
+    return []
+
+
+def redact_value(val: Any, *, extra_names: Sequence[str] = (), extra_addresses: Sequence[str] = (),
+                 mask: MK.Mask | None = None) -> Any:
+    """Recursively redact any JSON structure (keys untouched; values get mandatory local masking + re-check); one placeholder table for the whole."""
+    if mask is None:
+        mask = new_mask(extra_names).scan(*_strings(val))
+    kw = {"extra_names": extra_names, "extra_addresses": extra_addresses, "mask": mask}
+    if isinstance(val, str):
+        return _safe_redact_str(val, **kw)
+    if isinstance(val, Mapping):
+        return {str(k): redact_value(v, **kw) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [redact_value(v, **kw) for v in val]
     return val
+
+
+_ID_RE = re.compile(r"(?:[A-Za-z0-9]{1,12}-)?(?:om|omt|oc)_[A-Za-z0-9]+(?:-[A-Za-z0-9]{1,8})?")
+
+
+def _keep_ids(raw: Mapping[str, Any], clean: Mapping[str, Any]) -> None:
+    """Feishu message / thread ids are not secrets and corrections, approvals and withdrawals pair on them: keep those in meta as is (masked they would match anything)."""
+    src, dst = raw.get("meta"), clean.get("meta")
+    if not isinstance(src, Mapping) or not isinstance(dst, dict):
+        return
+    for k in ("thread", "message_id", "reply_mid"):
+        v = str(src.get(k) or "")
+        if _ID_RE.fullmatch(v):
+            dst[k] = v
 
 
 # ---------------------------------------------------------------- paths, switches and sampling
@@ -316,6 +365,54 @@ def _append_line(path: Path, row: dict[str, Any]) -> None:
         os.close(lfd)
 
 
+def rewrite_redacted(path: Path | str | None = None, *, env: Mapping[str, str] | None = None,
+                     now: float | None = None) -> tuple[str, int]:
+    """Rewrite stored samples under the current masking rules: back up the file and ledger whole first (⛔ no delete), ids / times unchanged; shares the append lock. → (backup dir, number changed)."""
+    dst = store_path(path, env=env)
+    if not dst.is_file():
+        return "", 0
+    stamp = datetime.fromtimestamp(float(time.time() if now is None else now), timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup = dst.parent / "backup" / stamp
+    n = 0
+    lfd = os.open(dst.with_name(dst.name + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        backup.mkdir(parents=True, exist_ok=False)
+        for f in (dst, dst.with_name("events.jsonl")):
+            if f.is_file():
+                fd = os.open(backup / f.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(f.read_bytes())
+        raw_lines = [x for x in dst.read_text(encoding="utf-8").split("\n") if x]      # ⛔ U+2028 inside JSON is not a newline
+        for line in raw_lines:                      # first pass only learns names: ones learned from later lines must be masked in earlier lines too
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            MK.save_names(names_path(path, env=env), new_mask(path=path, env=env).scan(*_strings(row)).learned)
+        lines = []
+        for line in raw_lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                lines.append(line)                  # keep unreadable lines as is, ⛔ do not drop
+                continue
+            keep = {k: row[k] for k in ("schema", "ts", "at", "signal", "positive", "id") if k in row}
+            mask = new_mask(path=path, env=env).scan(*_strings(row))
+            clean = {**redact_value({k: v for k, v in row.items() if k not in keep}, mask=mask), **keep}
+            _keep_ids(row, clean)
+            n += clean != row
+            lines.append(json.dumps(clean, ensure_ascii=False))
+        tmp = dst.with_name(dst.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("".join(x + "\n" for x in lines))
+        os.replace(tmp, dst)
+    finally:
+        os.close(lfd)
+    return str(backup), n
+
+
 def record_sample(
     *,
     signal: str,
@@ -332,6 +429,8 @@ def record_sample(
     env: Mapping[str, str] | None = None,
     extra_names: Sequence[str] = (),
     extra_addresses: Sequence[str] = (),
+    question: str | None = None,
+    answer_by: str = "",
 ) -> dict[str, Any] | None:
     """Record one fully redacted trajectory (messages + tools + tool_results + qwen_output + final_answer)."""
     if not enabled(env):
@@ -355,13 +454,23 @@ def record_sample(
         "final_answer": str(final_answer or ""),
         "meta": dict(meta or {}),
     }
-    clean = redact_value(sample_raw, extra_names=extra_names, extra_addresses=extra_addresses)
+    if question is not None:
+        sample_raw["question"] = str(question)
+    if answer_by:
+        sample_raw["answer_by"] = answer_by
+    if any(len(str(x or "")) > MAX_FIELD_CHARS for x in (question, qwen_output, final_answer)):
+        sample_raw["clipped"] = True                    # ⛔ a truncated version that looks like a full sentence must not be taken as the right answer
+    mask = new_mask(extra_names, path=path, env=env).scan(*_strings(sample_raw))
+    clean = redact_value(sample_raw, extra_names=extra_names, extra_addresses=extra_addresses, mask=mask)
+    _keep_ids(sample_raw, clean)
     # Stable id from redacted content and timestamp; never includes raw secrets
     digest = hashlib.sha256(
-        json.dumps([clean["ts"], clean["signal"], clean["source"], clean["messages"], clean["final_answer"]],
+        json.dumps([clean["ts"], clean["signal"], clean["source"], clean["messages"], clean["final_answer"],
+                    clean["qwen_output"], clean.get("question"), clean["meta"]],
                    ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
     clean["id"] = f"mb-{digest}"
+    MK.save_names(names_path(path, env=env), mask.learned)      # record the names first: if that fails drop the whole record, ⛔ never store the sample then report failure
     _append_line(dst, clean)
     return clean
 
@@ -388,10 +497,13 @@ def maybe_sample_positive(
     now: float | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """Sample clean high-quality answers at 15-20% (returns None immediately on a miss: zero redaction / zero disk I/O)."""
+    """Sample clean high-quality answers at 15-20% (returns None immediately on a miss: zero redaction / zero disk I/O); goes through the exit check before storing."""
     if not enabled(env) or not str(answer or "").strip():
         return None
     if not should_sample_positive(seed_key, rate=rate, env=env):
+        return None
+    from . import mbquality as MQ
+    if MQ.good_problem(answer, source):
         return None
     return safe_record(
         signal=SIGNAL_POSITIVE,
@@ -414,7 +526,7 @@ def load_samples(path: Path | str | None = None, *, env: Mapping[str, str] | Non
     if not p.is_file():
         return []
     out: list[dict[str, Any]] = []
-    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in p.read_text(encoding="utf-8", errors="replace").split("\n"):
         s = line.strip()
         if not s:
             continue
@@ -433,7 +545,9 @@ def stats(path: Path | str | None = None, *, env: Mapping[str, str] | None = Non
     for r in rows:
         sig = str(r.get("signal") or "")
         by_signal[sig] = by_signal.get(sig, 0) + 1
+    from . import mbquality as MQ
     return {
+        "buckets": MQ.bucket_counts(MQ.views(path, env=env, rows=rows)),
         "path": str(store_path(path, env=env)),
         "total": len(rows),
         "errors": sum(v for k, v in by_signal.items() if k != SIGNAL_POSITIVE),
@@ -459,6 +573,9 @@ def parse_feishu_flag(text: str) -> tuple[bool, str]:
     return True, str(m.group("reason") or "").strip()
 
 
+_RIGHT_RE = re.compile(r"(?:^|[\s,,，;；。])(?:正解|正确答案|应该答)\s*[:：]\s*(.+)$", re.S)
+
+
 def flag_from_feishu(
     *,
     actor_id: str,
@@ -467,6 +584,7 @@ def flag_from_feishu(
     target_reply: str = "",
     thread_key: str = "",
     message_id: str = "",
+    parent_id: str = "",
     path: Path | str | None = None,
     now: float | None = None,
     env: Mapping[str, str] | None = None,
@@ -477,32 +595,51 @@ def flag_from_feishu(
         return False, "", None
     if actor_id != "alex":
         return True, "错题本快捷标错仅支持 Alex 操作。", None
-    msgs = [
-        {"role": "assistant" if m.get("from_bot") else "user", "content": str(m.get("text") or "")}
-        for m in thread_messages
-        if str(m.get("text") or "").strip()
-    ]
-    qwen_out = target_reply
-    if not qwen_out:
-        for m in reversed(msgs):
-            if m["role"] == "assistant":
-                qwen_out = m["content"]
-                break
+    from . import mbquality as MQ
+    thread = [m for m in thread_messages if str(m.get("text") or "").strip() and m.get("id") != message_id]
+    turns = [("bot" if m.get("from_bot") else "user", str(m.get("text") or "")) for m in thread]
+    at = next((i for i, m in enumerate(thread) if parent_id and m.get("id") == parent_id), None)
+    if at is not None and not thread[at].get("from_bot"):      # they replied to their own message: flag the answer right after it
+        reply = next((m for m in thread[at + 1:] if m.get("from_bot")), None)
+        at = None if reply is None else at
+        parent_id, target_reply = (str(reply.get("id")), str(reply.get("text"))) if reply else (parent_id, "")
+    lost = bool(parent_id) and at is None
+    if lost:
+        turns, target_reply = [], ""                # the replied message is not on this page: ⛔ do not substitute the latest turn, ⛔ do not void the whole thread
+    if target_reply:                                # the message they replied to is the one: the wrong answer is that one
+        cut = next((i for i, m in enumerate(thread) if parent_id and m.get("id") == parent_id),      # two turns with identical text are told apart by id
+                   next((i for i, (who, t) in enumerate(turns) if who == "bot" and t == target_reply), len(turns) - 1))
+        turns = turns[:cut + 1]
+    asked, wrong = MQ.split_exchange(turns)
+    wrong = target_reply or wrong
+    m = _RIGHT_RE.search(reason)
+    right = m.group(1).strip() if m else ""
+    why = reason[:m.start()].strip() if m else reason
+    old = [] if lost or not wrong else MQ.related_ids(load_samples(path, env=env), thread=thread_key,
+                         mids=[x.get("id") for x in thread_messages], answers=[t for who, t in turns if who == "bot"])
+    msgs = [{"role": "assistant" if who == "bot" else "user", "content": t} for who, t in turns]
     rec = safe_record(
         signal=SIGNAL_FEISHU_FLAG,
         source="feishu_bot",
         messages=msgs[-12:],
-        qwen_output=qwen_out,
-        final_answer=reason,
-        reason=reason or "Alex Feishu quick flag",
+        question=asked,
+        qwen_output=wrong,
+        final_answer=right,
+        answer_by="owner" if right else "",
+        reason=why or "Alex Feishu quick flag",
         meta={"thread": thread_key, "message_id": message_id},
         path=path,
         now=now,
         env=env,
     )
     if rec is None:
-        return True, "错题本当前已关闭或写入失败，本次未记入。", None
-    return True, f"已记入错题本（{rec['id']}，已本地脱敏）。", rec
+        return True, "错题本当前已关闭或写入失败,本次未记入。", None
+    voided = MQ.safely(MQ.add_event, "void", [i for i in old if i != rec["id"]], path=path, env=env, now=now,
+                       reason="the same thread was corrected again later")
+    lack = "" if right else ";还缺正确答案,可回「标错 哪里错 正解:…」"
+    if voided is None:
+        lack += ";⚠ 这个话题之前的记录没撤掉"
+    return True, f"已记入错题本({rec['id']},已本地脱敏{lack})。", rec
 
 
 # ---------------------------------------------------------------- weekly offline blind audit (cloud high tier, capped at high, via account pool)
@@ -541,6 +678,33 @@ def _save_audited(p: Path, ids: set[str]) -> None:
     os.replace(tmp, p)
 
 
+# Chinese by design: audit prompt over Chinese conversations.
+CANDIDATE_PROMPT = """你是 Gideon 私人管家的离线质检审稿员。下面是一条已脱敏的记录:用户的原问题、被他纠正过的错误回答、以及还没确认的候选正解。
+请复核候选正解能不能当标准答案:
+- 判 `verdict="ok"`:直接回答了原问题、修掉了错答的毛病、没有编造或自相矛盾、完整。
+- 判 `verdict="wrong"`:仍然答错 / 答非所问 / 靠猜 / 只是道歉或要材料。
+- 判 `verdict="unsure"`:单凭这些材料核不了对错。
+只输出一个 JSON 对象:{{"verdict": "ok"、"wrong" 或 "unsure", "reason": "简短中文原因"}}。
+
+【脱敏记录】
+{trajectory}
+"""
+
+
+CANDIDATE_FIELD_MAX = 3500
+AUDIT_TRAJ_MAX = 12000
+
+
+def review_candidates(path: Path | str | None = None, *, env: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
+    """Candidate answers awaiting cloud review: question, wrong answer and candidate all present, not yet confirmed, not voided, matching current rules."""
+    from . import mbquality as MQ
+    return [v for v in MQ.views(path, env=env)
+            if v.get("signal") != SIGNAL_POSITIVE and v["question"] and v["wrong"] and v["right"]
+            and not (v["confirmed_by"] or v["voided"] or v["excluded"])
+            and MQ.classify(v)[0] == MQ.PENDING and max(map(len, (v["question"], v["wrong"], v["right"]))) <= CANDIDATE_FIELD_MAX
+            and not MQ.good_problem(v["right"], v.get("source", ""))]
+
+
 def select_audit_candidates(
     samples: Sequence[Mapping[str, Any]],
     audited_ids: set[str],
@@ -577,17 +741,25 @@ def run_blind_audit(
     run_agent_fn=None,
     now: float | None = None,
     env: Mapping[str, str] | None = None,
+    ner=None,
 ) -> dict[str, Any]:
-    """Weekly sample of 10-15 production Qwen4 answers blind-audited offline by a cloud high tier (permanently capped at high, via the pool REVIEW_CHAIN)."""
+    """Weekly sample (the local model first re-checks names before anything leaves; no check, no send): review candidates awaiting confirmation first, then blind-audit production Qwen4 positive samples with the remaining slots; cloud high tier (permanently capped at high, via the pool REVIEW_CHAIN)."""
     from .base import AgentTask
     from .runner import REVIEW_CHAIN, run_agent
 
     samples = load_samples(path, env=env)
     ap = audited_path(path, env=env)
     audited_ids = _load_audited(ap)
-    picked = select_audit_candidates(samples, audited_ids, count=count, days=days, now=now)
+    from . import mbquality as MQ
+    day = int((time.time() if now is None else now) // 86400)
+    pending = sorted((v for v in review_candidates(path, env=env) if v["id"] not in audited_ids),      # reorder daily: ⛔ old failures must not hog the slots
+                     key=lambda v: hashlib.sha256(f"{day}:{v['id']}".encode()).hexdigest())[:max(1, int(count))]
+    gone = {v["id"] for v in MQ.views(path, env=env, rows=samples) if v["audit_ok"] or MQ.classify(v)[0] == MQ.EXCLUDED}
+    picked = select_audit_candidates(samples, audited_ids | gone, count=count, days=days, now=now)
+    picked = pending + picked[:max(0, int(count) - len(pending))]
     report: dict[str, Any] = {
         "candidates": len(picked),
+        "reviewing": len(pending),
         "audited": 0,
         "flagged": 0,
         "ok": 0,
@@ -605,17 +777,43 @@ def run_blind_audit(
 
     for row in picked:
         sid = str(row.get("id") or "")
+        candidate = row.get("signal") != SIGNAL_POSITIVE
         # Redact again before sending to the cloud audit (zero secrets leave the host even for old samples)
-        traj = json.dumps(redact_value({
+        body = {
+            "原问题": row.get("question"), "被纠正的错答": row.get("wrong"), "候选正解": row.get("right"),     # Chinese by design: prompt field names
+            "用户纠正时说的": (row.get("meta") or {}).get("pushback"), "工具结果": row.get("tool_results"),
+        } if candidate else {
             "source": row.get("source"),
             "messages": row.get("messages"),
             "tools": row.get("tools"),
             "tool_results": row.get("tool_results"),
             "qwen_output": row.get("qwen_output"),
-        }), ensure_ascii=False)[:10000]
+        }
+        mask = new_mask(path=path, env=env).scan(*_strings(body))
+        traj = redact_text(json.dumps(redact_value(body, mask=mask), ensure_ascii=False), mask=mask)    # the whole string again: keys and numbers count too
+        if len(traj) > AUDIT_TRAJ_MAX:             # a truncated piece cannot be judged: do not send, do not resample; it stays "awaiting audit" and out of training
+            newly_audited.add(sid)
+            report["items"].append({"id": sid, "status": "too_long"})
+            continue
+        if leak_categories(traj):
+            report["failed"] += 1
+            report["items"].append({"id": sid, "status": "failed", "detail": "residue remains after masking, not sent to the cloud"})
+            continue
+        found = (ner or MQ.local_names)(traj)      # ⛔ third-party names the regex misses must not go to the cloud with it
+        if found is None:
+            report["failed"] += 1
+            report["items"].append({"id": sid, "status": "failed", "detail": "the local model could not re-check names, not sent to the cloud"})
+            continue
+        ignore = set(MK.load_names(names_path(path, env=env).with_name("names-ignore.json")))
+        extra = [n for n in found if n not in ignore and not MK.is_common(n)]
+        if extra:
+            MK.save_names(names_path(path, env=env), extra)
+            traj = MK.Mask(known=extra).scan(traj).apply(traj)
+            for n in sorted(extra, key=len, reverse=True):      # spellings the name list cannot recognize (very long school names etc.) are replaced directly
+                traj = traj.replace(n, "<PERSON>")
         task = AgentTask(
             name="mistakebook-audit",
-            prompt=AUDIT_PROMPT.format(trajectory=traj),
+            prompt=(CANDIDATE_PROMPT if candidate else AUDIT_PROMPT).format(trajectory=traj),
             expect="json",
             required_keys=("verdict",),
             tools="none",
@@ -630,15 +828,15 @@ def run_blind_audit(
         verdict = str((data or {}).get("verdict") or "").strip().lower()
         reason = str((data or {}).get("reason") or "").strip()
         better = str((data or {}).get("better_answer") or "").strip()
+        if candidate and res and res.ok and verdict == "unsure":      # cannot verify: neither confirm nor reject, no longer takes a slot
+            newly_audited.add(sid)
+            report["items"].append({"id": sid, "status": "unsure", "backend": res.backend})
+            continue
         if not res or not res.ok or verdict not in ("ok", "wrong"):
             report["failed"] += 1
             report["items"].append({"id": sid, "status": "failed", "detail": getattr(res, "summary", lambda: "failed")()})
             continue
-        newly_audited.add(sid)
-        report["audited"] += 1
-        if verdict == "wrong":
-            report["flagged"] += 1
-            safe_record(
+        if not candidate and verdict == "wrong" and safe_record(
                 signal=SIGNAL_BLIND_AUDIT,
                 source=str(row.get("source") or "blind_audit"),
                 messages=row.get("messages") or (),
@@ -651,11 +849,22 @@ def run_blind_audit(
                 path=path,
                 now=now,
                 env=env,
-            )
-            report["items"].append({"id": sid, "status": "wrong", "backend": res.backend, "reason": reason[:120]})
+        ) is None:                                    # the mistake record was not stored: ⛔ do not mark audited, redo next round
+            report["failed"] += 1
+            report["items"].append({"id": sid, "status": "failed", "detail": "judged wrong but could not be recorded"})
+            continue
+        newly_audited.add(sid)
+        report["audited"] += 1
+        if candidate:
+            MQ.add_event("confirm" if verdict == "ok" else "reject", [sid], path=path, env=env, now=now,
+                         **({"by": "cloud_review"} if verdict == "ok" else {"reason": reason[:200] or "review did not pass"}))
+        elif verdict == "ok":
+            MQ.add_event("audit_ok", [sid], path=path, env=env, now=now)
         else:
-            report["ok"] += 1
-            report["items"].append({"id": sid, "status": "ok", "backend": res.backend})
+            MQ.add_event("exclude", [sid], path=path, env=env, now=now, reason="judged wrong by sample audit")
+        report["flagged" if verdict == "wrong" else "ok"] += 1
+        report["items"].append({"id": sid, "status": verdict, "backend": res.backend,
+                                **({"reason": reason[:120]} if verdict == "wrong" else {})})
 
     if newly_audited:
         _save_audited(ap, audited_ids | newly_audited)

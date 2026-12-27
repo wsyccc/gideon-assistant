@@ -5,6 +5,8 @@
 - The only interpreter entry point is `bin/gideon-python`. Resolution order `GIDEON_PYTHON` -> `.venv/bin/python`; a wrong or missing version exits 3 with a fix; inside a git worktree (dispatch creates them outside the repo, `.git` is a file) without its own `.venv` it uses the main worktree's; ⛔ never falls back to PATH (non-interactive ssh on Rusty has 3.9 on PATH).
 - `bin/gideon`, `bin/gideon-dev`, `githooks/pre-push` and cron / launchd all go through it. Exception: remote `src/gideon/node/` scripts run on the target machine's own python3 (Synology 3.8).
 
+- Two separate dependency environments (not installed in the repo `.venv`): face (3.13, `docs/design/face-id.md`) and voice engine (also 3.15, on friday's external disk, `docs/design/voice-engine.md`). Each is for its own packages only, locked by tests.
+
 ## New machine / new clone
 
 ```bash

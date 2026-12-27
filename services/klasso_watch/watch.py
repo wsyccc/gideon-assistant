@@ -36,6 +36,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))          # cron launches by file path; add the repo root before importing packages
 sys.path.insert(0, str(ROOT / "src"))
 from gideon.proper_nouns import PROMPT_RULE, fix as fix_names
 from gideon.face import gallery as FG     # Family face recognition: match results -> hint / "recognized" line / correction records (stdlib only)
@@ -45,6 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 IT = importlib.import_module("imgtext")        # Image transcription + archiving originals to the NAS
 A = importlib.import_module("klasso_api")      # API response parsing / image fingerprints / PDF text extraction (pure functions)
+LK = importlib.import_module("klasso_links")   # Links in pushes are copied verbatim from the source text by code (pure functions)
 
 TZ = ZoneInfo("America/Vancouver")
 FRIDAY_SSH = "friday"
@@ -220,11 +223,17 @@ def feed_lines(it: dict) -> list[str]:
 
 def feed_snapshot(it: dict) -> dict:
     """What has already been pushed: body-line hashes + image asset ids (old posts' images were never in the push ledger; comparing only the ledger would treat them as new)."""
-    return {"l": feed_lines(it), "a": [a for a in (A.asset_id(u) for u in it.get("images", [])) if a]}
+    videos = [v["asset"] for v in it.get("videos", ())]
+    return {"l": feed_lines(it), "a": [a for a in (A.asset_id(u) for u in it.get("images", [])) if a],
+            **({"v": videos} if videos else {})}
 
 
 def _new_imgs(it: dict, snap: dict, img_assets) -> list[str]:
     return [u for u in it.get("images", []) if (a := A.asset_id(u)) and a not in snap.get("a", []) and a not in img_assets]
+
+
+def _new_videos(it: dict, snap: dict) -> list[dict]:
+    return [v for v in it.get("videos", ()) if v["asset"] not in snap.get("v", ())]
 
 
 def notif_target(notif: dict, feed_items: list[dict], fresh_keys: set[str], feed_snap: dict, img_assets,
@@ -252,7 +261,8 @@ def notif_target(notif: dict, feed_items: list[dict], fresh_keys: set[str], feed
                     {**notif, "text": f"{text}\n(Klasso 动态换过读取方式,追不出是哪条作品更新了,去 Klasso 看)", "images": []})
         if not cands:
             cands = [it for it in feed_items if it["key"] in feed_snap
-                     and (set(feed_lines(it)) - set(feed_snap[it["key"]].get("l", [])) or _new_imgs(it, feed_snap[it["key"]], img_assets))]
+                     and (set(feed_lines(it)) - set(feed_snap[it["key"]].get("l", [])) or _new_imgs(it, feed_snap[it["key"]], img_assets)
+                          or _new_videos(it, feed_snap[it["key"]]))]
     if not cands and not m and any(it["key"] in migrated for it in feed_items):
         return ("referenced post not found while migrated posts remain in the list; pushing raw with a note",
                 {**notif, "text": f"{text}\n(Klasso 动态换过读取方式,追不出是哪条作品更新了,去 Klasso 看)", "images": []})
@@ -285,12 +295,15 @@ def notif_target(notif: dict, feed_items: list[dict], fresh_keys: set[str], feed
         return UNREAD, comment_item(notif, actor, None, post)     # Post found but no new comment by this person: never invent, say it was not read
     # Freshly migrated (no snapshot): push the full text; on the web path commenter and comment are on separate lines, so filtering by commenter would leave only the name
     imgs = [] if actor else _new_imgs(post, snap, img_assets)
-    if not new_lines and not imgs:
+    videos = [] if actor else _new_videos(post, snap)
+    if not new_lines and not imgs and not videos:
         return f"referenced post {post.get('when', '')} already pushed, nothing new", None
     body = (f"{text}\n所指作品:{post.get('when', '')} 发的那条" + (f"(通知引号里的话:“{m.group(1)}”,⛔ 不一定是作品标题)" if m else "")
             + (("\n作品全文(Klasso 动态换了读取方式,分不出哪些是新的):\n" if unsnapped else "\n新增内容(只有这些是新的):\n")
-               + "\n".join(new_lines) if new_lines else f"\n新增 {len(imgs)} 张图"))
+               + "\n".join(new_lines) if new_lines else f"\n新增 {len(imgs)} 张图、{len(videos)} 条视频" if videos else f"\n新增 {len(imgs)} 张图"))
     out = {**notif, "text": body, "images": imgs, "target": post["key"]}
+    if videos:
+        out.update(videos=videos, video_has_text=bool(new_lines))
     if actor:                                          # Comment notification (migrated full text): attach the post's photos too
         out["ctx_images"] = list(post.get("images") or [])
     return "ok", out
@@ -682,16 +695,19 @@ def collect_feed_images(pg, *, sleep=time.sleep) -> list[dict]:
         r.pop("idx", None)
     return rows
 
-def fetch_feed_api(pg, *, log=tprint, now=time.time, pump: float = 3.0) -> list[dict] | None:
+def fetch_feed_api(pg, *, log=tprint, now=time.time, pump: float = 3.0, sample=None) -> list[dict] | None:
     """Read the feed via the site API (never innerText, never clicking carousels): with the page on the feed, intercept and parse `api/person/parent/feed`;
     the list holds only page 1 of multi-page posts -> for those within FEED_DETAIL_DAYS, navigate to `#/item/<id>` and intercept the page's own `api/item_v2` (all pages).
     Detail not read: keep page 1 and set `pages_missing` (noted in the push); the feed API itself not read -> None (the caller falls back to the web page)."""
     pg.net_pump(pump)
-    items = A.feed_from_bodies(pg.net_bodies(A.FEED_API_RE))
+    bodies = pg.net_bodies(A.FEED_API_RE)
+    if sample:
+        sample("feed", bodies)
+    items = A.feed_from_bodies(bodies)
     if items is None:
         log("feed API (api/person/parent/feed) not intercepted or shape changed; falling back to the web page")
         return None
-    todo = [it for it in items if it["pages_total"] > len(it["images"])
+    todo = [it for it in items if it["pages_total"] > it.get("pages_read", len(it["images"]))
             and (it.get("created") or 0) >= now() - FEED_DETAIL_DAYS * 86400][:FEED_DETAIL_MAX]
     for it in todo:
         iid = it["key"][len("item:"):]
@@ -699,7 +715,10 @@ def fetch_feed_api(pg, *, log=tprint, now=time.time, pump: float = 3.0) -> list[
         try:
             pg.navigate(A.ITEM_URL.format(iid), 1)
             pg.net_pump(pump)
-            for b in pg.net_bodies(A.ITEM_API_RE):
+            bodies = pg.net_bodies(A.ITEM_API_RE)
+            if sample:
+                sample("detail", bodies)
+            for b in bodies:
                 d = A.parse_item_json(b.get("body", ""))
                 if d and d["key"] == it["key"]:
                     got = d
@@ -707,11 +726,15 @@ def fetch_feed_api(pg, *, log=tprint, now=time.time, pump: float = 3.0) -> list[
             log(f"feed {iid[-8:]} detail not fetched: {type(e).__name__}: {e}"[:200])
         if got and len(got["images"]) > len(it["images"]):
             it["images"] = got["images"]
-        if it["pages_total"] > len(it["images"]):
-            log(f"feed {iid[-8:]} has {it['pages_total']} pages, only {len(it['images'])} read")
+        if got and (videos := got.get("videos")):
+            it.update(videos=list({v["asset"]: v for v in [*it.get("videos", ()), *videos]}.values()),
+                      video_has_text=got["video_has_text"], pages_read=got["pages_read"])
+        read = it.get("pages_read", len(it["images"]))
+        if it["pages_total"] > read:
+            log(f"feed {iid[-8:]} has {it['pages_total']} pages, only {read} read")
     for it in items:
         it["images_total"] = len(it["images"])
-        it["pages_missing"] = max(0, it["pages_total"] - len(it["images"]))
+        it["pages_missing"] = max(0, it["pages_total"] - it.get("pages_read", len(it["images"])))
     return items
 
 
@@ -737,7 +760,7 @@ def item_selector(snap: list[str], i: int) -> str:
     return f"[...{LIST_ITEM}].filter(e=>{last}(e)==={json.dumps(pv)})[{k}]"
 
 
-def fetch_real(known_convs: set[str], *, log=tprint) -> dict:
+def fetch_real(known_convs: set[str], *, log=tprint, sample=None) -> dict:
     """Return {"feed", "notifications", "convs": [{"sig","id","full","images"}], "conv_sigs", "feed_images"}.
     known_convs: known conversation signatures (only changed ones are opened; opening marks the conversation read in Klasso, so open as few as possible)."""
     import cdp
@@ -754,7 +777,7 @@ def fetch_real(known_convs: set[str], *, log=tprint) -> dict:
             href = pg.evaluate("location.href") or ""
             if "/family/feed" not in href:
                 raise FetchError(f"not on the feed page (href={href[:60]}); Klasso login may have expired", "login")
-            feed_api = fetch_feed_api(pg, log=log) if net_ok else None
+            feed_api = fetch_feed_api(pg, log=log, **({"sample": sample} if sample else {})) if net_ok else None
             feed, feed_images = "", []
             if feed_api is None:                           # Feed API not read: fall back to the web page (run() alerts the owner)
                 feed = pg.evaluate("document.body.innerText") or ""
@@ -773,25 +796,31 @@ def fetch_real(known_convs: set[str], *, log=tprint) -> dict:
             page: dict[str, int] = {}                        # conversation id -> max messages in one response (incl. retracted; conv_ok checks whether the page was full)
             idless: dict[str, int] = {}                      # conversation id -> non-retracted messages without an id (cannot be recorded or pushed: not a full read this round)
             net_stat = {"bodies": 0, "odd": 0}               # ss2_gql responses intercepted / ones that look like conversations but fail to parse (shape changed); logged when the API read fails
-            api_hits: dict[str, int] = {}                    # conversation id -> responses intercepted (after opening, wait for a fresh one; never reuse the panel's auto-open response)
+            api_sent: dict[str, list[float]] = {}            # conversation id -> send time of each intercepted response's request (after opening, only ones sent after the click count;
+                                                             # ⛔ never by count at body-fetch time: an old request sent before the click would pass as a new response)
+            api_unsent: dict[str, int] = {}                  # conversation id -> responses whose send time was not captured (only these fall back to counting)
 
             def harvest() -> None:
                 if not net_ok:
                     return
                 try:
                     bodies = pg.net_bodies(API_URL_RE, limit=200)      # Fetch all at once: the default 40-item limit would leave this conversation's response for a later call
+                    if sample:
+                        sample("message", bodies)
                     net_stat["bodies"] += len(bodies)
                     for b in bodies:
                         r = A.parse_conversation(b.get("body", ""))
                         if r:
-                            api_hits[r[0]] = api_hits.get(r[0], 0) + 1
+                            if isinstance(b.get("sent"), (int, float)):
+                                api_sent.setdefault(r[0], []).append(float(b["sent"]))
+                            else:
+                                api_unsent[r[0]] = api_unsent.get(r[0], 0) + 1
                             page[r[0]] = max(page.get(r[0], 0), A.edge_count(b.get("body", "")))
                             idless[r[0]] = max(idless.get(r[0], 0), A.idless_count(b.get("body", "")))
                         elif A.looks_like_conversation(b.get("body", "")):
                             net_stat["odd"] += 1
                     for cid_, ms in (A.parse_captured(bodies) or {}).items():
-                        have = {x["id"] for x in api_acc.get(cid_, [])}
-                        api_acc.setdefault(cid_, []).extend(x for x in ms if x["id"] not in have)
+                        A.merge_captured(api_acc.setdefault(cid_, []), ms)
                 except (RuntimeError, ValueError) as e:
                     log(f"API responses not fetched: {type(e).__name__}: {e}"[:200])
 
@@ -801,6 +830,12 @@ def fetch_real(known_convs: set[str], *, log=tprint) -> dict:
             auto_cid = ma.group(1) if ma else ""             # Conversation auto-opened by the panel: clicking it may hit the cache with no new request; only it may reuse the panel's response
             snap = [str(x) for x in json.loads(pg.evaluate(LIST_SIGS_JS) or "[]")]   # Read the whole list at once (never per index: the list reorders after opening one)
             n = len(snap)
+            # Which list items are the conversation the panel auto-opened (preview matches its newest message): used to tell whether the target is it when the URL did not change
+            auto_pane = (pg.evaluate(CONV_TEXT_JS) or "") if auto_cid else ""
+            auto_items = {k for k, x in enumerate(snap[:15]) if auto_cid and same_conv(list_preview(x), api_acc.get(auto_cid), auto_pane)}
+            if len(auto_items) > 1:                          # Several match (same broadcast line) = cannot tell: ⛔ use it to pass / block
+                log(f"the auto-opened conversation {auto_cid[:18]} matches {len(auto_items)} items in the list, cannot tell which one")
+                auto_items = set()
             sigs, convs, you_skipped, you_at = [], [], 0, 0.0
             opened: set[str] = set()                         # Conversation ids opened this round (list items are distinct conversations)
             unopened = 0                                     # Clicks that did not navigate (URL still on the previous conversation): treated as not opened
@@ -814,7 +849,9 @@ def fetch_real(known_convs: set[str], *, log=tprint) -> dict:
                     you_skipped += 1
                     you_at = time.time()                   # Moment of skipping (the list may be read a minute after round start): the blind round is recorded at this time
                     continue
-                hits0 = dict(api_hits)
+                pre = _href_cid(pg)                        # conversation the URL is on before the click
+                click_at = _page_now(pg)                   # page clock before the click: only requests sent later are caused by this click
+                unsent0 = dict(api_unsent)
                 try:                                       # Find the item by preview (never by index: the list reorders); after scrolling, wait until it is stably under the click point
                     pg.click(item_selector(snap, i), wait_hit=CLICK_HIT_WAIT)
                 except RuntimeError as e:                  # Cannot click (covered / not found): treat as not opened, keep the signature out of the ledger, retry next round
@@ -837,7 +874,8 @@ def fetch_real(known_convs: set[str], *, log=tprint) -> dict:
                     href = pg.evaluate("location.href") or ""
                     m = re.search(r"/c/(conv\.[\w-]+)", href)
                     full = pg.evaluate(CONV_TEXT_JS) or ""
-                    fresh = bool(m and api_hits.get(m.group(1), 0) > hits0.get(m.group(1), 0))   # A response for this conversation arrived after opening
+                    c_ = m.group(1) if m else ""            # a request for this conversation sent after the click got a response (no send time captured: fall back to counting)
+                    fresh = bool(c_ and (any(t >= click_at for t in api_sent.get(c_, ())) or api_unsent.get(c_, 0) > unsent0.get(c_, 0)))
                     if fresh if net_ok else conv_has_messages(full):
                         break
                 try:
@@ -848,6 +886,14 @@ def fetch_real(known_convs: set[str], *, log=tprint) -> dict:
                 if cid and cid in opened:                  # Seeing this conversation twice in one round = the click did not navigate (URL still on the previous one):
                     log(f"conversation #{i + 1} in the list: URL still on {cid[:18]} after opening; treated as not opened, retrying next round")   # never record the previous conversation's content under this signature
                     sigs.pop()                             # Signature not recorded -> clicked again next round
+                    unopened += 1
+                    continue
+                if cid and cid == pre and auto_items and i not in auto_items:
+                    # URL unchanged (still on the auto-opened conversation, not clicked this round: known signature / You:), yet the list shows it is another item: the click did not navigate,
+                    # ⛔ do not record its content under the target's new signature (the target's new messages would be skipped from then on). Cannot tell which item it is (attachment preview / not rendered): pass as before,
+                    # ⛔ not as unopened: if the target is that one it would fail every round and ok_ts would stick forever
+                    log(f"conversation #{i + 1} in the list: URL unchanged after opening (still on {cid[:18]}, which is list item {min(auto_items) + 1}); treating as not opened this round, retrying next round")
+                    sigs.pop()
                     unopened += 1
                     continue
                 opened.add(cid)
@@ -869,6 +915,41 @@ def fetch_real(known_convs: set[str], *, log=tprint) -> dict:
             truncated = n > 15                             # The list exceeds the per-round limit: later conversations were not checked (Gmail distrusts ok_ts; prefer duplicates over misses)
             return {"feed": feed, "feed_api": feed_api, "notifications": notif, "convs": convs, "conv_sigs": sigs, "feed_images": feed_images,
                     "conv_truncated": truncated, "you_skipped": you_skipped, "you_skipped_at": you_at, "conv_unopened": unopened}
+
+
+def _href_cid(pg) -> str:
+    m = re.search(r"/c/(conv\.[\w-]+)", pg.evaluate("location.href") or "")
+    return m.group(1) if m else ""
+
+
+def _page_now(pg) -> float:
+    """The page's clock (epoch seconds; same machine and clock as CDP request wallTime). Unreadable = 0 (all responses count as after the click: lenient fallback)."""
+    try:
+        v = pg.evaluate("Date.now()")
+    except (RuntimeError, ValueError):
+        return 0.0
+    return float(v) / 1000.0 if isinstance(v, (int, float)) and not isinstance(v, bool) else 0.0
+
+
+PANE_CORE = 12                       # same_conv falling back to right-pane text needs a preview at least this long (short lines collide with history)
+
+
+def _norm_pv(s: str) -> str:
+    return re.sub(r"\s+", " ", str(s or "")).strip().rstrip(".…").strip().lower()
+
+
+def same_conv(preview: str, msgs: list[dict] | None, pane: str) -> bool:
+    """The list item's latest-message preview matches this conversation's newest message → True (tells which list item the auto-opened conversation is).
+    Preview may carry a "Sender: " prefix and a trailing "…"; compare the first 30 chars. With API messages only the last one starting with it counts (⛔ whole-page substring: Thank you / broadcasts
+    collide with history); only without them fall back to right-pane text, which needs ≥ PANE_CORE chars. Too short / no preview = cannot tell (False)."""
+    pv = _norm_pv(preview)
+    head, sep, rest = pv.partition(": ")
+    cores = [c[:30] for c in ([pv] + ([rest] if sep and len(head) <= 40 else [])) if len(c) >= 4]
+    if msgs:
+        last = _norm_pv(msgs[-1].get("text", ""))
+        return bool(last) and any(last.startswith(c) for c in cores)
+    t = _norm_pv(pane)
+    return bool(t) and any(c in t for c in cores if len(c) >= PANE_CORE)
 
 
 def fetch_with_retry(known_convs: set[str], fetch=fetch_real, tries: int = 3, wait: float = 20.0, sleep=time.sleep) -> dict:
@@ -1032,14 +1113,15 @@ def faces_real(paths: list[Path]) -> list[dict] | None:
 def drop_known_cal(summary: dict, today: date, cal_lookup, *, deadline_is_day: bool = True) -> dict:
     """Drop clauses of the model's "add to calendar" suggestion that already exist on that day in the family calendar (no reminders for events already there);
     cal_lookup None / unreadable / unsure -> unchanged (prefer saying too much). exs-watch uses this too: its deadline is only a due date (forms / sign-up),
-    not the event day, so it passes deadline_is_day=False to avoid falling back on it (klasso's deadline means "due / event date")."""
+    not the event day, so it passes deadline_is_day=False to avoid falling back on it, or on the only date in the summary ("return the slip by December 2";
+    klasso's deadline means "due / event date")."""
     sugg = str(summary.get("calendar") or "").strip()
     if cal_lookup is None or not sugg:
         return summary
     try:
         kept = CS.drop_known(sugg, lookup=cal_lookup, today=today,
                              fallback_day=str(summary.get("deadline") or "") if deadline_is_day else "",
-                             context=str(summary.get("summary") or ""))
+                             context=str(summary.get("summary") or "") if deadline_is_day else "")   # EXS: the only date in the summary is usually the due date
     except Exception as e:                                  # noqa: BLE001 calendar lookup errors must not block the push; keep the suggestion
         tprint(f"family calendar lookup failed, keeping the calendar suggestion: {type(e).__name__}: {e}"[:160])
         return summary
@@ -1143,6 +1225,45 @@ def request_id_for(items: list[dict]) -> str:
 
 # ---------------------------------------------------------------- Push (Feishu text + images; falls back to plain-text Bark)
 
+def snip_pairs(it: dict) -> list[tuple[str, float | None]]:
+    """(text, send time) of each message in an item (API messages carry createDate each; other sources: the whole item as one, unknown time = None)."""
+    src = it["snip_texts"] if "snip_texts" in it else [it.get("text", "")]
+    ats = list(it.get("snip_at") or ())
+    return [(t, ats[i] if i < len(ats) else None) for i, t in enumerate(src) if str(t).strip()]
+
+
+def snip_texts(it: dict) -> list[str]:
+    """Text of each message in an item (API: each; other sources: the whole item): the processing record matches the same one across sources by its snippets."""
+    return [t for t, _ in snip_pairs(it)]
+
+
+def snip_ref(it: dict) -> str:
+    """Which conversation the snippets are recorded under (conv.xxx; Gmail checks by the conversation the notification mail links to, ⛔ never match the same line from another). Feed / other sources = ""."""
+    k = str(it.get("key") or "")
+    return k.split(":")[1] if k.startswith("conv:conv.") else ""
+
+
+def snip_covered(it: dict, lg_open, at: float | None = None) -> bool:
+    """Every text of this item (message / feed) was already pushed by Gmail as fallback from the Klasso notification mail (the mail body in the processing record covers the snippets) → True.
+    Notifications (pointers) / re-sent attachment items / items with images (mail has none, the fallback pushed text only) are not compared; snippets too short to identify = not covered (rather push more)."""
+    if it.get("kind") == "通知" or it.get("att_catch") or it.get("images") or it.get("snip_preview"):
+        return False
+    pairs = snip_pairs(it)
+    with lg_open() as lg:                                  # Only same-conversation Gmail fallbacks from the last 36 hours (⛔ same template from another class / an earlier identical reminder);
+        return lg.covered([t for t, _ in pairs], by="gmail-fallback", ref=snip_ref(it), at=at,   # the fallback mail time must match this one's send time
+                          msg_at=[a for _, a in pairs])      # (the same line resent next day ⛔ be cancelled by the previous day's fallback)
+
+
+def exs_covered(it: dict, lg_open, at: float | None = None) -> bool:
+    """Every text of this item is wholly identical to an EXS announcement exs-watch already pushed (school notice pasted verbatim into Klasso) → True.
+    Notifications (pointers) / re-sent attachment items / items with images / preview-only are not compared; too short (< SAME_MIN) to identify = not covered (rather push more)."""
+    if it.get("kind") == "通知" or it.get("att_catch") or it.get("images") or it.get("snip_preview"):
+        return False
+    texts = snip_texts(it)
+    with lg_open() as lg:
+        return bool(texts) and all(lg.same_hit(t, by="exs", at=at) for t in texts)
+
+
 def feishu_push(title: str, body: str, rid: str, images=(), *, real: bool = False, to: str = "", push=None, category: str = "klasso",
                 evidence: str = "", klasso: dict | None = None) -> str:
     """images = [(Path, caption)]. Returns succeeded / failed / unknown.
@@ -1155,7 +1276,98 @@ def feishu_push(title: str, body: str, rid: str, images=(), *, real: bool = Fals
                 **({"evidence": evidence} if evidence else {}), **({"klasso": klasso} if klasso else {}))
 
 
+# ---------------------------------------------------------------- Unified entry for family messages (docs/design/msg-entry.md)
+
+CONVO_TRIES = 3                     # The conversation-calendar branch unfinished this many times in a row: stop waiting for it, push the digest anyway (the conversation goes to convo-cal's scheduled round)
+CONVO_TRIES_CAP = 200
+
+
+def entry_keys(unit: list[dict]) -> tuple[list[str], list[str]]:
+    """Push unit → processing-record keys (all keys of this thing, keys whose status is recorded this time). API conversation messages: conversation + each new message id (convo-cal's
+    scheduled round matches by the same `klasso.msg:<id>`, so whichever speaks first the other knows); others (feed / notification / web-fallback conversation) use this monitor's item key."""
+    cid = branch_conv(unit)                            # Only a single branch-carrying conversation gets the conversation key (same thing as convo-cal); ⛔ not attachment re-sends / web fallback / merged
+    keys = [f"klasso.conv:{cid}"] if cid else []       # empty-message units (may span conversations): it would merge several conversations and take over others' stored branch results
+    msg: list[str] = []
+    for it in unit:
+        msg += [f"klasso.msg:{i}" for i in it.get("msg_ids") or () if i] or [f"klasso.item:{it.get('key') or ''}"]
+    return keys + msg, msg
+
+
+def branch_conv(unit: list[dict]) -> str:
+    """Whether this push unit carries a conversation-calendar branch: a single conversation with API-read new messages (with ids) → conversation id; attachment re-send / others → ""."""
+    it = unit[0]
+    k = str(it.get("key") or "")
+    if len(unit) == 1 and it.get("kind") == "消息" and it.get("msg_ids") and not it.get("att_catch") and k.startswith("conv:conv."):
+        return k.split(":")[1]
+    return ""
+
+
+def entry_stable(unit: list[dict]) -> bool:
+    """Whether the unit's keys are a stable identity (API message ids / API feed id): only then may the entry graph judge dup; web-fallback notification / feed keys carry relative days / ordinals
+    and may collide with different new content days later — they go as scheduled rounds do (always), deduped as before by seen.json only (⛔ swallow something new via the 60-day ledger)."""
+    return all(it.get("msg_ids") or str(it.get("key") or "").startswith("item:") for it in unit)
+
+
+def drop_handled(summary: dict, days) -> dict:
+    """Days convo-cal already handled: drop the schedule entries for them in "todo", and an "add to calendar" suggestion that only talks about those days' schedule (say a thing once; the calendar part says
+    what changed); keep other activities that day (parent meeting / show…, no schedule words), forms to hand in and things to bring."""
+    from gideon.msgentry import flow as MF
+    s = MF.drop_todo_days(summary, days)
+    sugg = str(s.get("calendar") or "")
+    return {**s, "calendar": ""} if sugg and MF.sched_on_days(sugg, days) else s
+
+
+def mark_quiet(lg_open, ids) -> None:
+    """Conversation messages this monitor handled without pushing through the entry graph (first run / old-path record only, same body pushed elsewhere, covered by Gmail fallback, images all pushed…) → mark seen in the processing record:
+    convo-cal's scheduled round then stops waiting for them (⛔ waste KLASSO_WAIT_MIN before changing the calendar). Existing statuses are left alone; a busy ledger only logs (the round waits a bit longer at most)."""
+    from gideon.msgentry import ledger as L
+    ids = list(dict.fromkeys(str(i) for i in ids if i))
+    if not ids:
+        return
+    try:
+        with lg_open() as lg:
+            for i in ids:
+                if not lg.status(f"klasso.msg:{i}"):
+                    lg.mark(f"klasso.msg:{i}", "seen", by="klasso-watch")
+    except L.LedgerBusy as e:
+        tprint(f"processing record busy, {len(ids)} unpushed conversation messages not marked seen: {e}")
+
+
+def entry_push(unit: list[dict], title: str, body: str, rid: str, send, *, ledger, convo_branch=None, tries: dict | None = None,
+               base_render=None) -> tuple[str, dict]:
+    """One push unit through the entry graph (gideon.msgentry.flow): this monitor's digest + the conversation's calendar branch (changed / to ask / still waiting) merged into one push.
+    send(title, body) → succeeded / unknown / failed. → (status, the pushed {title, body}):
+    succeeded / unknown / failed as usual; retry = the calendar branch is unfinished (the whole item comes again next round; after CONVO_TRIES in a row the digest is pushed anyway);
+    entry graph says dup (pushed last round, crashed before recording this monitor's state) → succeeded, ⛔ no re-push."""
+    from gideon.msgentry import flow as MF
+    keys, msg_keys = entry_keys(unit)
+    cid = branch_conv(unit) if convo_branch is not None else ""
+    tries = {} if tries is None else tries
+    use = bool(cid) and int(tries.get(rid) or 0) < CONVO_TRIES
+    if cid and not use:
+        tprint(f"calendar branch unfinished {CONVO_TRIES} times, pushing the digest anyway (conversation goes to convo-cal's scheduled round)")
+    box = {"st": ""}
+
+    def push_one(t: str, b: str) -> bool:
+        box["st"] = send(t, b)
+        return box["st"] in ("succeeded", "unknown")
+    out = MF.run({"source": "klasso-watch", "keys": keys, "msg_keys": msg_keys, "rid": rid, **({} if entry_stable(unit) else {"always": True})},
+                 base={"title": title, "text": body},
+                 convo_fn=(lambda item: convo_branch(cid)) if use else None, base_render=base_render, push=push_one, ledger=ledger)
+    r, msg = out.get("result"), out.get("msg") or {}
+    if r == "retry":
+        tries[rid] = int(tries.get(rid) or 0) + 1
+        tprint(f"calendar branch unfinished (attempt {tries[rid]}), retrying next round")
+        return "retry", {}
+    tries.pop(rid, None)
+    if r == "dup":
+        tprint(f"entry graph: already pushed last round (crashed before recording monitor state), not re-pushing -- {msg.get('title') or title}")
+        return "succeeded", {"title": msg.get("title") or title, "body": body}
+    return (box["st"] or ("unknown" if r == "pushed" else "failed")), msg
+
+
 # ---------------------------------------------------------------- Main flow
+
 
 def _cache(items: list[dict], today: date) -> None:
     from gideon.connectors import school_cache
@@ -1173,682 +1385,35 @@ def family_cal_real(raw: str, mtext: str, today: date, *, real: bool) -> tuple[s
     return FD.lines(FD.apply(raw, today, model_text=mtext, real=real))
 
 
+class _Here:
+    """Attribute view of this module (tests load it by file path, not in sys.modules): graph modules take helpers through it, so monkeypatching W.xxx still applies."""
+
+    def __getattr__(self, name: str):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
 def run(*, fetch, summarize, push, state_path: Path, today: date, sleep=time.sleep, download=download_attachments, alert_push=None, now=None, transcribe=None, archive=None,
-        faces=None, family_cal=None, convo_spool=None, pin_reply: bool = False, cal_lookup=None) -> int:
-    """fetch(known_convs)->dict; summarize(items,today,images[,face_hint=])->dict|None; push(title,body,rid,images=()[,evidence=])->status;
+        faces=None, family_cal=None, convo_spool=None, pin_reply: bool = False, cal_lookup=None, ledger=None, convo_branch=None,
+        video_delivery=None, video_archive=None) -> int:
+    """One round = one LangGraph graph (`klasso_flow.KlassoFlow`; manual: docs/design/klasso-watch-flow.md).
+    fetch(known_convs)->dict; summarize(items,today,images[,face_hint=])->dict|None; push(title,body,rid,images=()[,evidence=])->status;
     faces(paths)->[faces]|None (family face recognition; None = no matching);
     download(urls,dir)->[Path] or ([Path],[(name, PDF text)]); now()->datetime; alert_push(title,body,rid)->status (ops alerts to the owner only; defaults to push);
     family_cal(source, model text, today)->(calendar-added lines, unwritten lines) (auto-writes school family days; None = do not write);
     convo_spool(conversation id, all messages) (each round the API-read thread goes to convo-cal for schedule-change detection; None = skip; never raises);
-    cal_lookup(day)->that day's family calendar | None (checked before "add to calendar"; existing events are not suggested; None = do not check). Returns the exit code."""
-    state = load_state(state_path)
-    seen = list(state.get("seen", []))
-    conv_sigs = set(state.get("conv_sigs", []))
-    first = "seen" not in state
-    content_seen = list(state.get("content_seen", []))     # Hashes of pushed message bodies (a notice sent to several conversations is pushed once)
-    fails = int(state.get("fails", 0))
-    alerted = dict(state.get("alerted", {}))
-    shell_counts = {k: int(v) for k, v in state.get("shell_counts", {}).items()}   # conversation -> consecutive shell-only rounds
-    api_convs = set(state.get("api_convs", []))                    # Conversations already read via the API (the first read only catches up recent messages with new attachments)
-    unpushed = list(state.get("unpushed", []))                     # Message identities blocked by self-check / not pushed as such / silently recorded (for Gmail reconciliation)
-    img_seen = [r for r in state.get("img_seen", []) if isinstance(r, dict)]   # Image content fingerprint ledger {sha, ph}: pushed images are not resent
-    img_assets = list(state.get("img_assets", []))                 # Pushed asset ids (path part of the signed URL)
-    api_alerted = bool(state.get("api_alerted", False))
-    api_fail_rounds = int(state.get("api_fail_rounds", 0))             # Consecutive rounds where some conversation was not read via the API (one glitch does not alert)
-    feed_snap = {k: v for k, v in state.get("feed_snap", {}).items() if isinstance(v, dict)}    # feed key -> body-line hashes already pushed (notifications compare against it)
-    notif_wait = {k: float(v) for k, v in (state.get("notif_wait") or {}).items() if isinstance(v, (int, float))}   # Comment-not-read notification -> first seen time
-    day = today.isoformat()
-    from datetime import datetime as _dt, timezone as _tz
-    t_now = (now or (lambda: _dt.now(_tz.utc)))()
-    unpushed_since = float(state.get("unpushed_since") or t_now.timestamp())   # Since when this ledger is kept: earlier sent: keys cannot tell pushed from not pushed
-    # Rounds with an unopened You: conversation (for Gmail reconciliation): [skip time, start of the latest full non-blind round before it (0 = unknown)]
-    blind_ts = [[float(b), 0.0] if isinstance(b, (int, float)) else [float(b[0]), float(b[1])] for b in state.get("blind_ts", [])
-                if isinstance(b, (int, float)) or (isinstance(b, list) and len(b) == 2 and all(isinstance(x, (int, float)) for x in b))]
-    clean_ts = float(state.get("clean_ts") or 0)                    # Start time of the latest round that pushed everything without skipping a You: conversation
-    # conversation -> start of the latest round in which the API read it fully and all its new messages were handled (per-conversation Gmail reconciliation:
-    # when other conversations fail to open / a backlog stalls the global ok_ts, this one still counts as evidence, so Gmail does not re-push what klasso-watch pushed)
-    # value = {"t": round start, "old": createDate of the earliest message on that page, "n": messages on the page, "sig": list signature} (later rounds with the same signature refresh t)
-    conv_ok = {str(k): dict(v) for k, v in (state.get("conv_ok") or {}).items()
-               if isinstance(v, dict) and all(isinstance(v.get(x), (int, float)) for x in ("t", "old", "n"))}
-    # Progress of the stalled-ok_ts alert (one alert per stall): {since: stall start, n: attempt, st: sending / done / failed, title, body, rid}
-    ok_stale = dict(state.get("ok_stale") or {}) if isinstance(state.get("ok_stale"), dict) else {}
-    ok_wait_since = float(state.get("ok_wait_since") or 0)         # With no ok_ts ever: the first round that did not advance (stall start)
-    if "blind_ts" not in state:                                     # No ledger before the upgrade: earlier blind rounds are unknown -> start the ledger now
-        unpushed_since = max(unpushed_since, t_now.timestamp())
-    # Alert titles / bodies below go to the owner's phone (Chinese by design).
-
-    def alert(kind: str, title: str, body: str) -> None:
-        if alerted.get(kind) == day:
-            return
-        st = (alert_push or push)(title, body, f"klasso-alert-{kind}-{day}")
-        tprint(f"alert push: {st} -- {title}")
-        if st in ("succeeded", "unknown"):
-            alerted[kind] = day
-
-    try:
-        data = fetch_with_retry(conv_sigs, fetch=fetch, sleep=sleep)
-    except FetchError as e:
-        fails += 1
-        tprint(f"Klasso fetch failed ({fails} rounds in a row): {e}")
-        if e.kind == "login":
-            if fails >= FAIL_ALERT_AFTER:
-                alert("login", "Klasso 登录失效", "friday 上 Gideon 专用窗口需要重新登录 Klasso(Google 登录)。" + str(e)[:80])
-        elif fails >= FAIL_ALERT_AFTER:
-            alert("fetch", "Klasso 监看连续抓不到", f"已连续 {fails} 轮抓取失败:{str(e)[:120]}")
-        save_state(state_path, {**state, "fails": fails, "alerted": alerted})
-        return 1
-
-    ledger = state_path.parent / OPS_LEDGER
-
-    def api_alert(title: str, body: str, rid: str) -> str:
-        """API ops alerts (feed / conversation API unreadable): owner only; one per kind per day (shared with school.klasso_search)."""
-        st = ops_alert_once("klasso-api", day, lambda: (alert_push or push)(title, body, rid), ledger=ledger)
-        tprint(f"alert push: {st} -- {title}")
-        return st
-
-    feed_api_alerted = bool(state.get("feed_api_alerted", False))
-    feed_api_fails = int(state.get("feed_api_fails", 0))   # Consecutive rounds the feed API was not read (one glitch does not alert)
-    feed_when = {k: v for k, v in state.get("feed_when", {}).items() if isinstance(v, str)}     # API feed key -> timestamp (to match the same post across read paths)
-    feed_path = "api" if data.get("feed_api") is not None else "page"
-    if feed_path == "api":                                 # Feed via the site API: key = item:<site id>, images from all pages
-        feed_items = [dict(it) for it in data["feed_api"]]
-        for it in feed_items:
-            feed_when.pop(it["key"], None)
-            feed_when[it["key"]] = it.get("when", "")
-        feed_api_alerted, feed_api_fails = False, 0
-    else:
-        feed_items = parse_feed(data.get("feed", ""))
-        attach_feed_images(feed_items, data.get("feed_images", []))
-        if "feed_api" in data:                             # fetch reported the API was not read (None); no key = this fetcher does not use the API
-            feed_api_fails += 1
-            if first or feed_api_alerted:
-                pass
-            elif feed_api_fails < API_FAIL_ALERT_AFTER:
-                tprint(f"feed API not read this round ({feed_api_fails} in a row); fell back to the web page; alerting only after {API_FAIL_ALERT_AFTER} rounds")
-            else:
-                st = api_alert("Klasso 动态接口读不到,已退回读网页",
-                               f"动态接口(api/person/parent/feed)已连续 {feed_api_fails} 轮没截到或形状变了,已退回读网页(多页帖可能只拿到第 1 张图)。"
-                               "触发:klasso-watch 定时轮。请开发看一眼接口解析。", f"klasso-alert-feedapi-{day}-r{feed_api_fails}")   # one request_id per attempt so a failed push really retries next round (one per day is enforced by the ledger)
-                feed_api_alerted = st in ("succeeded", "unknown", "merged")
-    prev_path = state.get("feed_path", "page")           # No key = always read the web page before
-    switch = dict(state.get("feed_switch") or {})         # Latest read-path switch {ts, to}
-    if first:
-        switch = {}
-    elif feed_path != prev_path:
-        switch = {"ts": t_now.timestamp(), "to": feed_path}
-    # Posts recorded during a path switch -> record time (no expiry, capped by FEED_SNAP_CAP): notifications tracing to them push full text (the snapshot may include unnotified comments), never silent;
-    # within MIGRATE_GRACE (migrating) even untitled 'updated' notifications are not claimed yet
-    fm = state.get("feed_migrated") or {}
-    migrated: dict[str, float] = {k: float(v) for k, v in (fm.items() if isinstance(fm, dict) else ())
-                                  if isinstance(k, str) and isinstance(v, (int, float))}
-    if switch.get("to") == feed_path:
-        # Path switch (web key "feed:<time>#n" <-> API key "item:<id>"): posts that existed before the switch (created <= switch time) and match a post pushed on the other path by timestamp are recorded, not pushed;
-        # unmatched posts older than CATCHUP_DAYS before the switch are recorded too (never re-push old posts as new). Within one minute, match by count (pushed on the other path - already matched here);
-        # extras are pushed (a new post in the same minute is not swallowed); posts appearing after the switch are never matched by time. The window spans rounds: posts missing from a partial list are matched later by the same rule.
-        seen_set0 = set(seen)                              # Only items really pushed / handled (in seen); fetched but unpushed ones do not count
-        page_seen = [k[len("feed:"):].rpartition("#")[0] for k in seen if k.startswith("feed:")]
-        api_seen = [v for k, v in feed_when.items() if k in seen_set0]
-        other, same = (page_seen, api_seen) if feed_path == "api" else (api_seen, page_seen)
-        budget = collections.Counter(other)
-        budget.subtract(collections.Counter(same))
-        sw_ts = float(switch["ts"])
-        for it in feed_items:
-            if it["key"] in seen_set0:
-                continue
-            created = it.get("created") or _when_epoch(it.get("when", "")) or t_now.timestamp()     # The web path has no created: compute from the timestamp text (minute precision, <= real post time)
-            if created > sw_ts:                            # No margin: posts after the switch are never matched by time, even within the same minute (same-minute old posts rely on counts)
-                continue
-            if it.get("created") is None and created > sw_ts - 60:     # The web path has minute precision: the switch minute is ambiguous, prefer re-pushing over missing
-                continue
-            w = it.get("when", "")
-            matched = budget[w] > 0
-            if matched or created < sw_ts - CATCHUP_DAYS * 86400:
-                if matched:
-                    budget[w] -= 1
-                seen.append(it["key"])
-                migrated[it["key"]] = t_now.timestamp()
-                tprint(f"feed {w} path switch (->{feed_path}): " + ("timestamp matches a post pushed on the other path" if matched else "old post") + "; recorded, not pushed")
-    items = feed_items + parse_notifications(data["notifications"])
-    items += [{**conv_item(c["sig"], c["id"], c["full"], c.get("images"), c.get("api"), c.get("api_note", "")), "api_page": int(c.get("api_page") or 0),
-               "api_idless": int(c.get("api_idless") or 0)} for c in data["convs"]]
-    new_sigs = set(data.get("conv_sigs", []))
-    if data.get("you_skipped"):                                     # The preview becomes You: after a parent reply: not opened this round; adjacent new teacher messages may be missed
-        blind_ts.append([max(t_now.timestamp(), float(data.get("you_skipped_at") or 0)), clean_ts])   # Use the actual skip time, not the round start (a minute earlier would fall outside the ambiguity window)
-        tprint(f"{data['you_skipped']} conversation(s) have our own message as latest preview; not opened, recorded in blind_ts (Gmail ignores this round as evidence)")
-    # Conversations are deduped per content block: a drifting list signature ("5:00 PM" -> "Sat") or lazy-loaded image counts are not new;
-    # only unseen blocks go to the model; old blocks are not re-read or re-pushed, and images follow new blocks only
-    msg_seen = list(state.get("msg_seen", []))
-    msg_baseline = "msg_seen" not in state
-    msg_set = set(msg_seen)
-    msg_pending: dict[str, list[str]] = {}
-    shell_sigs: set[str] = set()
-    reread_sigs: set[str] = set()                  # Conversations not read via the API this round (web fallback): signature not recorded, reopened next round so the API can read them (dated identity / missed attachments)
-    reread_prev = set(state.get("reread_sigs", []))  # Signatures already reopened last round: record them if still unread (reopening every round would stall the global ok_ts)
-    kept = []
-    api_ok = api_fail = 0
-    api_read: dict[str, dict] = {}                 # Conversations fully read via the API this round -> conv_ok candidate (without t)
-    for it in items:
-        if it["kind"] != "消息":
-            kept.append(it)
-            continue
-        cid = it["key"].split(":")[1]
-        if it.get("api") is not None:            # Read via the API: the message id is the identity; attachments come from that message only
-            api_ok += 1
-            shell_counts.pop(cid, None)                    # An API read = no longer "shell only" (otherwise sporadic glitches days apart would reach SHELL_ALERT_AFTER)
-            msgs, known_conv, new, catch = it["api"], cid in api_convs, [], []
-            dated = api_dated_keys(cid, msgs)
-            if convo_spool is not None:                    # The whole thread goes to convo-cal every round (unchanged content is not rewritten; failed delivery retries next round); never raises
-                convo_spool(cid, msgs)
-            for m in msgs:
-                mid = f"api:{m['id']}"
-                dk = dated.get(m["id"], "")
-                if mid in msg_set:
-                    if m.get("preview_only") and (k := sent_key(cid, m)) not in unpushed:   # Preview messages recorded by id before the upgrade: add to unpushed (not full-text evidence)
-                        unpushed.append(k)
-                    if dk and dk not in msg_set and sent_key(cid, m) not in unpushed:   # Recorded by id before the upgrade: also record the dated identity so the web fallback does not push it later
-                        # (never for preview-only / uncertain (in unpushed) ones: the full text was never pushed, so the web fallback must push it)
-                        msg_seen.append(dk)
-                        msg_set.add(dk)
-                    continue
-                sk = sent_key(cid, m)
-                fresh_atts = [a for a in m["attachments"] if a["asset"] not in img_assets]
-                web_pushed = bool(dk and dk in msg_set) and sk not in msg_set   # Only dated identities count (block-hash / old-scheme matches would re-push old-path messages on the first API round)
-                if web_pushed and fresh_atts and A.age_days(m, t_now) <= CATCHUP_DAYS:
-                    catch.append(m)                        # The web fallback pushed text only: attachments (PDF / images) were missed -> catch-up item (pushed only if there are truly unpushed attachments)
-                    continue
-                if sk in msg_set or old_path_seen(cid, m, msg_set, dk):   # Dedupe baseline across schemes: pushed by the old path / web fallback / another scheme -> record, do not push
-                    msg_seen.extend([mid, sk])
-                    msg_set.update((mid, sk))
-                    unpushed.append(sk)                    # Recorded by the old scheme != certainly pushed (may be the first-round baseline): Gmail does not treat it as handled
-                    tprint(f"conversation {cid[:18]} message {m['id'][-8:]} already pushed by the old scheme; API path records it without pushing")
-                    continue
-                if first or (not known_conv and not (fresh_atts and A.age_days(m, t_now) <= CATCHUP_DAYS)):
-                    msg_seen.append(mid)               # Old messages on the first / pre-API read: silently mark seen
-                    msg_set.add(mid)
-                    if dk:                             # Record the dated identity too, so a later fallback to the web does not push it as new
-                        msg_seen.append(dk)
-                        msg_set.add(dk)
-                    unpushed.append(sent_key(cid, m))      # Identity goes into unpushed: Gmail's ambiguity check sees it and does not treat it as evidence
-                    img_assets.extend(x["asset"] for x in m["attachments"] if x["asset"] not in img_assets)   # Record old messages' attachment assets too, so a later mis-attribution never pushes them as new
-                    continue
-                new.append(m)
-            api_convs.add(cid)
-            # New message with only a preview (no full text): the push is incomplete -> unpushed, Gmail does not treat it as full-email evidence
-            unpushed.extend(k for k in (sent_key(cid, m) for m in new if m.get("preview_only")) if k not in unpushed)
-            ts = [_iso(m.get("created", "")) for m in msgs]
-            old = min(ts) if ts and all(ts) else t_now.timestamp()   # No messages / unreadable times: treat the page as starting now (never as covering long ago)
-            n_page = max(len(msgs), it.get("api_page") or 0) if ts and all(ts) else API_PAGE_MSGS   # Count includes retracted ones; unreadable times count as a full page (no whole-conversation shortcut)
-            if it.get("api_idless"):                       # Messages without an id (lost, not pushed, not recorded): the email may be one of them -> not a full read this round,
-                shell_sigs.add(it.get("sig", ""))          # the signature is not recorded (reread next round) and the global ok_ts does not advance (same as shells)
-                tprint(f"conversation {cid[:18]}: API has {it['api_idless']} message(s) without an id; not a full read (signature not recorded, ok_ts not advanced)")
-            else:
-                api_read[cid] = {"old": old, "n": n_page, "sig": it.get("sig", "")}
-            if first:
-                it["text"], it["images"] = "\n\n".join(A.message_text(m) for m in msgs)[-8000:], []
-                kept.append(it)
-                continue
-            if catch:                                      # Text pushed by the web fallback but attachments missed: separate "catch up missed attachments" item (skipped if all are pushed / known fingerprints)
-                ck = f"conv:{cid}:api-catch:{_h('|'.join(m['id'] for m in catch))}"
-                kept.append({**it, "key": ck, "text": "\n\n".join(A.message_text(m) for m in catch), "catchup": True, "att_catch": True, "reply_to": {},
-                             "images": list(dict.fromkeys(a["url"] for m in catch for a in m["attachments"] if a["asset"] not in img_assets))})
-                msg_pending[ck] = [f"api:{m['id']}" for m in catch] + [sent_key(cid, m) for m in catch]
-                tprint(f"conversation {cid[:18]}: {len(catch)} message(s) pushed as text by the web fallback without attachments; catching up attachments")
-            if not new:
-                if not catch:
-                    tprint(f"conversation {cid[:18]}: no new messages in the API (by message id); not pushing")
-                continue
-            it["text"] = "\n\n".join(A.message_text(m) for m in new)
-            it["images"] = list(dict.fromkeys(a["url"] for m in new for a in m["attachments"] if a["asset"] not in img_assets))
-            it["catchup"] = not known_conv                 # Recent image messages on the first API read: catch up missed attachments
-            it["reply_to"] = {k: v for k, v in (("teacher", new[-1].get("sender")), ("teacher_id", new[-1].get("sender_id"))) if v}
-            it["key"] = f"conv:{cid}:api:{_h('|'.join(m['id'] for m in new))}"
-            msg_pending[it["key"]] = ([f"api:{m['id']}" for m in new] + [sent_key(cid, m) for m in new] + [f"{cid}:{k}" for m in new for k, _ in conv_blocks(m["text"])]
-                                      + [dated[m["id"]] for m in new if m["id"] in dated])
-            kept.append(it)
-            continue
-        api_fail += 1
-        if it.get("sig", "") not in reread_prev:
-            reread_sigs.add(it.get("sig", ""))
-        tprint(f"conversation {cid[:18]}: API not read" + (f" ({it['api_note']})" if it.get("api_note") else "") + "; falling back to web scraping")
-        dts = web_dated_keys(cid, it["text"], t_now.astimezone(TZ))      # Aligned 1:1 with segs
-        clean, segs, n_shell = strip_shell(it["text"])
-        if not segs:
-            # Content missing -> no push, not marked read, not marked seen, refetched next round: only a title bar / "Announcement" shell, or the web fallback found no message at all
-            # (no "sender |time" header, e.g. the right pane had not loaded and only "Messages" was captured, which once pushed "no body" to the family).
-            # Without headers we cannot tell who sent what when, nor attribute images (block_images does not send either): skip this round; alert the owner after SHELL_ALERT_AFTER rounds;
-            # real new messages are still covered by Gmail's Klasso notification-email fallback (this round is api_fail -> ok_ts does not advance, Gmail distrusts it).
-            shell_counts[cid] = shell_counts.get(cid, 0) + 1
-            shell_sigs.add(it.get("sig", ""))
-            what = "only a title bar / shell" if n_shell else "no message with a 'sender |time' header; the right pane probably did not load"
-            tprint(f"conversation {cid[:18]}: content missing ({what}, {shell_counts[cid]} rounds in a row); not pushing, not marking read, refetching next round")
-            if shell_counts[cid] >= SHELL_ALERT_AFTER:
-                alert(f"shell-{cid}", "Klasso 会话抓不到正文", f"会话 {cid[:24]} 连续 {shell_counts[cid]} 轮只抓到标题栏没有正文(没推给家人),可能需要在 Klasso 里点开看。")
-            if first:
-                it["text"] = ""
-                kept.append(it)
-            continue
-        shell_counts.pop(cid, None)
-        it["text"] = clean if n_shell else drop_preamble(it["text"])    # The pane title / conversation name before the first header is not content (it would push "no body" as a new block)
-        idents = [f"{cid}:id:{g['ident']}" for g in segs]
-        ignore_h: set[str] = set()
-        # Stable identity: messages already pushed (conversation + sender + time, or a dated identity pushed / recorded via the API) are not pushed again when refetched (different load state / scheme); edited ones pass
-        done = [not g["edited"] and (i in msg_set or bool(dk and dk in msg_set)) for g, i, dk in zip(segs, idents, dts)]
-        if any(done):
-            done_ids = {i for i, dn in zip(idents, done) if dn}
-            idents = [i for i in idents if i not in done_ids]
-            done_h = {_bh(k) for g, dn in zip(segs, done) if dn for k, _ in conv_blocks(g["body"])}
-            live_h = {_bh(k) for g, dn in zip(segs, done) if not dn for k, _ in conv_blocks(g["body"])}
-            ignore_h = done_h - live_h
-        blocks = [(f"{cid}:{k}", b) for k, b in conv_blocks(it["text"])] if it["text"].strip() else []
-        newb = [(k, b) for k, b in blocks if k not in msg_set and _bh(k) not in ignore_h]
-        # Dated identities are recorded with this push (matched after the API recovers, not pushed again); only for segments whose body blocks are all in "pushed now + seen before"
-        # (never for a message dropped for being shorter than MIN_BLOCK and never actually pushed: after recovery it would be skipped as pushed)
-        covered = {_bh(k) for k, _ in newb} | {_bh(k) for k, _ in blocks if k in msg_set}
-        covered_texts = [re.sub(r"\s+", " ", b) for k, b in blocks if _bh(k) in covered]
-        # Messages with a text paragraph shorter than MIN_BLOCK ("No nap", a short sign-off) are not recorded either: conv_blocks dropped it, so it was never pushed (after recovery, block hashes mismatch -> push)
-        idents += [dk for g, dk, dn in zip(segs, dts, done)
-                   if dk and not dn and (hs := {_bh(k) for k, _ in conv_blocks(g["body"])}) and hs <= covered and not _short_paras(g["body"], covered_texts)]
-        if msg_baseline or first:
-            it["images"] = block_images(it.get("images"), blocks, {k for k, _ in blocks}) if first else []
-            msg_seen.extend(k for k, _ in newb)
-            msg_seen.extend(i for i in idents if ":dt:" not in i)   # Baseline not pushed: never record dated identities (catch-up would treat them as web-pushed evidence)
-            if not first:
-                tprint(f"conversation {cid[:18]} migration: {len(newb)} block(s) marked seen, not pushed")
-                continue
-            kept.append(it)
-            continue
-        if not newb:
-            tprint(f"conversation {cid[:18]}: no new messages (signature drift / image count changes do not count); not pushing")
-            continue
-        it["images"] = block_images(it.get("images"), blocks, {k for k, _ in newb})   # Images of old blocks are not pushed
-        it["text"] = "\n\n".join(b for _, b in newb)
-        it["titled"] = False                                 # Only new message blocks remain: no conversation title line (content_hash does not skip the first line)
-        it["key"] = f"conv:{cid}:{_h(it['text'])}"
-        msg_pending[it["key"]] = [k for k, _ in newb] + idents
-        kept.append(it)
-    items = kept
-
-    def extras() -> dict:
-        snap = dict(list(feed_snap.items())[-FEED_SNAP_CAP:])
-        since = max([unpushed_since, *map(_sent_ts, unpushed[:-MSG_SEEN_CAP]), *map(_sent_ts, msg_seen[:-MSG_SEEN_CAP]),
-                     *(b[0] + BLIND_REACH_S for b in blind_ts[:-BLIND_CAP])])   # Truncated records: move the start past them
-        return {"unpushed": unpushed[-MSG_SEEN_CAP:], "unpushed_since": since, "blind_ts": blind_ts[-BLIND_CAP:], "clean_ts": clean_ts, "api_convs": sorted(api_convs), "reread_sigs": sorted(reread_sigs), "img_seen": img_seen[-IMG_LEDGER_CAP:], "img_assets": img_assets[-IMG_LEDGER_CAP:], "api_alerted": api_alerted, "api_fail_rounds": api_fail_rounds, "feed_api_fails": feed_api_fails,
-                "feed_snap": snap, "feed_path": feed_path, "feed_api_alerted": feed_api_alerted, "feed_switch": switch,
-                "feed_when": dict(list(feed_when.items())[-FEED_SNAP_CAP:]), "feed_migrated": dict(sorted(migrated.items(), key=lambda kv: kv[1])[-FEED_SNAP_CAP:]),
-                "notif_wait": dict(list(notif_wait.items())[-NOTIF_WAIT_CAP:]),
-                "conv_ok": dict(sorted(conv_ok.items(), key=lambda kv: kv[1]["t"])[-CONV_OK_CAP:]), "ok_stale": ok_stale,
-                "ok_wait_since": ok_wait_since}
-
-    # API not parsed -> already fell back to web scraping + the fingerprint ledger (old images still not resent). Alert the owner after API_FAIL_ALERT_AFTER rounds (rounds that opened conversations),
-    # once, reset when the API recovers; a round that opened no conversation has no new evidence and leaves the counter alone
-    if api_fail:
-        api_fail_rounds += 1
-        if api_alerted:
-            pass
-        elif api_fail_rounds < API_FAIL_ALERT_AFTER:
-            tprint(f"conversation API: {api_fail} conversation(s) not read this round ({api_fail_rounds} in a row); alerting only after {API_FAIL_ALERT_AFTER} rounds")
-        else:
-            st = api_alert("Klasso 接口读取失败,已退回网页抓取",
-                           f"已连续 {api_fail_rounds} 轮有会话没能从 Klasso 自己的接口读到消息(这轮 {api_fail} 个;页面接口可能变了),"
-                           "已退回网页抓取 + 图片指纹账本(不会重推旧图,网页没认出消息的不推家人)。触发:klasso-watch 定时轮,详情见 watch.log。"
-                           "请开发看一眼接口解析。", f"klasso-alert-api-{day}-r{api_fail_rounds}")   # one request_id per attempt (as above)
-            api_alerted = st in ("succeeded", "unknown", "merged")
-    elif api_ok:
-        api_alerted, api_fail_rounds = False, 0
-    _cache(items, today)                           # Every round's content goes into the school content cache; failures do not affect watching
-    fresh = [it for it in items if it["key"] not in set(seen)]
-
-    if first:
-        tprint(f"first run: building baseline ({len(items)} items), not pushing")
-        feed_snap.update({it["key"]: feed_snapshot(it) for it in feed_items})
-        keys = [it["key"] for it in items]
-        hs = [h for h in (content_hash(it["text"], it.get("titled", True)) for it in items if it["kind"] == "消息") if h]
-        save_state(state_path, {"seen": keys[-SEEN_CAP:], "conv_sigs": sorted(new_sigs - shell_sigs - reread_sigs), "shell_counts": shell_counts, "content_seen": hs[-SEEN_CAP:], "msg_seen": msg_seen[-MSG_SEEN_CAP:], "fails": 0, "alerted": alerted, **extras()})
-        return 0
-
-    rc = 0
-    pushed_keys: list[str] = []
-
-    def commit(final: bool = False) -> None:
-        dedup = list(dict.fromkeys(seen + pushed_keys))          # Unpushed / over-limit items stay out of seen and retry next round
-        unhandled = [it for it in fresh if it["key"] not in pushed_keys] + waiting      # Notifications waiting for comments also count as unhandled (ok_ts does not advance)
-        # Conversation signatures advance only when all conversations were handled this round (none left to retry); on failure keep the old ones and reopen next round
-        keep = new_sigs if not any(it["kind"] == "消息" for it in unhandled) else conv_sigs
-        done = set(dedup)
-        for it in feed_items:                                   # Snapshot = what has been pushed: newly pushed posts / first record of pre-migration posts; after a notification pushes new content, refresh the referenced post
-            if it["key"] in done and (it["key"] not in feed_snap or it["key"] in snap_refresh):
-                snap = feed_snapshot(it)
-                acts = snap_refresh.get(it["key"])
-                if it["key"] in feed_snap and acts:           # Only these people's comments were pushed: add only their lines to the snapshot; others' not-yet-notified comments stay out
-                    old_l = set(feed_snap[it["key"]].get("l", []))
-                    old_a = feed_snap[it["key"]].get("a", [])
-                    snap = {"l": [h for ln in _lines(it.get("text", "")) if not _BUTTON_LINE.match(ln) and (h := _h(_norm(ln)))
-                                  and (h in old_l or any(by_actor(ln, a) for a in acts))], "a": old_a}
-                elif acts := waiting_targets.get(it["key"]):  # Notifications still waiting for this person's comment: their new lines stay out of the snapshot (never swallow the awaited comment); refresh the rest
-                    old_l = set(feed_snap.get(it["key"], {}).get("l", []))
-                    snap["l"] = [h for ln in _lines(it.get("text", "")) if not _BUTTON_LINE.match(ln) and (h := _h(_norm(ln)))
-                                 and (h in old_l or not any(by_actor(ln, a) for a in acts))]
-                feed_snap.pop(it["key"], None)
-                feed_snap[it["key"]] = snap
-        snap_refresh.clear()
-        # ok_ts: start of a round that pushed everything (rc 0, nothing deferred, no shell-only conversations); Gmail needs it later than an email to trust adjacent messages were caught
-        ok_ts = t_now.timestamp() if (final and rc == 0 and not unhandled and not shell_sigs and not api_fail
-                                      and not data.get("conv_truncated") and not data.get("conv_unopened")) else state.get("ok_ts", 0)
-        nonlocal clean_ts
-        # Full non-blind round: later blind rounds cannot hide messages before its start. Known You: conversations (seen last round) are not blind this round; the round where
-        # the signature first became You: already recorded a blind round, and Gmail checks every blind round, so later full rounds do not wash it out
-        if ok_ts == t_now.timestamp() and not data.get("you_skipped"):
-            clean_ts = t_now.timestamp()
-        if final:                                              # Per-conversation full round: fully read via the API + none of its new messages deferred
-            stuck = {it["key"].split(":")[1] for it in unhandled if it["kind"] == "消息"}
-            for cid, v in api_read.items():
-                if cid not in stuck:
-                    conv_ok[cid] = {**v, "t": t_now.timestamp()}
-            # Never refresh t just because the list signature is unchanged: a same-minute, same-preview new message keeps the signature and would offset the new email with the old record;
-            # messages pushed within 60 s of the email and never reopened rely on the global ok_ts
-
-        def save() -> None:
-            save_state(state_path, {"seen": dedup[-SEEN_CAP:], "conv_sigs": sorted((keep if final else conv_sigs) - shell_sigs - reread_sigs), "shell_counts": shell_counts,
-                                    "content_seen": content_seen[-SEEN_CAP:], "msg_seen": msg_seen[-MSG_SEEN_CAP:], "fails": 0, "alerted": alerted,
-                                    "ok_ts": ok_ts, **extras()})
-        save()
-        if final:
-            stale_alert(ok_ts, unhandled, save)
-
-    def stale_alert(ok_ts: float, unhandled: list[dict], save) -> None:
-        """ok_ts has not advanced for OK_STALE_S -> the system bot tells the owner once (keyed by stall start; a new stall after recovery alerts again).
-        Persist "sending" first (title / body / request_id together), then push: if the process dies, the next round resends the same request_id and the executor replays the receipt;
-        unsent ones are resent next round. Explicit failed -> new request_id next attempt. Whole-round fetch failures / login loss never get here; they have their own consecutive-failure alerts."""
-        nonlocal ok_wait_since, ok_stale
-        now_ts = t_now.timestamp()
-        if ok_ts == now_ts:
-            if ok_wait_since:
-                ok_wait_since = 0.0
-                save()
-            return
-        last = float(state.get("ok_ts") or 0)
-        if last <= 0:                                          # Never completed a full round since the baseline: count from the first round that did not advance
-            if not ok_wait_since:
-                ok_wait_since = now_ts
-                save()
-            last = ok_wait_since
-        same = ok_stale.get("since") == last
-        if same and ok_stale.get("st") == "done":
-            return
-        if same and ok_stale.get("st") == "sending":           # No result since the last persist: resend as is (same request_id, same body)
-            title, body, rid = ok_stale.get("title", ""), ok_stale.get("body", ""), ok_stale.get("rid", "")
-        else:
-            if now_ts - last <= OK_STALE_S:
-                return
-            why = [x for x in (
-                f"列表 {data['conv_unopened']} 个会话点不开" if data.get("conv_unopened") else "",
-                "会话列表超过一次看的上限" if data.get("conv_truncated") else "",
-                f"{len(shell_sigs)} 个会话没读全(只抓到壳 / 有没 id 的消息)" if shell_sigs else "",
-                f"{api_fail} 个会话接口没读到" if api_fail else "",
-                f"{len(unhandled)} 条没推完留到下轮" if unhandled else "",
-                "有推送失败" if rc else "") if x] or ["原因没认出来"]
-            since = datetime.fromtimestamp(last, TZ).strftime("%m-%d %H:%M")
-            n = int(ok_stale.get("n") or 0) + 1 if same else 1
-            title = "Klasso 监看好几个小时没完整跑完一轮"
-            body = (f"从 {since} 起(已 {(now_ts - last) / 3600:.0f} 小时)没完整跑完一轮;这轮卡在:{'、'.join(why)}。"
-                    "这段时间 Klasso 的通知邮件核对不上的,Gmail 会兜底再推一次,家里可能收到重复的。"
-                    "触发:klasso-watch 定时轮,详情见 watch.log。请开发看一眼。")
-            rid = f"klasso-alert-okstale-{int(last)}-a{n}"      # After an explicit failure the next attempt gets a new number (for the same one the executor only replays the failed receipt)
-            ok_stale = {"since": last, "n": n, "st": "sending", "title": title, "body": body, "rid": rid}
-            save()
-        st = (alert_push or push)(title, body, rid)
-        tprint(f"alert push: {st} -- ok_ts stalled for {(now_ts - last) / 3600:.1f} h")
-        ok_stale = {**ok_stale, "st": "done" if st in ("succeeded", "unknown", "merged") else "failed"}
-        save()
-
-    # Notifications are pointers: trace to the referenced post and push only new content; being pushed / unchanged / untraceable -> no push, log only
-    snap_refresh: dict[str, set[str]] = {}                 # Posts whose snapshot is refreshed after the push -> whose comments were pushed (empty = refresh all)
-    waiting: list[dict] = []                               # Notifications whose comment was not read, still waiting for NOTIF_WAIT
-    waiting_targets: dict[str, set[str]] = {}              # Their referenced posts -> whose comment is awaited (snapshot refresh keeps those people's new lines out)
-    fresh_feed = {it["key"] for it in fresh if it["kind"] == "动态"}
-    resolved = []
-    migrating = {k for k, ts in migrated.items() if t_now.timestamp() - ts < MIGRATE_GRACE}
-    for it in fresh:
-        if it["kind"] != "通知":
-            resolved.append(it)
-            continue
-        why, tgt = notif_target(it, feed_items, fresh_feed, feed_snap, img_assets, migrated, migrating)
-        if why == UNREAD:                                  # Comment not read: notifications may arrive before the feed -> wait NOTIF_WAIT, then truthfully push "not read"
-            t0 = notif_wait.setdefault(it["key"], t_now.timestamp())
-            if t_now.timestamp() - t0 < NOTIF_WAIT:
-                tprint(f"notification [{it['text'][:60]}]: comment not read this round, retrying next round (waited {int(t_now.timestamp() - t0)} s)")
-                waiting.append(it)
-                if tgt and tgt.get("target"):
-                    waiting_targets.setdefault(tgt["target"], set()).add(tgt["comment"]["actor"])
-                continue                                   # Not in pushed_keys: still new next round
-            tprint(f"notification [{it['text'][:60]}]: comment still not read after {NOTIF_WAIT // 60} min; pushing 'not read' truthfully")
-        if tgt is None:
-            tprint(f"notification [{it['text'][:60]}] not pushed: {why}")
-            pushed_keys.append(it["key"])
-            notif_wait.pop(it["key"], None)
-            continue
-        tprint(f"notification [{it['text'][:60]}] " + (f"traced to post {tgt['target']}, pushing new content only" if tgt.get("target") else f"push: {why}"))
-        resolved.append(tgt)
-    fresh = resolved
-    if not fresh:
-        tprint("no new Klasso content")
-        commit(True)
-        return 0
-
-    # Push units: one per message / feed post (with its own images); notifications merged into one; items with neither text nor images merged into one reminder
-    ordered = sorted(fresh, key=lambda it: KIND_ORDER.get(it["kind"], 9))
-    round_hashes: set[str] = set()
-    dup_wait: dict[str, list[dict]] = {}                  # body hash -> same-body messages waiting this round for that one to be pushed
-    deduped = []
-    for it in ordered:                                     # Same notice (same body hash) sent to several conversations: push once, silently mark the rest seen
-        h = content_hash(it["text"], it.get("titled", True)) if it["kind"] == "消息" and not it.get("att_catch") else ""   # Attachment catch-up item: its body was already pushed, so never skip it by body hash
-        if h and h in round_hashes:                       # Another same-body message this round: mark seen only after that one is actually pushed (if it fails, this one retries next round too)
-            tprint(f"conversation {it['key'][:30]} has the same body as another this round (hash {h}); marking seen after that one is pushed")
-            dup_wait.setdefault(h, []).append(it)
-            continue
-        if h and h in content_seen:
-            tprint(f"conversation {it['key'][:30]} duplicates pushed content (hash {h}); not pushing again")
-            pushed_keys.append(it["key"])
-            msg_seen.extend(msg_pending.get(it["key"], []))
-            unpushed.extend(k for k in msg_pending.get(it["key"], []) if k.startswith("sent:"))   # This one was not itself pushed (the hash may come from the baseline): Gmail does not treat it as evidence
-            continue
-        if h:
-            round_hashes.add(h)
-        deduped.append(it)
-    ordered = deduped
-    units: list[list[dict]] = []
-    notifs = [it for it in ordered if it["kind"] == "通知"][:MAX_PER_PUSH]
-    empties = [it for it in ordered if it["kind"] != "通知" and not meaningful_text(it["text"]) and not it.get("images")]
-    for it in ordered:
-        if it["kind"] != "通知" and (meaningful_text(it["text"]) or it.get("images")):
-            units.append([it])
-    units = units[:MAX_UNITS]
-    if notifs:
-        units.append(notifs)
-    if empties:
-        units.append(empties)
-
-    for unit in units:
-        kind = unit[0]["kind"]
-        urls_all = list(dict.fromkeys(u for it in unit for u in it.get("images", [])))
-        urls_new = [u for u in urls_all if not A.asset_id(u) or A.asset_id(u) not in img_assets]    # Asset ids already pushed are not downloaded again
-        urls, over = urls_new[:MAX_IMAGES], len(urls_new) - MAX_IMAGES
-        has_text = any(meaningful_text(it["text"]) for it in unit)
-        label = KIND_LABEL.get(kind, kind)
-        generic = False                                    # Only a generic "go check Klasso" reminder was pushed (content not pushed): Gmail does not treat it as evidence
-        pdf_chars = 0                                      # PDF chars appended to the body for the model (truncated together to the last MSG_PROMPT_CHARS)
-        pdf_cut = False                                    # A PDF was read only up to PDF_PROMPT_CHARS: the rest was not pushed, Gmail does not treat it as evidence
-        with tempfile.TemporaryDirectory(prefix="klasso-img-") as td:
-            got = download(urls, Path(td)) if urls else []
-            dl, docs = got if isinstance(got, tuple) else (got, [])
-            batch: list[dict] = []
-            paths, dup = [], 0
-            for p in dl:                               # Content fingerprints: images already in the ledger / this batch (new signed URL, API mis-attribution) are never sent
-                fp = A.fingerprint(p.read_bytes())
-                if A.fp_known(fp, img_seen + batch):
-                    dup += 1
-                    continue
-                batch.append(fp)
-                paths.append(p)
-            fails = len(urls) - len(dl) - len(docs)
-            n_known = (len(urls_all) - len(urls)) + dup
-            # Comment notifications attach the referenced post's photos: re-attached even if pushed before (bypassing the push ledger), deduped within this batch only; failed downloads are noted in the body
-            ctx_urls = list(dict.fromkeys(u for it in unit for u in it.get("ctx_images", []) if u not in urls_all))[:max(0, MAX_IMAGES - len(paths))]
-            ctx_fail = 0
-            if ctx_urls:
-                (Path(td) / "ctx").mkdir()
-                cgot = download(ctx_urls, Path(td) / "ctx")
-                cdl = cgot[0] if isinstance(cgot, tuple) else cgot
-                ctx_fail = len(ctx_urls) - len(cdl)
-                ctx_fps: list[dict] = []
-                for p in cdl:                              # Dedupe within this batch only; fingerprints are not added to the batch (never recorded in the push ledger: may be filtered / never pushed)
-                    fp = A.fingerprint(p.read_bytes())
-                    if not A.fp_known(fp, batch + ctx_fps):
-                        ctx_fps.append(fp)
-                        paths.append(p)
-
-            def record() -> None:
-                img_seen.extend(f for f in batch if f not in img_seen)
-                if not fails:
-                    img_assets.extend(a for a in (A.asset_id(u) for u in urls_all) if a and a not in img_assets)
-
-            reported = sum(int(it.get("images_total") or 0) for it in unit)      # Trust only the image count reported by FEED_IMG_JS (feed); re-signed identical images in conversations are normal already-pushed ones
-            if reported > 0 and not has_text and not paths and not docs and not fails and not unit[0].get("catchup"):
-                # Pre-send self-check: the page reports images but zero remain to push (ledger mis-filter) -> do not push to the family, alert the owner; never silently assume "all already pushed"
-                why = f"页面报告 {reported} 张图,账本过滤后 0 张(资源 id 已推 {len(urls_all) - len(urls)} / 指纹重复 {dup})"
-                tprint(f"{label} self-check failed: {why}; not pushing to the family, alerting")
-                alert("imglost-" + _h(unit[0]["key"]), "Klasso 推送被拦:有图但要推的图为 0",
-                      f"{label} {unit[0].get('when', '')} {why}。没推给家人,可能是图片账本误滤,请开发看一眼。key={unit[0]['key'][:60]}")
-                pushed_keys.extend(it["key"] for it in unit)
-                for it in unit:
-                    msg_seen.extend(msg_pending.get(it["key"], []))
-                    unpushed.extend([it["key"], *(k for k in msg_pending.get(it["key"], []) if k.startswith("sent:"))])   # Marked seen but not pushed to the family: Gmail's Klasso email fallback still covers it
-                commit()
-                continue
-            if n_known and not paths and not docs and not fails and (unit[0].get("catchup") or not has_text):
-                tprint(f"{label}: all images were pushed before (fingerprint / asset id in ledger); not resending" + (" (catch-up item has no new images; not pushing)" if unit[0].get("catchup") else ""))
-                record()
-                pushed_keys.extend(it["key"] for it in unit)
-                for it in unit:
-                    msg_seen.extend(msg_pending.get(it["key"], []))
-                    unpushed.extend([it["key"], *(k for k in msg_pending.get(it["key"], []) if k.startswith("sent:"))])   # Nothing of this item was pushed this round: Gmail does not treat it as evidence
-                commit()
-                continue
-            su = unit if has_text else [{**it, "text": ""} for it in unit]      # Body is only button text: treat as an image-only unit; do not feed "Like / Everyone" to the model
-            if docs:                                   # Text extracted from PDF attachments goes into the summary (and the school content cache)
-                extra = "".join(f"\n\n[PDF 附件 {n}]\n{t}" for n, t in docs)
-                pdf_chars = len(extra)
-                pdf_cut = any(t.endswith(PDF_CUT_MARK) for _, t in docs)
-                su = [{**unit[0], "text": unit[0]["text"] + extra}] + unit[1:]
-                _cache(su, today)
-            if paths and transcribe:                   # Transcribe attached images into the school content cache (searchable by Elsa); archive originals to the NAS
-                itx = transcribe(paths, (unit[0].get("when", "") + " " + unit[0]["text"][:200]).strip())
-                if itx:
-                    su = [{**su[0], "image_text": itx}] + su[1:]
-                    _cache(su, today)
-                    tprint(f"{label}: image transcription, {len(itx)} chars cached")
-                else:
-                    tprint(f"{label}: image transcription failed (vision model unavailable / unreadable); the cache has no image text")
-                if archive:
-                    tprint("archive originals to NAS: " + (archive(unit[0]["key"], paths) or "not saved"))
-            if unit[0].get("catchup"):
-                su = [{**su[0], "when": (su[0].get("when", "") + " 补发漏推的附件").strip()}] + su[1:]
-            found = (faces(paths) if (faces and paths) else None) or []
-            hint = FG.family_hint(found)
-            if not (has_text or paths):
-                summary = None
-            elif hint:
-                summary = summarize(su, today, paths, face_hint=hint)
-            else:
-                summary = summarize(su, today, paths)
-            attach: list = []
-            evidence = ""
-            if summary is not None:
-                fam = ("", "")
-                if family_cal is not None and (has_text or docs):   # School family day recognized in the source (incl. PDF text; attachment-only posts count) -> write the calendar first, then push (the push says it was added)
-                    try:
-                        fam = family_cal("\n".join(str(it.get("text") or "") for it in su), model_text(summary), today)
-                    except FD.ERRORS as e:                 # Calendar errors do not block the push; fall back to suggestions
-                        tprint(f"family-day calendar write failed: {type(e).__name__}: {e}")
-                summary = drop_known_cal(summary, today, cal_lookup)   # Events already on the calendar are not suggested again
-                title, body = render(summary, len(unit), kind, family=fam)
-                if any(it.get("comment") for it in unit):  # Comment notification: the comment text / not-read line is written by code (never by the model)
-                    body = comment_card(unit, summary, body)
-                verdicts = image_verdicts(summary, len(paths)) if paths else []
-                attach = [(p, c) for p, (c, ok) in zip(paths, verdicts) if ok]       # logo / icon / decoration / ad / sticker images are not sent
-                # Guess-section image numbers follow the images actually sent (filtered images would shift them); thread corrections use the same numbers
-                shown_no = {paths.index(pp) + 1: k for k, (pp, _) in enumerate(attach, 1)}
-                shown = [{**f, "img": shown_no[f["img"]]} for f in found if f["img"] in shown_no]
-                names = FG.names_line(shown)
-                if names:       # The plain-language gate rewrites the body into three sections (dropping the guess), so attach it to the caption of the first image with recognized family; captions are sent as is
-                    k = min(f["img"] for f in shown if f["level"] != "none") - 1
-                    attach[k] = (attach[k][0], attach[k][1] + guess_section(summary, names))
-                    FG.save_record(request_id_for(unit), shown)        # Thread corrections ("this is not Mia") look up faces by this record
-                    evidence = f"face:{request_id_for(unit)}"
-                if verdicts and not attach and not has_text:
-                    tprint(f"{label}: none of the {len(paths)} images is informative and there is no text; not pushing")
-                    record()
-                    pushed_keys.extend(it["key"] for it in unit)
-                    for it in unit:
-                        msg_seen.extend(msg_pending.get(it["key"], []))
-                        unpushed.extend([it["key"], *(k for k in msg_pending.get(it["key"], []) if k.startswith("sent:"))])   # Not pushed: Gmail does not treat it as evidence
-                    commit()
-                    continue
-                if fails > 0:                              # Count only images truly not downloaded; an already-pushed image (new asset id / signature) is not missing
-                    body += f"\n(另有 {fails} 张图没下载到)"
-                if ctx_fail > 0:
-                    body += f"\n(作品照片有 {ctx_fail} 张没下载到,见之前那条 Klasso 推送)"
-            elif urls:                                     # Images present but unread (model unavailable / all downloads failed): push only the count, not the raw text or images
-                title, body = f"Klasso·{label}:有 {len(urls)} 张新图未能读", f"有 {len(urls)} 张新图本地 Qwen 没能读(不可用或下载失败),去 Klasso 看。"
-                generic = True
-            elif not has_text:
-                title, body = "Klasso:新动态", f"{len(unit)} 条只有图片 / 视频的新动态,去 Klasso 看。"
-                generic = True
-            else:                                          # Text only and the model unavailable: no raw push, not marked read, retry next round
-                tprint(f"{len(unit)} {label} item(s) could not be summarized (model unavailable?); not pushing raw, not marking read, retrying next round")
-                rc = 1
-                continue
-            if summary is None and docs and family_cal is not None:     # PDF-only post (no body / images unread): still detect family days from the PDF text
-                try:
-                    body += "".join("\n" + x for x in family_cal("\n".join(str(it.get("text") or "") for it in su), "", today) if x)
-                except FD.ERRORS as e:
-                    tprint(f"family-day calendar write failed: {type(e).__name__}: {e}")
-            if missing_pages := sum(int(it.get("pages_missing") or 0) for it in unit):    # Multi-page post detail not read: always noted, whatever the push form
-                body += f"\n(另有 {missing_pages} 页没读到,去 Klasso 看)"
-            if over > 0:                                   # At most MAX_IMAGES images are looked at / sent per push; say so for the rest
-                body += f"\n(另有 {over} 张图这次没发,一次最多 {MAX_IMAGES} 张,去 Klasso 看)"
-            extra = {"evidence": evidence} if evidence else {}
-            if pin_reply and (tgt := reply_target(unit)):  # Conversation message: record conversation / teacher so code can pin "reply to the teacher" in the thread
-                extra["klasso"] = tgt
-            st = push(title, body, request_id_for(unit), attach, **extra) if attach else push(title, body, request_id_for(unit), **extra)
-        tprint(f"push: {st} -- {title} ({len(unit)} item(s), {len(attach)} image(s))")
-        if st in ("succeeded", "unknown"):
-            record()
-            pushed_keys.extend(it["key"] for it in unit)
-            for it in unit:
-                if it.get("target"):                       # Comment notifications refresh only this person's lines; other notifications (updated / migrated full text) refresh the whole snapshot
-                    cur = snap_refresh.get(it["target"])
-                    actor = (it.get("comment") or {}).get("actor")
-                    snap_refresh[it["target"]] = set() if (not actor or cur == set()) else (cur or set()) | {actor}
-            for it in unit:
-                notif_wait.pop(it["key"], None)
-            for it in unit:
-                cut = generic or (it["kind"] == "消息" and len(it["text"]) + pdf_chars > MSG_PROMPT_CHARS)
-                msg_seen.extend(k for k in msg_pending.get(it["key"], []) if not (cut and ":dt:" in k))   # Only a generic reminder / body over the summary limit was pushed: the body was not fully pushed, so never record the dated identity (the API must push it after recovery)
-                if st == "unknown" or generic or fails or over > 0 or missing_pages or pdf_cut or (it["kind"] == "消息" and len(it["text"]) + pdf_chars > MSG_PROMPT_CHARS):   # Generic reminder / missing downloads / images over the limit / pages not read: content not fully pushed, Gmail does not treat it as evidence
-                    unpushed.extend([it["key"], *(k for k in msg_pending.get(it["key"], []) if k.startswith("sent:"))])
-            hs = [h for h in (content_hash(it["text"], it.get("titled", True)) for it in unit if it["kind"] == "消息" and not it.get("att_catch")) if h]   # Attachment catch-up items never release dup_wait for normal same-body pushes
-            content_seen.extend(hs)
-            for w in (w for h in hs for w in dup_wait.pop(h, [])):       # Same-body messages count as handled only now
-                pushed_keys.append(w["key"])
-                msg_seen.extend(k for k in msg_pending.get(w["key"], []) if not (generic and ":dt:" in k))   # The one that released it was only a generic reminder: its body was not pushed either
-                unpushed.extend(k for k in msg_pending.get(w["key"], []) if k.startswith("sent:"))   # It was not itself pushed (only the tail was compared, attachments not included): Gmail does not treat it as evidence
-            commit()
-        else:
-            rc = 1
-
-    commit(True)
-    return rc
+    cal_lookup(day)->that day's family calendar | None (checked before "add to calendar"; existing events are not suggested; None = do not check);
+    ledger()->context of the shared processing record: before pushing, check whether Gmail already pushed the same line as fallback (yes → no re-push), after pushing record each message's snippets
+    (so Gmail recognises its notification mail); None = an in-process one (tests / old callers).
+    convo_branch(conversation id) → calendar branch result | None (unfinished): every push unit goes through the entry graph, conversations with new messages carry it,
+    calendar changes merged with the digest into one push; None = not carried (tests / old callers). Returns the exit code."""
+    from services.klasso_watch import klasso_flow as SF
+    return SF.run_round(_Here(), fetch=fetch, summarize=summarize, push=push, state_path=state_path, today=today, sleep=sleep,
+                        download=download, alert_push=alert_push, now=now, transcribe=transcribe, archive=archive, faces=faces,
+                        family_cal=family_cal, convo_spool=convo_spool, pin_reply=pin_reply, cal_lookup=cal_lookup, ledger=ledger,
+                        convo_branch=convo_branch, video_delivery=video_delivery, video_archive=video_archive)
 
 
 def main(argv=None) -> int:
@@ -1878,10 +1443,39 @@ def main(argv=None) -> int:
             tprint(f"face record cleanup failed: {e}")
         from gideon.core.executor import DISPATCH_SESSION_ENV
         cal_real = a.real or not os.environ.get(DISPATCH_SESSION_ENV)        # Dev / dispatch sessions do not write the calendar by default (same as gmail-watch)
-        return run(fetch=fetch_real, summarize=summarize_real, push=push, state_path=path, today=today, alert_push=alert_push,
+        from gideon.msgentry import ledger as L
+        from services.klasso_watch import video, video_sample
+        from services.klasso_watch.video_delivery import Delivery
+
+        video_live = not os.environ.get(DISPATCH_SESSION_ENV)
+        samples = path.parent / "video-samples"
+        delivery = Delivery(path.parent / "video-receipts", save_state) if video_live else None
+        lg = L.open_ledger if cal_real else L.snapshot_ledger()
+        return run(fetch=lambda known: fetch_real(known, sample=lambda kind, xs: video_sample.capture(samples, kind, xs, save_state, tprint)),
+                   summarize=summarize_real, push=push, state_path=path, today=today, alert_push=alert_push,
                    transcribe=IT.transcribe, archive=IT.archive, faces=faces_real,
+                   video_delivery=delivery, video_archive=video.archive if video_live else None,
                    family_cal=lambda raw, mt, td: family_cal_real(raw, mt, td, real=cal_real), convo_spool=convo_spool_real,
-                   pin_reply=True, cal_lookup=CS.lookup_real)
+                   pin_reply=True, cal_lookup=CS.lookup_real, ledger=lg,
+                   convo_branch=lambda cid: convo_branch_real(cid, today=today, write=cal_real, ledger=lg))
+
+
+def convo_branch_real(cid: str, *, today: date, write: bool, ledger) -> dict | None:
+    """The entry graph's conversation-calendar branch: the whole thread just handed to convo-cal this round is judged / written to the calendar in the same round, its changes merged with the digest.
+    → branch result; {} = not judged / unexpected (lock busy, not delivered, convo-cal import or config unreadable, code error: digest pushed anyway, conversation goes to the scheduled round);
+    None = judged but unfinished (model / calendar failed, retry next round; pushed anyway after CONVO_TRIES in a row)."""
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from services.convo_cal import watch as CV
+    except Exception as e:                                   # An import failure does not affect watching either
+        tprint(f"convo-cal unavailable: {type(e).__name__}; pushing this digest anyway")
+        return {}
+    try:
+        return CV.klasso_branch(cid, conf=CV.load_conf(), today=today, write=write, ledger=ledger)
+    except Exception as e:                                   # Unreadable config / code errors recur every round: ⛔ do not hold the message for retry as "unfinished";
+        tprint(f"calendar branch error, pushing this digest anyway, conversation goes to the scheduled round: {type(e).__name__}: {e}"[:200])   # changes already noted are reported by that round
+        return {}
 
 
 def convo_spool_real(cid: str, msgs: list[dict]) -> None:

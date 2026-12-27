@@ -12,7 +12,9 @@
     22,
     8080,
     8765,
-    18765
+    18765,
+    8780,
+    18766
   ],
   "expected_listeners": [
     {
@@ -20,6 +22,18 @@
       "address": "10.0.1.6",
       "port": 18765,
       "note": "Public MCP gateway gideon-mcp (listens on LAN only, reverse-proxied by NPM on 1.4)"
+    },
+    {
+      "protocol": "tcp",
+      "address": "10.100.0.1",
+      "port": 8780,
+      "note": "Gideon notification receiver pool-notify (bin/gideon-owner-dm serve): account pool / upgrade-watch POST /notify to DM Alex; listens on Tailscale 10.100.0.1 only, Bearer key"
+    },
+    {
+      "protocol": "tcp",
+      "address": "10.0.1.6",
+      "port": 18766,
+      "note": "Model panel API model-panel-api (bin/gideon-model-api serve): HA reads / changes the model order; LAN only, not behind the reverse proxy, Bearer key"
     }
   ],
   "fixed_infrastructure_ips": [

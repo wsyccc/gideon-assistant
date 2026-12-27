@@ -1,9 +1,13 @@
 """adb wrapper: jittered taps, screenshots, focus, wake (with portrait lock), cold start."""
 import os
 import random
+import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
+
+from . import adbdoor, phoneguard
 
 BASE = Path(__file__).resolve().parent.parent
 # Runtime dir (state / screenshots / private env): outside the repo when deployed (~/services/android-checkin on
@@ -12,12 +16,17 @@ HOME = Path(os.environ.get("AUTOCHECKIN_HOME") or BASE)
 # Paths can be overridden by env vars (unit tests isolate them into temp dirs)
 SHOTS = Path(os.environ.get("AUTOCHECKIN_SHOTS") or (HOME / "shots"))
 STATE = Path(os.environ.get("AUTOCHECKIN_STATE") or (HOME / "state"))
-ADB_BIN = os.environ.get("ADB") or "adb"
+ADB_BIN = os.environ.get("ADB") or shutil.which("adb") or "adb"
 # adb-over-wifi fallback target (ip:port), written by `autocheckin wifi-setup` while USB is connected;
 # ensure_device falls back to it when USB drops. No file = no Wi-Fi configured, USB only.
 WIFI_FILE = Path(os.environ.get("AUTOCHECKIN_WIFI_FILE") or (STATE / "adb_wifi.txt"))
 # Lock-screen PIN (digits only) so wake() can unlock automatically. gitignored; never commit it (same rule as tokens).
 LOCK_PIN_FILE = Path(os.environ.get("AUTOCHECKIN_PIN_FILE") or (STATE / "lock_pin.txt"))
+
+
+def adb_exe() -> str:
+    """This framework passes the code gate itself: machines with the door (adbdoor) installed call adb.real directly. Resolved every time (the door may be added / removed)."""
+    return adbdoor.real_binary(ADB_BIN)
 
 
 def SLEEP(sec: float) -> None:
@@ -33,11 +42,36 @@ class UnlockError(AdbError):
     """Unlock failed (still locked on read-back / bouncer never appeared): stop, never retry."""
 
 
+class GuardViolation(AdbError):
+    """The command hit the code gate (phoneguard): it never reached the phone."""
+
+
+class CallInProgress(AdbError):
+    """A call never ended, or the page did not come back after it: this step was not done."""
+
+
+#: stopping on these screens after a call = the original page did not come back (launcher / phone screen / lock screen). ⛔ package name alone: WeChat's main screen is also LauncherUI
+LOST_PAGE = re.compile(r"com\.android\.launcher3/|org\.lineageos\.trebuchet/|com\.android\.dialer/|"
+                       r"com\.android\.incallui|com\.android\.server\.telecom|NotificationShade")
+#: longest wait (seconds) when a call shows up before touching the screen, checked every CALL_POLL_S
+CALL_WAIT_S = 60
+CALL_POLL_S = 2
+#: foreground page read before a tap can be empty while pages switch: max reads
+PAGE_TRIES = 3
+#: if it rings again after reading the page, go back and wait; max rounds
+CLEAR_TRIES = 3
+#: longest wait for one adb command (seconds); a stuck probe must not hang the check-in
+ADB_TIMEOUT_S = 60
+
+
 class Adb:
     """Real adb; unit tests subclass it as FakeAdb and replace shell/screencap/ok."""
 
     def _run(self, *args: str) -> "tuple[int, str]":
-        r = subprocess.run([ADB_BIN, *args], capture_output=True, text=True)
+        try:
+            r = subprocess.run([adb_exe(), *args], capture_output=True, text=True, timeout=ADB_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return 124, ""
         return r.returncode, (r.stdout or "") + (r.stderr or "")
 
     def _devices(self) -> "dict[str, str]":
@@ -154,8 +188,93 @@ class Adb:
         return bool(wifi)
 
     def shell(self, cmd: str) -> str:
+        why = phoneguard.violation(cmd)
+        if why:
+            phoneguard.record(STATE, cmd, why)
+            raise GuardViolation(f"blocked by the code gate (mainland SIM receives only, never sends): {why}")
+        if phoneguard.interactive(cmd) and not phoneguard.screen_off_only(cmd):
+            why = self._clear_to_act(cmd)
+            if why:
+                phoneguard.record(STATE, cmd, why)
+                raise GuardViolation(f"blocked by the code gate (mainland SIM receives only, never sends): {why}")
         rc, out = self._run("shell", cmd)
         return out
+
+    def call_busy(self) -> bool:
+        """Ringing / in a call, or unreadable = True: the screen must not be touched."""
+        return phoneguard.parse_call_state(self._run("shell", phoneguard.CALL_PROBE)[1]) != phoneguard.IDLE
+
+    def _page(self) -> str:
+        """Component name of the foreground page (last part of mCurrentFocus); unreadable -> empty string."""
+        line = self.focus()
+        return line.split()[-1].rstrip("}") if line else ""
+
+    def _front_page(self) -> str:
+        """Like `_page`, but on an empty / null read during a page switch wait one second and retry; still nothing -> empty string."""
+        for i in range(PAGE_TRIES):
+            if i:
+                SLEEP(1)
+            page = self._page()
+            if page and not page.endswith("=null"):
+                return page
+        return ""
+
+    def _on_phone_ui(self, cmd: str) -> str:
+        """On the phone / SMS screen, with the notification shade down or the foreground unreadable: no tap, swipe, typing or confirm (one press can dial or send)."""
+        if not phoneguard.presses_screen(cmd):
+            return ""
+        page = self._front_page()
+        if not page:
+            return "cannot read the foreground page, not tapping"
+        if phoneguard.TELEPHONY_UI.search(page):
+            return "the foreground is the phone / SMS screen, no tapping"
+        # on the lock screen the foreground is also NotificationShade (swipe up and PIN entry must pass)
+        if "NotificationShade" in page and phoneguard.taps_or_types(cmd) and not self.is_locked():
+            return "the notification shade is pulled down, not tapping (tapping a missed call calls back)"
+        return ""
+
+    def _clear_to_act(self, cmd: str) -> str:
+        """Call gate + page check; if it rings again while reading the page, go back and wait. -> the reason for blocking."""
+        for _ in range(CLEAR_TRIES):
+            self._wait_call(cmd)
+            why = self._on_phone_ui(cmd)
+            if not phoneguard.presses_screen(cmd) or not self.call_busy():
+                return why
+        raise CallInProgress("calls keep interrupting, this step was not done")
+
+    _resuming = False          # restoring the page after a call (another call during those steps just stops, no nesting)
+
+    def _wait_call(self, cmd: str) -> None:
+        """Call gate: no touching the screen unless idle, waiting up to CALL_WAIT_S; after a wait re-check the page (screen awake and unlocked, tapped page still there) before going on.
+        Hanging up belongs to the guard service; here only wait, do not queue behind it."""
+        if not self.call_busy():
+            return
+        if self._resuming:
+            raise CallInProgress("another call while restoring the page, this step was not done")
+        before = self._page()                  # usually still the original page (calls go through the blocker app first, its screen may not appear)
+        if LOST_PAGE.search(before):
+            before = ""
+        end = time.monotonic() + CALL_WAIT_S   # probing can be slow too, cap by the clock
+        for _ in range(CALL_WAIT_S // CALL_POLL_S):
+            SLEEP(CALL_POLL_S)
+            if not self.call_busy():
+                SLEEP(CALL_POLL_S)             # wait for the call screen to close
+                if not self.call_busy():       # confirm once more before acting; ringing again = keep waiting
+                    break
+            if time.monotonic() > end:
+                raise CallInProgress(f"the call did not end in {CALL_WAIT_S} s (or the state is unreadable), this step was not done")
+        else:
+            raise CallInProgress(f"the call did not end in {CALL_WAIT_S} s (or the state is unreadable), this step was not done")
+        self._resuming = True
+        try:
+            if "mWakefulness=Awake" not in self.shell("dumpsys power") or self.is_locked():
+                self.wake()                    # the screen may have slept / locked after the call screen closed
+            if phoneguard.presses_screen(cmd):
+                # before empty = the page before the call is unknown (only the call screen / launcher was read), do not tap the old coordinates
+                if not before or self._front_page() != before:
+                    raise CallInProgress("after the call the original page did not come back, this step was not done")
+        finally:
+            self._resuming = False
 
     def tap(self, x: int, y: int) -> None:
         """+/-4 px random offset + 0.2-0.6 s random pre-delay (look human)."""
@@ -180,7 +299,7 @@ class Adb:
         return ""
 
     def screencap(self, path: Path) -> None:
-        r = subprocess.run(["adb", "exec-out", "screencap", "-p"], capture_output=True)
+        r = subprocess.run([adb_exe(), "exec-out", "screencap", "-p"], capture_output=True)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(r.stdout)
 
@@ -191,13 +310,13 @@ class Adb:
         import gzip
         import zlib
         from .screen import Screen
-        r = subprocess.run([ADB_BIN, "exec-out", "screencap | gzip -1"], capture_output=True)
+        r = subprocess.run([adb_exe(), "exec-out", "screencap | gzip -1"], capture_output=True)
         try:
             data = gzip.decompress(r.stdout)
         except (OSError, EOFError, zlib.error):
             data = b""
         if not data:                       # no gzip (empty stdout) / broken stream -> fall back to raw
-            data = subprocess.run([ADB_BIN, "exec-out", "screencap"], capture_output=True).stdout
+            data = subprocess.run([adb_exe(), "exec-out", "screencap"], capture_output=True).stdout
         try:
             return Screen.from_raw(data)
         except ValueError as e:

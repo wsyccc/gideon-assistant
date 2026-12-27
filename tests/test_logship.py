@@ -234,7 +234,7 @@ def test_every_service_log_with_host_is_covered_by_a_logship_service():
     shippers = {s.host for s in svs if s.command == "bin/gideon-dev logs ship"}
     hosts = {s.host for s in svs if s.log and s.kind != "external"}
     assert hosts - shippers <= {"ubuntu4"}, f"these machines have service logs but no logship job: {hosts - shippers}"
-    assert {"logship-server", "logship-mac"} <= {s.id for s in svs} and not {"logship-rusty", "logship-friday"} & {s.id for s in svs}   # friday has no clone
+    assert {"logship-server", "logship-mac", "logship-friday", "logship-rusty"} <= {s.id for s in svs}
 
 
 def test_cli_logs_find_and_check(env, capsys):

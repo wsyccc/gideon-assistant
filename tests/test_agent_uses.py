@@ -33,6 +33,8 @@ agent_part = "the one step given to the model, over ten chars"
 why_not_code = "why this can't be written as code, over ten chars"
 output_check = "how code validates the model output, over ten chars"
 fallback = "what happens when everything fails, over ten chars"
+label = "假功能"      # Chinese by design: the gate requires a Chinese feature name
+level = "default"
 '''
 
 
@@ -50,17 +52,23 @@ def test_real_registry_has_no_problems():
 #: (`test_real_registry_has_no_problems`: unregistered / stale entries are red) and the per-rule locks below.
 KNOWN_DEV = {
     "src/gideon/dev/review.py",
+    "src/gideon/dev/structured_replay.py",   # old / new replay tool for structured output, run by hand
     "src/gideon/gateway/expertask.py",
     "src/gideon/coord/analyze.py",
     "services/feishu_bot/fixsession.py",
     "services/feishu_bot/sysagent.py",
     "services/feishu_bot/elsainv.py",
+    "services/feishu_bot/familyread.py",
+    "services/feishu_bot/mailcompose.py",     # send-mail-for-me, find the recipient first: parse search terms
+    "services/feishu_bot/mailnew.py",         # draft / revise a new email: subject + body
     "src/gideon/idle/research.py",
     "src/gideon/idle/draft.py",
     "src/gideon/invest/extract.py",
     "src/gideon/idle/revise.py",
     "src/gideon/idle/sell.py",
+    "src/gideon/idle/publishheal.py",        # why a resale publish returned CANNOT
     "services/gmail_watch/watch.py",
+    "services/gmail_watch/caldiff.py",       # compare schedule-change mail with the family calendar + confirm card
     "services/feishu_bot/gapwatch.py",
     "services/feishu_bot/fallback.py",
     "services/feishu_bot/mailreply.py",
@@ -73,8 +81,13 @@ KNOWN_DEV = {
     "src/gideon/sessions/distill.py",
     "src/gideon/agents/high.py",
     "src/gideon/agents/consult.py",          # local-model consult
+    "src/gideon/agents/ladder.py",           # escalation fallback subgraph
     "src/gideon/agents/mistakebook.py",      # weekly offline blind review of the mistake book
+    "src/gideon/agents/mbquality.py",        # local person-name recognition before mistake-book export
     "src/gideon/doctor/run.py",              # correction expert: weak-signal local re-check + cloud mitigation / root cause
+    "src/gideon/doctor/family.py",           # corrected answers for family members
+    "src/gideon/sitelogin/intent.py",        # which source "I logged in to X" means
+    "src/gideon/voice/rewrite.py",           # rewrite announcements as spoken text and pick the tone
 }
 
 

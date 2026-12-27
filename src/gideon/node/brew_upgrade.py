@@ -420,6 +420,22 @@ def _tail(path):
         return "(log unreadable: %s)" % e
 
 
+def dev_harness_says_dormant(paths):
+    """A dev-harness marker on this machine explicitly says dormant (`dormant` is boolean true; same test as devharnesscut on server, unreadable = awake).
+    Only files named dormancy.json are read."""
+    for path in paths:
+        if os.path.basename(str(path)) != "dormancy.json":
+            continue
+        try:
+            with open(os.path.expanduser(str(path)), encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("dormant") is True:
+            return True
+    return False
+
+
 def apply(p, run=sh, popen=subprocess.Popen, brew="", clock=time.time, resolve=real_keg):
     """Fresh read before acting (no auto update): the "target + outdated dependencies upgraded along" and their versions
     must exactly match the plan (`expect`), the dependencies' installed / in-use kegs must match the plan
@@ -466,6 +482,10 @@ def apply(p, run=sh, popen=subprocess.Popen, brew="", clock=time.time, resolve=r
     if moved:                                               # after ps: also sees links switched by a brew that started and exited before it
         return {"changed": "dependency in-use keg changed right before start (%s); nothing done" % ", ".join(moved),
                 "after": installed(brew, p["pkg"], run)}
+    marks = p.get("dev_harness_markers") or []                   # node / pm2: this machine must read dormancy too, server's copy may be stale
+    if marks and not dev_harness_says_dormant(marks):
+        why = "cannot read the dev-harness dormancy marker on rusty (swscan.toml [devharness] marker_files), treating it as awake (node / pm2 belong to it); nothing done"
+        return {"changed": why, "after": installed(brew, p["pkg"], run)}
     wait = t - (clock() - start)                            # pre-checks count against the budget so the whole call stays within the caller's ssh timeout
     if wait < MIN_WAIT:
         return {"changed": "pre-checks used %d s, not enough left to wait for brew; nothing done" % (t - wait),

@@ -17,19 +17,32 @@ reach the photo in the phone gallery album … Please attach the photo in chat".
    null, or unreadable) -> don't send. `ls` the album (filename order, <= 10 images, must equal `photos` if given) + `content query` the media store: each must be indexed; cell time
    = `datetaken` (ms, else `date_modified` s), converted to local time by **the phone's own** `date -d @seconds`. Same second as any other image, or 30 / 60 minutes
    apart with the same wall-clock time on the phone (DST fall-back) -> failed.
-3. Re-read the chat page (the media query takes seconds); Muse awaiting "Allow", or the "照片" (Photos) menu item's spot covering a tappable control -> no blind tap, failed. Tap "add attachment", re-check
+3. Re-read the chat page (the media query takes seconds). If the "照片" (Photos) menu item's spot covers a tappable control (quick replies at the end of a
+   Muse message, the previous image sent) -> scroll the chat back to move it out of the way (scroll only, never tap, at most `UNCOVER_TRIES` times; not
+   while Muse awaits "Allow" or is generating); still covered, or "Allow" pending -> no blind tap, failed. Tap "add attachment", re-check
    the chat page underneath for the same two conditions (if wrong, tap "+" again to close the menu), then tap "照片" at the offset `MENU_PHOTOS_DX/DY` from the button's top-left — **the menu isn't in the dump**.
    Read back that the system PhotoPicker really opened.
 4. On the "Photos" tab cell content-desc = "拍摄于 2026年12月4日 上午10:58:37的照片" (English "Photo taken on …" also recognized; no seconds = not recognized), sorted new -> old:
    find and tap images in filename order, reading back after each "that cell selected and 'Add (N)' = number selected"; several cells with the same label on screen -> no tap; newer than everything on screen -> scroll back, older -> scroll down,
-   in between but missing = not in the picker; cells covered by the bottom bar are scrolled into view first. Any wrong step -> tap "Cancel", failed.
-5. Tap "Add" -> input box rendered with exactly N "remove attachment" buttons above it; mismatch -> remove them one by one, failed. Then typing and read-back as in `muse-chat.md`; a read-back mismatch also removes attachments.
+   in between but missing = not in the picker; cells covered by the bottom bar are scrolled into view first. Scrolling back uses a slow drag of about one row (the picker is a
+   bottom sheet; a large fling past the top drags the whole sheet away). Any wrong step -> tap "Cancel", failed.
+5. Tap "Add" -> input box rendered and **exactly N attachments counted** above it (next section); mismatch or can't count -> remove them one by one, failed. Then typing and read-back as in `muse-chat.md`; a read-back mismatch also removes attachments.
    Removal must read back that they're gone from the chat page; unreadable never counts as cleared, and the message honestly says "may still be there" (the next message is blocked by the leftover-attachment gate).
-6. Sent confirmation additionally requires cleared attachments; count the "图片" (image) nodes in **the newly appeared** same-text bubble (`photos_seen`, max while waiting for the reply). If the reply pushed it off screen:
+6. Sent confirmation additionally requires cleared attachments; read the image count of **the newly appeared** same-text bubble (`photos_seen`, max while waiting for the reply): for one image it is the number of "图片" (image) description nodes; several form a 2×2 grid where the description "图片，i/N" gives N (beyond 4, the 4th cell shows "+K" and reads "另外K张图片" (K more images), so there is not one node per image). If the reply pushed it off screen:
    scroll to the bottom, search upward for the first same-text bubble (newest); count it if its text is >= `IMAGE_MARGIN` from the top, else scroll back one small step once more. `verify` requires
    `photos_sent == photos_seen == N`, otherwise the executor records unknown (never resent). The archived gideon row's meta carries album / photos.
 
 Order: tapped by filename; the order the app sends them can't be read from the UI (bubbles show only "图片"). Known: right after sending images the keyboard is still up and `truncated` occasionally reports true falsely.
+
+## Counting attachments: the strip scrolls horizontally
+
+Only 3 fit fully on screen; from the 4th they are off screen and not in the dump. Cells look identical, so the end of 4 and of 10 look the same: the first and last screens can't give the count.
+Fewer than 3 visible = all on screen; otherwise drag slowly on the thumbnails (5/6 of the cell pitch over 1.5 s: no inertia, actual movement under one cell), accumulating the displacement from how far
+the fully visible "remove attachment" buttons moved (half-scrolled boxes are cropped narrow and not used). When it no longer moves, count = (rightmost cell + total displacement − first cell at start) / pitch + 1.
+The end is only accepted after two drags in a row that don't move (one may be a gesture that didn't register); movement larger than the finger's, or positions not aligning with the pitch -> can't count = don't send. A strip that doesn't fit (more thumbnails than fully visible buttons) and never moves also can't be counted. The start is taken to be the leftmost (observed right after attaching;
+if not, the count only comes out smaller). Before tapping send, count fully again (fling back to the left end, then slow-drag from the start); if not N, clear text and images. Before sending pure text there must be no attachment above the input box.
+A phone error while dragging (send not yet tapped) -> clear text and images, failed.
+Timing (long real chat, 6–7 s per dump): about 90 s for 4 attached images, about 4 minutes for 10.
 
 ## Existing options evaluated
 
@@ -65,3 +78,5 @@ No model: identifying cells, checking selection counts and counting images in bu
 Server -> phone: one listing image attached and sent, receipt succeeded, verify `photos_sent=1 / photos_seen=1`,
 Muse replied "RECEIVED 1 PHOTO". An earlier dev attempt omitted params, raised after tapping send -> unknown, not resent, archived manually after a screen check. Attach-only retest passed after review.
 Publishing uses this step (send photos first, read back N, then "use the N images I just sent") in `idle/publish.py`, owned by gideon-dev.
+
+A later real-device run attached 4 and 10 album images (counted 4 and 10, removal read back); before this counting, 4 images were refused (only 3 read). A real 10-image send got "RECEIVED 10" but the bubble count, then read the old way, was 0 -> unknown, not resent; the grid layout above was then handled.

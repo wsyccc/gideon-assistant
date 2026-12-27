@@ -61,7 +61,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("agent", help="unified agent call (Qwen -> Codex -> Claude, Gideon's own account layer)")
     asub = p.add_subparsers(dest="verb", required=True)
     x = asub.add_parser("status", help="whether each tier / account is usable now (no model calls, no tokens shown)")
-    x = asub.add_parser("sync", help="refetch the local credential copy from the Synology source of truth now (read-only)")
     x = asub.add_parser("run", help="run one agent task and print the JSON result")
     x.add_argument("--name", required=True)
     x.add_argument("--prompt-file", required=True)
@@ -73,8 +72,28 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--cwd", default="", help="working dir (the read tier can only read files inside it; default an empty temp dir)")
     from .face.__main__ import add_commands as face_commands     # family face recognition: subcommands registered in gideon.face.__main__
     face_commands(sub.add_parser("face", help="family face recognition: enroll / propose / name / purge / status / recognize (see docs/design/face-id.md)"))
+    p = sub.add_parser("demo", help="try it on a pretend home: no devices, no accounts, nothing left behind")
+    p.add_argument("--serve", action="store_true", help="keep the pretend home running and print commands to try")
+    p.add_argument("--port", type=int, default=0)
+    p = sub.add_parser("setup", help="your own installation: writes ~/.config/gideon/site.toml (and gateway.toml for a model server)")
+    p.add_argument("--name", default="", help="how you are called")
+    p.add_argument("--ha-url", default="", help="Home Assistant address, e.g. http://homeassistant.local:8123")
+    p.add_argument("--ha-token-file", default="", help="file (mode 600) holding a long-lived access token")
+    p.add_argument("--climate", default="", help="thermostat for ha.climate_set, e.g. climate.living_room")
+    p.add_argument("--cover", default="", help="curtain for ha.cover_set")
+    p.add_argument("--model-url", default="", help="OpenAI-compatible server for `gideon ask`, e.g. http://127.0.0.1:11434/v1")
+    p.add_argument("--model", default="", help="model name on that server")
+    p.add_argument("--replace", action="store_true", help="overwrite existing files")
     p = sub.add_parser("receipts", help="recent execution receipts")
     p.add_argument("--limit", type=int, default=20)
+    p = sub.add_parser("readback", help="deferred read-back of write capabilities (docs/design/executor-writeflow.md)")
+    rsub = p.add_subparsers(dest="verb", required=True)
+    x = rsub.add_parser("tick", help="resume read-backs that are due, one by one (every minute on server, config/services.toml); prints JSON")
+    x.add_argument("--limit", type=int, default=50)
+    x = rsub.add_parser("recheck", help="re-judge an unknown receipt later: read back once only (⛔ re-run), took effect → succeeded")
+    x.add_argument("request_id")
+    x = rsub.add_parser("show", help="show one receipt (with read-back stage / count / next time)")
+    x.add_argument("request_id")
     cp = sub.add_parser("catalog", help="expert capability catalog: who can do it, whether / how it is wired -- read-only queries; "
                                         "collection / refresh via bin/gideon-dev catalog")
     csub = cp.add_subparsers(dest="verb", required=True)
@@ -93,7 +112,14 @@ def main(argv=None) -> int:
     if a.cmd == "face":
         from .face.__main__ import run as face_run
         return face_run(a)
-    reg = C.registry()
+    if a.cmd in ("demo", "setup"):
+        from . import demo
+        return demo.demo(a.serve, a.port) if a.cmd == "demo" else demo.setup(a)
+    try:
+        reg = C.registry()
+    except C.ConfigError as e:
+        print(f"⛔ {e}", file=sys.stderr)
+        return 2
     if a.cmd == "experts":
         for e in reg.experts:
             n = sum(1 for c in reg.capabilities if c.expert == e.id and c.enabled)
@@ -140,11 +166,11 @@ def main(argv=None) -> int:
             ex = Executor(reg, Store())
             ex.recover()
             r = agent.handle(a.text, principal_kind=kind, principal_id=pid, message_id=mid, llm=llm, executor=ex)
-        except LLMUnavailable as e:      # Qwen busy / unavailable -> degrade to Codex -> Claude text answers (no tools); only then suggest running directly
+        except LLMUnavailable as e:      # Qwen busy / unavailable -> degrade to cloud Codex -> agy -> Claude text answers (no tools); only then suggest running directly
             from .agents import runner as AR
             from .agents.high import scrub_for_cloud
             res = AR.run_agent(AR.AgentTask(name="gideon-ask-fallback", prompt=scrub_for_cloud(a.text), expect="text",
-                                            tools="none", timeout_sec=240), chain=("codex", "claude"))
+                                            tools="none", timeout_sec=240), chain=AR.CLOUD_CHAIN)
             if res.ok:
                 print(res.text)
                 return 0
@@ -174,10 +200,6 @@ def main(argv=None) -> int:
         if a.verb == "status":
             _print(AR.status())
             return 0
-        if a.verb == "sync":
-            r = AR.sync()
-            _print(r)
-            return 0 if r["ok"] else 1
         task = AR.AgentTask(name=a.name, prompt=Path(a.prompt_file).read_text(encoding="utf-8"), expect=a.expect,
                             required_keys=tuple(k for k in a.keys.split(",") if k), marker=a.marker,
                             tools=a.tools, timeout_sec=a.timeout, cwd=Path(a.cwd).resolve() if a.cwd else None)
@@ -185,6 +207,20 @@ def main(argv=None) -> int:
         _print({"ok": r.ok, "backend": r.backend, "data": r.data, "text": r.text if not r.data else "",
                 "attempts": [x.__dict__ for x in r.attempts]})
         return 0 if r.ok else 1
+    if a.cmd == "readback":
+        from .core import writeflow as WF
+        ex = Executor(reg, Store())
+        if a.verb == "show":
+            rec = ex.store.get(a.request_id)
+            _print(rec.as_dict() if rec else {"error": f"no receipt {a.request_id}"})
+            return 0 if rec else 1
+        if a.verb == "recheck":
+            st, msg = WF.recheck(ex, a.request_id)
+            _print({"request_id": a.request_id, "status": st, "message": msg})
+            return 0 if st == "succeeded" else 1
+        out = WF.tick(ex, limit=a.limit)
+        _print(out)
+        return 1 if out.get("errors") else 0
     if a.cmd == "receipts":
         _print([r.as_dict() for r in Store().recent(a.limit)])
         return 0

@@ -24,6 +24,8 @@ from __future__ import annotations
 import re
 
 CAP_READ, CAP_SEND = "gmail.read_thread", "gmail.send_reply"
+CAP_NEW = "gmail.send"                       # send new mail on behalf / multiple recipients / cc / any attachment
+SENDS = (CAP_SEND, CAP_NEW)                  # capabilities that send mail: confirm card accepts only Alex, never expires
 OWNER = "alex"
 INTENT_RE = re.compile(
     r"(帮我|替我|你|给我|直接)\s*回|回(复|信|邮件|一封|她|他|老师|一下|过去|给她|给他)|reply|"
@@ -34,10 +36,14 @@ MAX_BODY = 1500                    # = gideon.connectors.gmail.MAX_BODY (test_ma
 CJK_RE = re.compile(r"[\u3400-\u9fff]")
 DRAFT_ASK = ("\n\n【只做一件事】按上面 Alex 这句话的意思、照他旧回信的口吻,写英文回信正文全文(从称呼写到落款)。"
              '只输出 JSON:{"body": "<正文>"},⛔ 不要别的字、不要中文。')
-DRAFTED_NOTE = "按你的意思起草好了回信(收件人和回哪封是从原邮件里取的),全文在下面,你确认我就发。"
+DRAFTED_NOTE = "回信全文和收件人都在确认卡上。"
+CALENDAR_AFTER = "邮件在 Gmail「已发送」中读回后，才执行卡上列出的日历操作。"
+CALENDAR_MISSING = "这次还没有准备好日历操作。"
+CALENDAR_REQUEST_RE = re.compile(r"(?:建|加|写|更[新改]|改|移|调[整换]|挪|取消|删).{0,10}(?:日历|日程)|(?:日历|日程).{0,10}(?:建|加|写|更[新改]|改|移|调[整换]|挪|取消|删)")
 
 
 ASK_STATUS_RE = re.compile(r"回(复|信|邮件)?(了|过)(吗|没|么|没有)|回没回|有没有回|回了没")
+SELF_SEND_RE = re.compile(r"(?:我|我们)自己\s*(?:来)?发|只要.{0,6}(?:范例|模板)")
 # Words containing 回 ("reply") that aren't about replying: strip them before intent matching (回答 "answer" vs a real
 # request "回家前帮我回一下" = "reply for me before going home").
 # Don't add words like 回收 / 回报 (recycle / repay): they would swallow real replies such as "回收到" (reply: received)
@@ -107,8 +113,8 @@ def prefetch(run_read, tgt: dict) -> tuple[str, dict]:
 
 
 def pinned(fixed: dict | None) -> dict:
-    """prefetch result → the part pinned into reply args (only to / in_reply_to)."""
-    return {k: v for k, v in (fixed or {}).items() if k in ("to", "in_reply_to")}
+    """prefetch result → the part pinned into reply args (only to / in_reply_to / attachments carried by code; also the original subject when revising a new mail)."""
+    return {k: v for k, v in (fixed or {}).items() if k in ("to", "in_reply_to", "attachments", "subject")}
 
 
 def _block(tgt: dict, fixed: dict, r: dict | None, err: str) -> str:
@@ -145,11 +151,16 @@ def _block(tgt: dict, fixed: dict, r: dict | None, err: str) -> str:
 def fill(held_args: dict, fixed: dict) -> dict:
     """Model-supplied gmail.send_reply args: to / in_reply_to overridden by code values; subject dropped (stay in thread).
     If code has no in_reply_to (prefetch failed), the model's is dropped too — pin_thread looks up the recipient's latest
-    mail; never trust a thread chosen by the model."""
+    mail; never trust a thread chosen by the model.
+    Attachments only as carried by code: any attachments the model supplies are dropped."""
+    held_args = {k: v for k, v in held_args.items() if k != "attachments"}
     if not fixed.get("to"):
         return held_args
     out = {k: v for k, v in held_args.items() if k not in ("subject", "in_reply_to")}
-    return {**out, **pinned(fixed)}
+    new = pinned(fixed)
+    if new.get("subject") and held_args.get("subject"):        # revising a new mail: the subject may be changed
+        new["subject"] = held_args["subject"]
+    return {**out, **new}
 
 
 def read_fail_text(fixed: dict) -> str:
@@ -158,10 +169,24 @@ def read_fail_text(fixed: dict) -> str:
 
 
 REFUSE = "这次没读到原邮件,⛔ 不起草也不挂回信;把读 Gmail 失败的那一步如实告诉 Alex。"
+REFUSE_NEW = ("这封没有挂起:新邮件的收件人由系统从原话和 Gmail 往来里定,⛔ 你不能自己填。"
+              "请 Alex 直接说「给 <名字或邮箱> 发邮件,说…」。")
 
 
 def drafted(held: list) -> bool:
     return any(h.get("cap") == CAP_SEND for h in held)
+
+
+def sends_mail(items: list) -> bool:
+    return any(h.get("cap") in SENDS for h in items or ())
+
+
+def calendar_write(item: dict) -> bool:
+    return item["cap"].startswith("calendar.")
+
+
+def usable_body(body: str) -> bool:
+    return bool(body and len(body) <= MAX_BODY and not CJK_RE.search(body) and re.search(r"[A-Za-z]{2}", body))
 
 
 NUDGE = ("\n\n【系统提示】上一次你没有调用 gmail__send_reply 起草回信。Alex 已经说了要回,收件人和原邮件上面都给了:"
@@ -199,14 +224,12 @@ def draft_body(prompt: str, run_agent=None, chain=None) -> str:
     if run_agent is None:
         from gideon.agents.runner import run_agent
     task = AgentTask(name="elsa-mail-draft", prompt=scrub_for_cloud(prompt + DRAFT_ASK), expect="json", required_keys=("body",),
-                     tools="none", timeout_sec=240)
+                     tools="none", timeout_sec=240, no_search=True)   # mail text never goes into agy's un-disableable search
     res = run_agent(task, **({"chain": tuple(chain)} if chain else {}))
     if not res.ok:
         return ""
     body = str((res.data or {}).get("body") or "").strip()
-    if not body or len(body) > MAX_BODY or CJK_RE.search(body) or not re.search(r"[A-Za-z]{2}", body):
-        return ""
-    return body
+    return body if usable_body(body) else ""
 
 
 def pin_note(message: str) -> str:

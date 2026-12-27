@@ -192,12 +192,12 @@ def test_linkless_material_named_with_source_and_date():
     # fails if: link-less material gets "()" / ids cited in "uncertain" are missing from source lines / linked material
     # passes without its link
     ms = mats()
-    ms.append(BP.Material(7, "wechat", "郑老师VIP群 群友A 11-29 21:40", "Best Buy 礼品卡 Shoppers 有 20 倍", "", "2026-11-29T21:40:00-08:00"))
+    ms.append(BP.Material(7, "wechat", "示例VIP群 群友A 11-29 21:40", "Best Buy 礼品卡 Shoppers 有 20 倍", "", "2026-11-29T21:40:00-08:00"))
     d = good()
     d["unsure"] = ["群里说 Shoppers 有 20 倍积分,没核实〔7〕"]
     plan = BP.make_plan(d, ms, country="CA", tax_rate=TAX, vals=VALS)
     text = render(plan, ms)
-    assert "〔7〕郑老师VIP群 群友A 11-29 21:40(微信群 · 11月29日)" in text.replace("wechat", "微信群") or "〔7〕郑老师VIP群" in text
+    assert "〔7〕示例VIP群 群友A 11-29 21:40(微信群 · 11月29日)" in text.replace("wechat", "微信群") or "〔7〕示例VIP群" in text
     assert "()" not in text and BP.problem(text, plan, ms, table(), RES, EXTRA) is None
 
 

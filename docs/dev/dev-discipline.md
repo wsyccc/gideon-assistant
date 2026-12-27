@@ -13,6 +13,7 @@
 - `AGENTS.md` (dev entry, hard-gate table) and `REVIEW_GUIDE.md` (iron rules, definition of done)
 - `rules/INDEX.md` global rules; for the files you will change run `bin/gideon-dev context --files <paths…>` to build the read pack (matching feature cards in `docs/features/`, path rules, open backlog items on those cards)
 - The design docs referenced by the card's `design` (`docs/design/`) and `docs/dev/workflow.md` (an idea from chat to production)
+- Graph check at the start, `docs/design/langgraph-start.md`: before designing, judge whether to use a LangGraph graph; prefer one, reuse the common parts first (done needs a 「用图:」/「不用图:」 receipt)
 - `progress.md` (where things stand, what needs Alex) and `bin/gideon-dev backlog list` (open backlog)
 - Knowledge cards: `bin/gideon-dev knowledge recall <keywords> --expert <yourself>` (also recall gideon-dev's general pitfalls)
 - Dev handbook `docs/dev/runtime.md`, `docs/dev/placement.md`, `docs/dev/agents.md`, `docs/design/agents.md`, `docs/reference/dev-harness-lookup.md`

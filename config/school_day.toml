@@ -45,3 +45,8 @@ days = ["TH"]
 start = "15:00"
 end = "17:00"
 location = "6431 Birch Rd, Example City, BC V0X 1A1, Canada"
+
+# Activities following school days (bl-20172a16, doc: docs/design/school-follow.md): an iCloud series carrying X-GIDEON-FOLLOWS:<name>
+# appears only on days these segments appear (no EXS school / not yet scheduled days are EXDATEd, ending with the school year), maintained by the daily school-day reconcile.
+[follow]
+exs = ["exs-mth", "exs-fri"]

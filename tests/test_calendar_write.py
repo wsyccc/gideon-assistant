@@ -851,3 +851,47 @@ def test_notes_append_follows_overrides_and_crlf_does_not_break_lines():
     assert len(descs) == 2 and all(d.endswith("改到 Maplewood\n带琴谱") for d in descs)
     assert "\r" not in I.escape_text("a\r\nb\rc") and I.escape_text("a\r\nb\rc") == "a\\nb\\nc"
     assert W._fields({"notes_append": "x\r\ny"})["notes_append"] == "x\ny"
+
+
+def test_update_event_expect_start_refuses_when_moved_since_read(setup):
+    # Red if: the event was moved to another day between the caller's lookup and the PUT, yet the absolute start is still written by the old date and the new ETag lets it overwrite
+    ex, fake = setup
+    _put_single(fake, "gideon-one", "课", datetime(2026, 11, 5, 21, 15, tzinfo=timezone.utc))     # now at 11-05 13:15
+    p = {"uid": "gideon-one", "start": "2026-10-31T14:30:00-07:00", "expect_start": "2026-10-31T14:15:00-07:00"}
+    out = go(ex, "calendar.update_event", p, "es-1")
+    assert out.status == "failed" and W.MOVED_MARK in out.message and fake.puts == 0
+    ok = go(ex, "calendar.update_event", {"uid": "gideon-one", "title": "课改名", "expect_start": "2026-11-05T13:15:00-08:00"},
+            "es-2")
+    assert ok.status == "succeeded", ok.as_dict()
+
+
+def test_update_event_expect_start_only_for_series_scope(setup):
+    # Red if: expect_start with a single-occurrence range is silently ignored (the caller thinks it is protected)
+    ex, fake = setup
+    out = go(ex, "calendar.update_event", {"uid": "piano-1", "scope": "occurrence", "location": "x",
+                                           "occurrence": "2026-10-17T17:15:00-07:00",
+                                           "expect_start": "2026-10-17T17:15:00-07:00"}, "es-3")
+    assert out.status == "failed" and "expect_start" in out.message and fake.puts == 0
+
+
+def test_update_event_expect_start_accepts_unmoved_floating_time(setup):
+    # Red if: a floating DTSTART (no timezone) is compared directly with the offset value read back, never equal → refused although not moved
+    ex, fake = setup
+    fake.res[W.href_for("gideon-float")] = ("f1", (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\nBEGIN:VEVENT\r\nUID:gideon-float\r\n"
+        "DTSTART:20261031T141500\r\nDTEND:20261031T150000\r\nSUMMARY:课\r\nSEQUENCE:0\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"))
+    out = go(ex, "calendar.update_event", {"uid": "gideon-float", "location": "别处",
+                                           "expect_start": "2026-10-31T14:15:00-07:00"}, "es-4")
+    assert out.status == "succeeded", out.as_dict()
+
+
+def test_update_event_expect_start_in_the_repeated_dst_hour(setup):
+    # Red if: in the repeated fall-back hour, ZoneInfo and fixed-offset times never compare equal → refused although not moved
+    ex, fake = setup
+    fake.res[W.href_for("gideon-fold")] = ("f1", (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\nBEGIN:VEVENT\r\nUID:gideon-fold\r\n"
+        "DTSTART;TZID=America/New_York:20261101T013000\r\nDTEND;TZID=America/New_York:20261101T023000\r\n"
+        "SUMMARY:课\r\nSEQUENCE:0\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"))
+    out = go(ex, "calendar.update_event", {"uid": "gideon-fold", "location": "别处",
+                                           "expect_start": "2026-11-01T01:30:00-04:00"}, "es-5")
+    assert out.status == "succeeded", out.as_dict()

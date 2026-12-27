@@ -27,8 +27,11 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from gideon.gateway import exhaust as EXH
+from gideon.gateway import mailguard as MG
 
-CHAIN = ("codex", "claude")             # Same as fallback.CLOUD_CHAIN: the Qwen tier was just tried in the tool loop
+#: The Qwen tier was just tried in the tool loop; the chain is defined only in runner
+from gideon.agents.runner import CLOUD_CHAIN as CHAIN
+
 MAX_READS = 8
 READ_ROUNDS = 2                         # Delegated rounds: round 1 code searches Klasso / EXS / cache; one more if the model wants
 TIMEOUT_S = 300
@@ -40,6 +43,16 @@ MAIL_CAP = "gmail.read_thread"
 # - idle.floor_check / idle.scrub_text: Muse public endpoint only (floor price / outbound leak check), useless for Q&A;
 # - calendar.audit_timezone: calendar timezone audit, bulky output, useless for Q&A.
 DENY = frozenset({MAIL_CAP, "feishu.recent_threads", "idle.floor_check", "idle.scrub_text", "calendar.audit_timezone"})
+
+from feishu_bot.fallback import MAIL_MARK
+
+#: Capabilities whose results carry mail content: once in a cloud prompt, never give it to the backend whose web search cannot be turned off (agy)
+PRIVATE_CAPS = frozenset({"gmail.course_notices", "gmail.search"})
+
+
+def private(calls) -> bool:
+    return any(c.get("capability") in PRIVATE_CAPS for c in calls or ())
+
 
 # Cloud-model prompt pieces: Chinese by design (the answer is Chinese text for the family).
 SCHOOL_HINT = ("学校内容多为英文:关键词用英文原词 + 同义词(如活动英文名、dress up / costume、required / invited);"
@@ -82,6 +95,11 @@ class Deep:
     missing: str = ""
     best_guess: str = ""
     backend: str = ""
+
+
+class Answered(str):
+    """A passing reply from the escalation tier; from_cache = the evidence includes school cache entries (if a parent then disputes it, force live reads)."""
+    from_cache = False
 
 
 def _s(v, n: int = 600) -> str:
@@ -250,10 +268,11 @@ PROGRAM_FIELDS = frozenset({"query", "params", "instruction", "instructions", "m
 #: Evidence source names are set by code per capability, never trusted from the model (it may label a calendar quote as Klasso)
 # Source labels appear in family-facing replies (Chinese by design).
 LABEL = {"school.klasso_search": "Klasso", "school.exs_search": "EXS 门户", "school.cache_search": "学校缓存",
-         "calendar.events": "家庭日历", "web.search": "网页", MAIL_CAP: "原邮件"}       # Unlisted ones use the source name from config/answer_sources.toml (label())
+         "calendar.events": "家庭日历", "web.search": "网页", MAIL_CAP: "原邮件", "gmail.course_notices": "课程机构邮件"}       # Unlisted ones use the source name from config/answer_sources.toml (label())
 #: Source priority 1 (teacher messages and portals + their caches): an escalated answer has "high-priority evidence" only if a quote
 #: verifies against these items
 HIGH_CAPS = EXH.SEARCH_CAPS
+CACHE_CAP = "school.cache_search"
 
 
 def _strings(obj, out: list[str], skip=SKIP_FIELDS) -> list[str]:
@@ -352,8 +371,13 @@ def tried_text(calls: list[dict], pin: dict | None = None) -> str:
         got = (((res or {}).get("receipt") or {}).get("result") or res or {}) if isinstance(res, dict) else {}
         if c.get("capability") == MAIL_CAP:
             got = mail_only(got, pin) if pin else {"note": "(邮件内容不带给你)"}
+        elif c.get("capability") in DENY:          # private chat text / floor price etc. read locally never leaves this machine with the fallback
+            got = {"note": "(内容不带给你)"}
         body = json.dumps(got, ensure_ascii=False, default=str)[:1500] if isinstance(res, dict) else ""
-        lines.append(f"- {c.get('capability')} {c.get('args') or ''} → {c.get('status')} {body}")
+        args = c.get("args") or ""
+        if c.get("capability") in DENY and not (c.get("capability") == MAIL_CAP and pin):
+            args = ""          # args may also contain private text (the passage idle.scrub_text checks)
+        lines.append(f"- {c.get('capability')} {args} → {c.get('status')} {body}")
     return "\n".join(lines) or "(什么都没查)"
 
 
@@ -521,6 +545,14 @@ def mail_read_text(payment: str) -> str:
     return f"原邮件我读到了,从原文取到的是:{payment}。别的细节这次没核实,我先不凭通知摘要猜。"
 
 
+def unanswered_mail_text(found: dict) -> str:
+    """Original-email fact question the escalation tier failed to answer, reported by what was read: payment facts -> only the facts; read but not verified; not read."""
+    if found.get("payment"):
+        return mail_read_text(found["payment"])
+    return ("原邮件我读到了,但这次的回答没能跟原文核对上,我先不凭通知摘要猜。过一会儿再问我一次,我重新核对。"
+            if found.get("read") else MAIL_UNREAD_TEXT)
+
+
 def honest(reply: str, calls: list[dict]) -> str:
     """Escalation produced nothing valid: Qwen's reply + an honest code summary of what was searched (never a bare "not sure")."""
     did = EXH.searched_summary(calls)
@@ -529,15 +561,18 @@ def honest(reply: str, calls: list[dict]) -> str:
 
 def escalate(question: str, ctx_text: str, reply: str, calls: list[dict], *, reg, read_fn=None, run=None,
              now: datetime | None = None, exclude=(), accept=None, mail: dict | None = None,
-             seed: tuple[str, ...] | None = None, found: dict | None = None) -> str | None:
-    """Re-check via Codex -> Claude: round 1 code seeds reads of the question's domain sources (school = Klasso / EXS / cache search;
+             seed: tuple[str, ...] | None = None, found: dict | None = None, images: tuple[str, ...] = (),
+             no_search: bool = False) -> str | None:
+    """Re-check via the cloud chain (`runner.CLOUD_CHAIN`, ordered at call time): round 1 code seeds reads of the question's domain sources (school = Klasso / EXS / cache search;
     plus model requests); if the model wants more, one more delegated round. A failing tier moves to the next; all fail = None.
     exclude: forbidden capabilities (parent disputed the cache -> school.cache_search: not run, its results not used for verification);
     accept(text, deep) -> bool: caller's exit gate (e.g. source-priority check_reply); failing = tier fails.
     mail: original email of the Gmail-notification thread root (mailreply.target result); present = add gmail.read_thread pinned to it.
     seed: round-1 seed sources (question domain, `exhaust.seed_caps`); None = the three school search sources (school questions).
+    images: image paths shown to the cloud with the question (needed when covering for an unfinished local-model answer).
     found: empty dict from the caller; payment facts read from the pinned email are written to found["payment"] (reads by the
-    escalation tier are not in Qwen's r.calls; the bot's keep_payment exit relies on it to fill in / correct)."""
+    escalation tier are not in Qwen's r.calls; the bot's keep_payment exit relies on it to fill in / correct); read but no payment fact obtained sets found["read"].
+    The returned reply carries `from_cache` (whether the evidence includes school cache entries)."""
     from gideon.agents.base import AgentTask
     from gideon.agents.high import scrub_for_cloud
     from gideon.timeutil import home_tz
@@ -564,7 +599,8 @@ def escalate(question: str, ctx_text: str, reply: str, calls: list[dict], *, reg
         mail=("\n这个话题的根是一封 Gmail 通知:系统会替你读原邮件(gmail.read_thread,参数系统定,只读这一封),"
               "金额 / 扣款方式 / 卡号尾号 / 时间从原文里取,evidence 的 quote 摘原邮件原话;⛔ 不许向家长要发件人 / 邮箱 / 转发邮件。") if pin else ""))
     task = AgentTask(name="elsa-deep-answer", prompt=prompt, expect="json", required_keys=("answer",),
-                     tools="none", timeout_sec=TIMEOUT_S)
+                     tools="none", timeout_sec=TIMEOUT_S, no_search=no_search or bool(pin) or private(calls) or MAIL_MARK in prompt,   # never give mail content to agy (its search cannot be turned off)
+                     images=tuple(images))
     pool0 = pool_of(calls, exclude, pin.get(MAIL_CAP))
     if read_fn is not None and pin:                 # Delegated original-email reads also only pass the pinned email to the cloud
         raw_read = read_fn
@@ -575,32 +611,61 @@ def escalate(question: str, ctx_text: str, reply: str, calls: list[dict], *, reg
                 return got
             got = mail_only(got, pin[MAIL_CAP])
             pay = next((str(m["payment"]) for m in (got or {}).get("messages") or () if m.get("payment")), "")
-            if pay and found is not None:
-                found["payment"] = pay
+            if found is not None and any(m.get("read", True) for m in (got or {}).get("messages") or ()):   # read=False = too big / unparseable
+                found.update({"payment": pay} if pay else {"read": True})
             return got
-    start = 0
-    while start < len(CHAIN):
-        res = run_agent(task, chain=CHAIN[start:])
-        if not res.ok:
-            return None
-        here = CHAIN.index(res.backend) if res.backend in CHAIN[start:] else len(CHAIN) - 1
-        data = res.data or {}
-        got, cur, done = [], task, []
-        for rnd in range(READ_ROUNDS if read_fn is not None else 0):
-            reads = [r for r in valid_reads(data.get("reads"), caps, question, seed=rnd == 0, pin=pin, seed_caps=seeds)
-                     if r not in done]
-            if not reads:
-                break
-            done += reads
-            cur, more = _with_reads(cur, reads, read_fn, last=rnd == READ_ROUNDS - 1)
-            got += more
-            res = run_agent(cur, chain=(CHAIN[here],))
-            data = (res.data or {}) if res.ok else {}
-        d = parse(data, pool0 + got, CHAIN[here])
-        if d is not None and (accept is None or accept(render(d), d)):
-            return render(d)
-        start = here + 1
-    return None
+    if read_fn is not None:                         # a sender filled in by the cloud still only counts from sources
+        known = [question, ctx_text, *(MG.evidence(c.get("args") or "", c.get("result"))
+                                       for c in calls if c.get("status") in ("succeeded", "ok"))]
+        read_fn = MG.guarded(read_fn, known, pin)
+    from gideon.agents.runner import active_chain
+
+    from feishu_bot import readflow
+    # order as of now (before month end claude precedes agy): escalate by it, never index the static CHAIN
+    return readflow.run(DeepReading(task, active_chain(CHAIN), run_agent, read_fn=read_fn, caps=caps, question=question, pin=pin,
+                                    seeds=seeds, pool=pool0, accept=accept))
+
+
+@dataclass
+class DeepReading:
+    """Deep-answer hooks on the "read material + escalate" subgraph (`readflow`): each tier delegates at most `READ_ROUNDS` rounds, failure moves to the next, the last is not asked again."""
+    task: object
+    chain: tuple
+    run: object
+    read_fn: object
+    caps: dict
+    question: str
+    pin: dict
+    seeds: tuple
+    pool: list
+    accept: object
+    retry_last = False
+
+    @property
+    def rounds(self) -> int:
+        return READ_ROUNDS if self.read_fn is not None else 0
+
+    def prepare(self, why: list):
+        return self.task
+
+    def fresh(self) -> None:
+        pass
+
+    def wants(self, data: dict, rnd: int, done: list) -> list:
+        """What the model wants read (round 1 code adds the sources); what this tier already ran is not run again."""
+        got = valid_reads(data.get("reads"), self.caps, self.question, seed=rnd == 0, pin=self.pin, seed_caps=self.seeds)
+        return [r for r in got if r not in done]
+
+    def attach(self, task, reads: list, rnd: int):
+        return _with_reads(task, reads, self.read_fn, last=rnd == self.rounds - 1)
+
+    def judge(self, s: dict) -> dict:
+        d = parse(s["data"], self.pool + s["got"], self.chain[s["here"]])
+        if d is None or (self.accept is not None and not self.accept(render(d), d)):
+            return {"verdict": "rejected"}
+        out = Answered(render(d))
+        out.from_cache = any(e["cap"] == CACHE_CAP for e in d.evidence)
+        return {"verdict": "accepted", "out": out}
 
 
 def _with_reads(task, reads, read_fn, last: bool = True):
@@ -617,4 +682,4 @@ def _with_reads(task, reads, read_fn, last: bool = True):
     i = task.prompt.rindex("\n只输出一个 JSON")
     prompt = task.prompt[:i] + f"\n【系统已代跑的只读能力结果】\n{blob}\n{tail}" + task.prompt[i:]
     items = [it for g in got if "result" in g for it in items_of(g["cap"], g["result"])]      # Only items actually read; never params / errors
-    return replace(task, prompt=prompt), items
+    return replace(task, prompt=prompt, no_search=task.no_search or any(c in PRIVATE_CAPS for c, _ in reads)), items

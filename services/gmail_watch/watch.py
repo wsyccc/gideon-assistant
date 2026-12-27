@@ -69,6 +69,9 @@ CAL_SEEN = "日历:这个安排已处理过"
 PRIV_MARK = "alex.pl"                                       # recipient marker for the private-link DM to Alex (category gmail.private, DM only)
 PRIV_FAIL = "alex.pl!"                                      # each entry in the delivery record = one definite DM failure (next attempt uses a new request_id)
 PRIV_TRIES = 3                                               # give up after this many definite failures (⛔ a mail must not stay stuck forever)
+CALDIFF_MARK = "alex.cd"                                    # schedule-change diff confirm card: recorded in done once finished, retries don't re-push the summary
+CALDIFF_FAIL = "alex.cd!"                                   # count of retryable failures of the schedule card (give up at the cap, don't block later mail)
+CALDIFF_TRIES = 3
 PROMPT_LINKS = 12                                            # max code-extracted links listed in the prompt
 FALLBACK_NOTE = "(Klasso 监看这段时间没抓到这条,由 Klasso 的通知邮件兜底推送)"
 MAYBE_DUP_NOTE = "(Klasso 监看这时候也看到过这个会话的消息,但核对不上是不是同一条已推过,由 Klasso 的通知邮件再推一次,可能重复)"
@@ -590,24 +593,14 @@ def cal_known_line(e: dict) -> str:
     return f"日历:家庭出行日历 {d} {when} 已有「{e.get('summary') or ''}」,不用再加"
 
 
-# To-do parsing regexes match Chinese / English to-do text (Chinese by design).
-_TODO_DAY = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})|(\d{1,2})\s*月\s*(\d{1,2})\s*日|\b(\d{1,2})/(\d{1,2})\b")
-
-
-_TODO_YEAR = re.compile(r"(\d{4})\s*年")
 _TODO_ADD = re.compile(r"写|加|添|放进|记进|记到|add|put", re.I)
 _TODO_OTHER = re.compile(r"删|取消|改|移|挪|remove|delete|cancel|move|change", re.I)
 
 
 def _todo_days(t: str) -> set[tuple[int, int, int]]:
-    """Dates mentioned in a to-do (year, month, day); year 0 when absent (compare month-day only)."""
-    out = set()
-    yrs = [int(y) for y in _TODO_YEAR.findall(t)]
-    for m in _TODO_DAY.finditer(t):
-        g = m.groups()
-        y, mo, d = (int(g[0]), g[1], g[2]) if g[0] else (yrs[0] if len(yrs) == 1 else 0, g[3], g[4]) if g[3] else (0, g[5], g[6])
-        out.add((y, int(mo), int(d)))
-    return out
+    """Dates mentioned in a to-do (year, month, day); year 0 when absent (compare month-day only). The logic lives only in the entry graph (`msgentry.flow.todo_days`)."""
+    from gideon.msgentry import flow as MF
+    return MF.todo_days(t)
 
 
 def drop_cal_todo(s: dict, day: str) -> dict:
@@ -839,157 +832,140 @@ def flush_notes(state: dict, push, only: str = "") -> int:
     return left
 
 
+def _run_caldiff(cal_diff, h: dict, body: dict, *, child_sender: bool, child_model: bool, conf: dict,
+                 today: date, already_created, done: list, known: dict | None = None) -> dict | None:
+    """Run the schedule-diff confirm card and account for it in done: catch exceptions (no crash loop), give up after CALDIFF_TRIES retryable failures;
+    dry_run records neither CALDIFF_MARK nor failures (a dev dry-run must not make later production rounds skip the card).
+    known (from the entry graph): {"own": calendars Gideon changed itself, "days": days the conversation calendar handled}; passed to cal_diff only if present.
+    cal_diff -> status, or (status, proposals) (production); -> {"card": status, "prop": proposals | None} (the entry graph notes in the summary that a card exists),
+    None when not run this round (already sent / given up)."""
+    if cal_diff is None or CALDIFF_MARK in done:
+        return None
+    if done.count(CALDIFF_FAIL) >= CALDIFF_TRIES:
+        print(f"schedule confirm card not sent after {CALDIFF_TRIES} tries, giving up:{h['subject'][:40]}")
+        done.append(CALDIFF_MARK)
+        return None
+    prop = None
+    try:
+        cd_st = cal_diff(h, body, child_sender=child_sender, child_model=child_model,
+                         conf=conf, today=today, already_created=already_created, **({"known": known} if known else {}))
+        if isinstance(cd_st, tuple):
+            cd_st, prop = cd_st
+    except Exception as e:  # noqa: BLE001
+        print(f"schedule confirm card error ({type(e).__name__}):{str(e)[:120]}")
+        cd_st = "retry"
+    if cd_st in ("skip", "sent", "unknown"):
+        done.append(CALDIFF_MARK)
+    elif cd_st == "dry_run":
+        print(f"schedule confirm card dry-run (completion mark not persisted):{h['subject'][:40]}")
+    else:
+        done.append(CALDIFF_FAIL)
+        if done.count(CALDIFF_FAIL) >= CALDIFF_TRIES:
+            print(f"schedule confirm card not sent after {CALDIFF_TRIES} tries, giving up:{h['subject'][:40]}")
+            done.append(CALDIFF_MARK)
+    return {"card": str(cd_st or ""), "prop": prop if isinstance(prop, dict) else None}
+
+
 def handle_one(h: dict, body: dict, conf: dict, state: dict, today: date, *, c, classify, web, push, cal_write, invest=None,
                klasso=None, now_ts: float = 0.0, defer_dir: Path | None = None, family_cal=None, cal_lookup=None,
-               convo: dict | None = None) -> tuple[str, str]:
-    """→ (result, note); result ∈ pushed / skipped_ad / skipped_klasso / deferred / retry (model unavailable) / partial
-    (some recipients not reached).
-    klasso(sent_ts) → handled / pending / down: handled Klasso mail is not pushed; pending is summarized and stored in
-    state["defer"]; down is pushed with a fallback note. None = no cross-source dedup. defer_dir: images for pending
-    mail are copied here and attached to the fallback push.
-    invest(h, body) → (status, rows): trade recording runs before mute / preference muting, so muted confirmations are
-    still recorded; retry = recording failed, the same mail is retried next run.
-    family_cal(source, model text, today) → [school_family_day.Result]: school family days in school mail (EXS group)
-    are written to the calendar automatically.
-    cal_lookup(day) → that day's family events | None (unreadable): checked before suggesting; if present, say so
-    instead of asking; None = no lookup.
-    convo = config/convo_cal.toml (contacts → calendar keywords); From is our own address → skipped_self (no model, no
-    push)."""
-    if invest is not None:
-        ist, n = invest(h, body)
-        if ist == "retry":
-            return "retry", "trade recording failed (model / DB unavailable)"
-        if ist == "recorded":
-            print(f"trades recorded: {h['subject'][:40]} → {n} rows")
-    if is_self_mail(h, conf):                                # ⓪ self-sent (reply / to self / self-test): no push; correspondence is convo-cal's job
-        return "skipped_self", f"{h['subject'][:40]} (From is our own address)"
-    m = mute_hit(h, conf)
-    if m:                                                    # ① never-push list: record only, no model
-        return "skipped_mute", f"{h['subject'][:40]}(mute:{m})"
-    ppc = conf.get("paypower", {})
-    pp_sender = PP.is_sender(from_domain(h["from_addr"]), ppc)  # PayPower mail: everything but routine is pushed; never swallowed by a model quiet / ad verdict
-    text = str(body.get("text") or "")
-    pp = PP.routine_hit(from_domain(h["from_addr"]), text, ppc) if len(text) < BODY_CHARS and not body.get("truncated") else ""   # truncated body: cannot see it all, do not mute
-    if pp and not exception_hit(h, body, conf):              # ①b PayPower routine top-up / payment (debit 1000 / credit 500, by amount in code): no push, no model
-        return "skipped_mute", f"{h['subject'][:40]} (paypower routine: {pp})"
-    sv = ""
-    if klasso is not None and is_klasso_mail(h, body, conf):
-        sent_ts = min(_ts(h["date"]) or now_ts, now_ts or float("inf"))   # unparsable / future Date (sender clock wrong): treat as just received
-        sv = klasso(sent_ts, klasso_ids(body))                  # handled = klasso-watch handled the same item: body not pushed, calendar still judged (it does not write calendars)
-    by_sender = "school" if sv else child_group_by_sender(h, conf)   # Klasso notification mail (the school) counts as a school-list sender even without config: never swallowed as ad / muted
-    child_sender = bool(by_sender)
-    sent = state["known"].setdefault(h["from_addr"], None)
-    if sent is None:
-        sent = state["known"][h["from_addr"]] = bool(c is not None and IM.has_sent_to(c, h["from_addr"]))
-    hints = {"child_sender": child_sender, "child_kw": child_keyword(h, conf), "known_org": known_org(h, conf), "sent_before": bool(sent)}
-    with tempfile.TemporaryDirectory(prefix="gmail-att-") as td:
-        files = _imgs_to_files(body, Path(td), int(conf.get("limits", {}).get("max_images", 4)))
-        prefs = [str(p.get("text", "")).strip() for p in conf.get("preference", []) if str(p.get("text", "")).strip()]
-        s = analyze(h, body, hints, today, files, classify=classify, web=web, prefs=prefs)
-        if s is None:
-            return "retry", "model unavailable"
-        s = owner_fix(s, h, body)                             # recipient by account: "Sam Lee" in mail to this mailbox is Alex
-        if sv == "handled" and hasattr(klasso, "claim"):        # this mail will not be retried (quiet / ad / skip all end it): claim the evidence now
-            klasso.claim(sent_ts, klasso_ids(body))
-        for e in conf.get("expect", []):                     # weekly reminder: this domain sent mail today
-            dom = str(e.get("domain", "")).lower()
-            if dom and _dom_match(from_domain(h["from_addr"]), [dom]) and today.isoformat() not in state["seen_dom"].setdefault(dom, []):
-                state["seen_dom"][dom] = (state["seen_dom"][dom] + [today.isoformat()])[-20:]
-        child_model = str(s.get("child_related")).lower() == "true"
-        if prefs and not child_sender and not child_model and not pp_sender and str(s.get("verdict")).lower() == "quiet":   # ③ agent verdict; child (list or model) and exception keywords take precedence
-            kw = exception_hit(h, body, conf)
-            if not kw:
-                return "skipped_routine", f"{str(s.get('title') or h['subject'])[:40]}(quiet:{str(s.get('reason') or '')[:80]})"
-        kind = _norm_kind(s)
-        if kind == "ad" and not child_sender and not pp_sender:                # ads from non-listed senders are not pushed (child-related promotions too); listed / Klasso senders are pushed with a "suspected ad" prefix
-            return "skipped_ad", str(s.get("title") or h["subject"])[:40]
-        child = child_sender or str(s.get("child_related")).lower() == "true"
-        actors = child_route(by_sender, s, alex_only_sender(h, conf)) if child else ACTORS_ALEX
-        rid = f"gmail-{hashlib.sha256(h['message_id'].encode()).hexdigest()[:16]}"
-        # Action links: model links are accepted only if present in the source; to-dos that need a click get the real
-        # URL; group pushes carry no credential links, which go to Alex by DM.
-        # Before the calendar decision: private links in calendar notes / suggestions are scrubbed too (⛔ never into
-        # the shared family calendar).
-        # Private links never enter the summary (even Alex-only: the summary passes the plain-language model rewrite,
-        # which may run in the cloud; and the gmail category may be configured for a group); they only go via the
-        # gmail.private DM (three-section form, passed through as-is).
-        s, held = AL.attach(s, list(body.get("actions") or []), allow_private=False)
-        if held:
-            s["_held"] = len(held)
-        decision, val = calendar_decision(s, child, today)
-        fam: list = []
-        if family_cal is not None and child and "group" in actors:      # school mail: family days from the source (subject + body); same request_id across sources writes once
-            try:
-                # a summary that failed the date check (incl. year ambiguity) ⛔ never feeds family days (they fall back to the model's date when the source has none)
-                fam = family_cal(h["subject"] + "\n" + str(body.get("text") or ""), "" if s.get("_date_problems") else SW.model_text(s), today)
-            except SW.FD.ERRORS as e:                      # calendar errors never block the push
-                print(f"family-day calendar write error: {type(e).__name__}: {e}")
-        fam_ok = [r for r in fam if r.status in SW.FD.WRITTEN]            # only written ones count (incl. written by another source / already present / unknown)
-        fam_days = {r.day.isoformat() for r in fam_ok}
-        if decision == "create" and val["date"] in fam_days:            # the model wants a timed event on the same day: the family day is already written as all-day, no second event
-            decision, val = "none", ""
-        elif decision == "suggest" and fam_ok:
-            val = SW.FD.drop_from_suggestion(val)
-            decision = "suggest" if val else "none"
-        pend_cal = val if decision == "create" and sv == "pending" else None   # waiting: keep calendar args and write once decided (⛔ writing first and then dropping the mail = nobody knows)
-        cal_line = ""
-        if decision == "create" and pend_cal is None:
-            cal_line = cal_apply(val, state, cal_write)
-        elif decision == "suggest":
-            kws = convo_keywords(h["from_addr"], convo or {})
-            evs = None
-            if cal_lookup is not None:
-                try:
-                    evs = cal_lookup(date.fromisoformat(str(s["calendar"].get("date") or "").strip()))
-                except ValueError:                              # no valid date from the model: cannot look up, ask as usual
-                    evs = None
-            hit = cal_already(s, evs, kws)
-            if hit is not None:                                 # already written (convo-cal / manual / other source): say so, ⛔ do not ask again
-                cal_line, s = cal_known_line(hit), drop_cal_todo(s, _ev_day_start(hit)[0])
-            else:
-                cal_line = f"建议加入家庭出行日历(未自动写入,需你确认):{val}" + (
-                    "\n(这位老师的改课往来由对话日历跟着,谈定了会自动写)" if kws else "")
-        left = days_left(s, today)
-        if not cal_line and pend_cal is None and left is not None and 0 <= left <= SOON_DAYS:   # calendar pending: do not say "not written" yet
-            cal_line = f"建议加日历提醒(截止还有 {left} 天,未自动写入,需你确认):{str(s.get('title') or h['subject'])[:40]} 截止 {s['deadline']}"
-        fam_new = [r for r in fam if r.status not in ("replayed", "exists")]   # no extra line for ones written by another source
-        fam_line = "\n".join(x for x in SW.FD.lines(fam_new) if x)
-        if sv == "handled":                                     # klasso-watch already pushed the body: post the calendar result / suggestion as one line (family days it wrote = replay, not repeated)
-            cal_note(state, push, "\n".join(x for x in (fam_line, cal_line) if x), str(s.get("title") or h["subject"]), rid, actors)
-            return "skipped_klasso", f"{h['subject'][:40]} (klasso-watch already handled the same item)"
-        s["_pay"] = PL.facts(h["subject"], text)
-        title, text = render(h, s, "\n".join(x for x in (*SW.FD.lines(fam), cal_line) if x), today)
-        if kind == "ad" and child_sender:
-            title = "[疑似广告] " + title
-        priv = private_text(title, held)
-        verdicts = SW.image_verdicts(s, len(files)) if files else []
-        attach = [(p, cap) for p, (cap, ok) in zip(files, verdicts) if ok]
-        if sv == "pending":                                     # wait for klasso-watch: keep the summary; push only if still uncovered after the grace period (resolve_deferred)
-            kept = []                                           # ⛔ never truncate the queue: each item is pushed / dropped after its grace period, so it is naturally bounded
-            if attach and defer_dir is not None:
-                d = defer_dir / rid
-                d.mkdir(parents=True, exist_ok=True)
-                for p, cap in attach:
-                    shutil.copy2(p, d / p.name)
-                    kept.append([str(d / p.name), cap])
-            state["defer"][h["message_id"]] = {"ts": sent_ts, "ids": klasso_ids(body), "title": title, "text": text, "actors": list(actors),
-                                               "rid": rid, "images": kept, "cal": pend_cal, "cal_line": cal_line, "mail": mail_meta(h),
-                                               "fam_line": fam_line,   # family day written: post this line even if klasso-watch covers the mail later
-                                               "priv": priv, "note": ""}   # presence of the note key = created after the upgrade; the fallback note is chosen once
-            return "deferred", f"{title} (Klasso notification mail, waiting for klasso-watch)"
-        if sv == "down":
-            text += "\n" + (klasso.note(sent_ts, klasso_ids(body)) if hasattr(klasso, "note") else FALLBACK_NOTE)
-        done = list(state["sent"].get(h["message_id"], []))
-        res = push(title, text, rid, attach, done, actors, mail=mail_meta(h))
-    for a, st in res.items():
-        if st in ("succeeded", "unknown") and a not in done:
-            done.append(a)
-    push_private(push, title, priv, rid, done, mail_meta(h))
-    if all(a in done for a in (*actors, *([PRIV_MARK] if priv else []))):
-        state["sent"].pop(h["message_id"], None)
-        return "pushed", f"{title}(→ {'+'.join(actors)};{kind})"
-    state["sent"][h["message_id"]] = done
-    return "partial", f"{title} (delivery {res})"
+               convo: dict | None = None, cal_diff=None, convo_branch=None, ledger=None, claims=None, save=None) -> tuple[str, str]:
+    """One mail = one LangGraph graph (`gmail_flow.MailFlow`; spec: docs/design/gmail-watch-flow.md).
+    -> (result, note); result ∈ pushed / skipped_ad / skipped_self / skipped_mute / skipped_routine / skipped_klasso / deferred /
+    retry (model / trade recording / conversation-calendar branch failed) / partial (some recipients not reached).
+    Every mail to push goes through the family message entry graph (msgentry.flow); convo_branch(h) -> conversation-calendar result | None: mail from a registered teacher (config/convo_cal.toml [[contact]])
+    runs conversation calendar and schedule diff in the same round, merged into one push. ledger: shared handling record (no args -> context manager; None = in-process one).
+    claims: NAS PG claim table (msgentry.claims; None = don't claim): Klasso notification mail is claimed per message before the fallback push.
+    save(): persist recipients before pushing (run passes commit).
+    klasso(sent_ts, ids) -> handled / pending / down: handled Klasso notification mail is not pushed; pending is summarized and stored in state["defer"];
+    down is pushed with a fallback note. None = no cross-source dedup. defer_dir: images for pending mail are copied here and attached to the fallback push.
+    invest(h, body) -> (status, rows): trade recording runs before mute / preference muting; retry = recording failed, the same mail is retried next run.
+    family_cal(source, model text, today) -> [school_family_day.Result]: school family days in school mail (EXS group) are written to the calendar automatically.
+    cal_lookup(day) -> that day's family events | None (unreadable): checked before suggesting; if present, say so instead of asking."""
+    from services.gmail_watch import gmail_flow as GF
+    return GF.handle_mail(_Here(), h, body, conf, state, today, c=c, classify=classify, web=web, push=push, cal_write=cal_write,
+                          invest=invest, klasso=klasso, now_ts=now_ts, defer_dir=defer_dir, family_cal=family_cal, cal_lookup=cal_lookup,
+                          convo=convo, cal_diff=cal_diff, convo_branch=convo_branch, ledger=ledger, claims=claims, save=save)
+
+
+def convo_contact(h: dict, convo: dict | None) -> dict | None:
+    """The sender address is a teacher / organisation registered for the conversation calendar -> that [[contact]] (From address only, ⛔ not the display name)."""
+    a = str(h.get("from_addr") or "").lower()
+    return next((c for c in (convo or {}).get("contact", []) if a and a in [str(x).lower() for x in c.get("emails") or []]), None)
+
+
+def drop_todo_days(s: dict, days) -> dict:
+    """Drop schedule to-dos in "要你做" for days the conversation calendar already handled (logic in `msgentry.flow.drop_todo_days`, shared with klasso-watch)."""
+    from gideon.msgentry import flow as MF
+    return MF.drop_todo_days(s, days)
+
+
+CONVO_TRIES = 3                                               # after this many unfinished conversation-calendar rounds: stop waiting, push the summary (the thread goes to the scheduled round)
+ROUTE_CAP = 300                                               # recipients persisted before pushing: keep at most this many mails (cleared once delivered)
+
+
+# ---------------------------------------------------------------- per-message check of Klasso notification mail
+
+# One message = `"sender: preview..."` + `"full text"` + `(conversation link)`; the full text may contain paired quotes,
+# so end at the following conversation link, ⛔ not at the next quote.
+MAIL_MSG = re.compile(r'"[^"\n]{0,80}?:\s[^"]{0,400}?(?:\.\.\.|…)"\s*"(?P<full>.*?)"\s*\(?\s*https?://app\.klasso\.example/'
+                      r'messaging_app_redirect/c/(?P<conv>conv\.[\w-]{8,})', re.S)
+
+
+MAIL_MSG_LINK = re.compile(r'messaging_app_redirect/c/conv\.[\w-]{8,}')
+
+
+def mail_segments(text: str) -> list[tuple[str, str]]:
+    """Klasso notification mail body -> [(conversation id, full message)]; unknown format -> [] (can't check, rather fall back)."""
+    return [(m.group("conv"), m.group("full")) for m in MAIL_MSG.finditer(str(text or ""))]
+
+
+def mail_all_parsed(text: str, segs) -> bool:
+    """Every message was split out: number of message links (one "View …’s Message" each) = number of segments. Any unsplit (image only / format changed) -> False."""
+    return bool(segs) and len(MAIL_MSG_LINK.findall(str(text or ""))) == len(segs)
+
+
+def mail_claim_keys(text: str) -> list[str]:
+    """Claim key per message in the mail (conversation + full-text fingerprint, the same one klasso-watch computes from the API text).
+    Any message unsplit / too short / too long (no key) -> [] claim nothing: ⛔ never claim only the recognisable ones: once someone else pushed those the whole mail counts as covered
+    and the unrecognised one (e.g. a short "no class tomorrow") is lost."""
+    from gideon.msgentry import claims as C
+    segs = mail_segments(text)
+    keys = [C.body_event_key(cv, t) for cv, t in segs]
+    if not mail_all_parsed(text, segs) or not all(keys):
+        return []
+    return list(dict.fromkeys(keys))
+
+
+def item_key(iid: str) -> str:
+    """Ledger key klasso-watch records when pushing a post (push item key = `item:<post id>`, klasso_api.parse_item; watch.entry_keys)."""
+    return f"klasso.item:item:{iid}"
+
+
+def mail_seen(lg, text: str, ids=(), at: float | None = None) -> str:
+    """Has klasso-watch already pushed every message of this Klasso notification mail (ledger) -> the evidence (non-empty = yes) / "".
+    - Conversation conv.x: the mail is split per message (mail_segments); **each** full text is entirely inside a message klasso-watch recorded under this conversation
+        and pushed within NEAR_S of the mail; old + new messages, or a correction appended to an old body = the new part doesn't match -> no (⛔ one hit must not skip the whole mail).
+        Longer than BODY_CAP after normalising (only the first BODY_CAP chars are stored) / unknown format / a linked conversation with no split message -> no.
+    - Post item.x: klasso-watch recorded it by push item key when pushing (pushed / convo-said), within NEAR_S of the mail."""
+    from gideon.msgentry import ledger as L
+    ids = [str(i) for i in ids or () if i]
+    if not ids:
+        return ""
+    convs = [i for i in ids if i.startswith("conv.")]
+    for i in (i for i in ids if i.startswith("item.")):
+        rec = lg.item(item_key(i))
+        if rec.get("status") not in ("pushed", "convo-said") or rec.get("by") != "klasso-watch":
+            return ""
+        if at is not None and abs(float(rec.get("ts") or 0) - float(at)) > L.NEAR_S:
+            return ""
+    if convs:
+        segs = mail_segments(text)
+        if not mail_all_parsed(text, segs) or any(cv not in {c for c, _ in segs} for cv in convs):
+            return ""                                       # one unsplit: it can't be checked, ⛔ don't accept the whole mail on the others
+        for cv, t in segs:
+            if len(L.norm(t)) > L.BODY_CAP or not lg.covered([t], by="klasso", ref=cv, at=at):
+                return ""
+    return ",".join(ids)
 
 
 def _drop_defer(state: dict, mid: str, rec: dict) -> None:
@@ -1015,54 +991,16 @@ def _cal_still_valid(cal: dict | None, today: date | None) -> dict | None:
         return None
 
 
-def resolve_deferred(state: dict, klasso, push, cal_write=None, save=lambda: None, today: date | None = None) -> int:
-    """Klasso notification mail waiting on klasso-watch: covered → dropped; still uncovered after the grace period →
-    push the stored summary once as a fallback (resends only reach missing recipients). save() after each calendar
-    write / note; a crash and rerun never duplicates: calendar request_id `gmail-cal-<key>` and push `<rid>:…` are
-    stable, and the executor replays receipts. → number still undelivered (>0 → exit code 1 this run)."""
-    left = 0
-    for mid, rec in list(state["defer"].items()):
-        if "ids" not in rec:                                # records saved before the upgrade lack ids: recover them from stored body links
-            rec["ids"] = sorted(set(KLASSO_ID.findall(rec.get("text", ""))))
-        v = klasso(float(rec.get("ts") or 0), rec.get("ids") or ())
-        cal = _cal_still_valid(rec.get("cal"), today) if cal_write is not None else None
-        if v == "handled":
-            line = cal_apply(cal, state, cal_write) if cal else rec.get("cal_line", "")
-            line = "\n".join(x for x in (rec.get("fam_line", ""), line) if x)
-            cal_note(state, push, line, (cal or {}).get("title") or rec.get("title", ""), rec["rid"], rec.get("actors") or ACTORS_CHILD)
-            rec["cal"] = None                               # cleared only after the note is recorded; on crash + rerun the calendar replays by request_id and the note is re-recorded
-            if hasattr(klasso, "claim"):
-                klasso.claim(float(rec.get("ts") or 0), rec.get("ids") or ())
-            _drop_defer(state, mid, rec)
-            print(f"Klasso notification mail not pushed (covered by klasso-watch): {rec.get('title', '')[:40]}")
-            continue
-        if v == "pending":
-            continue
-        if cal:                                             # fallback push: write the calendar first and put the result in the body; cleared from the record so resends do not write again
-            rec["cal_line"] = cal_apply(cal, state, cal_write)   # if the fallback push fails and the next run matches, the note uses this written result
-            rec["text"] += "\n" + rec["cal_line"]
-            rec["cal"] = None
-            save()
-        actors = list(rec.get("actors") or ACTORS_CHILD)
-        done = list(state["sent"].get(mid, []))
-        imgs = [(Path(p), cap) for p, cap in rec.get("images") or [] if Path(p).exists()]
-        if not rec.get("note"):                             # the note is chosen once and saved first: resends / reruns keep the same body and the executor replays by request_id (⛔ a changed body would be rejected)
-            legacy = "note" not in rec                      # created before the upgrade (may already have been pushed with the old note): keep FALLBACK_NOTE
-            rec["note"] = FALLBACK_NOTE if legacy or not hasattr(klasso, "note") else klasso.note(float(rec.get("ts") or 0), rec.get("ids") or ())
-            save()
-        note = rec["note"]
-        res = push(rec["title"], rec["text"] + "\n" + note, rec["rid"], imgs, done, tuple(actors),
-                   **({"mail": rec["mail"]} if rec.get("mail") else {}))
-        done += [a for a, st in res.items() if st in ("succeeded", "unknown") and a not in done]
-        push_private(push, rec["title"], rec.get("priv", ""), rec["rid"], done, rec.get("mail"))
-        if all(a in done for a in (*actors, *([PRIV_MARK] if rec.get("priv") else []))):
-            _drop_defer(state, mid, rec)
-            print(f"Klasso notification mail fallback push (unmatched within grace; {'watcher recorded messages around then' if note == MAYBE_DUP_NOTE else 'watcher missed it'}): {rec['title'][:40]}")
-        else:
-            state["sent"][mid] = done
-            left += 1
-            print(f"Klasso notification mail fallback push incomplete ({res}); retrying next run")
-    return left
+def resolve_deferred(state: dict, klasso, push, cal_write=None, save=lambda: None, today: date | None = None,
+                     cal_diff=None, conf: dict | None = None, ledger=None, claims=None) -> int:
+    """Klasso notification mail waiting for klasso-watch = one LangGraph graph (`gmail_flow.DeferFlow`): covered -> dropped;
+    still uncovered after the grace period -> push the stored summary once through the entry graph as a fallback (resends only reach missing recipients; claimed per message first, klasso-watch pushing the same = not pushed).
+    save() after each calendar write / note; a crash and rerun never duplicates: calendar request_id `gmail-cal-<key>` and push `<rid>:…` are stable, the executor replays receipts.
+    If a schedule-diff snapshot was stored before deferring (`rec["cd"]`), cal_diff runs after pend_cal with the real already_created.
+    -> number still undelivered (>0 -> exit code 1 this run)."""
+    from services.gmail_watch import gmail_flow as GF
+    return GF.resolve(_Here(), state, klasso, push, cal_write=cal_write, save=save, today=today, cal_diff=cal_diff, conf=conf,
+                      ledger=ledger, claims=claims)
 
 
 def check_expect(conf: dict, state: dict, now: datetime, push) -> None:
@@ -1082,150 +1020,30 @@ def check_expect(conf: dict, state: dict, now: datetime, push) -> None:
             state["reminded"][name] = day
 
 
+class _Here:
+    """A view of this module's attributes (tests load it by path, not in sys.modules): the graph module gets helpers through it, so monkeypatching W.xxx works."""
+
+    def __getattr__(self, name: str):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
 def run(*, connect, classify, web, push, alert_push, cal_write, state_path: Path, today: date, conf: dict | None = None, now: datetime | None = None, invest=None,
-        klasso_state=None, family_cal=None, cal_lookup=None, convo: dict | None = None) -> int:
-    """klasso_state() → klasso-watch state dict (defaults to its seen.json), for Klasso notification dedup across
-    sources; family_cal: see handle_one (school family days written to the calendar automatically)."""
-    conf = conf or load_conf()
-    if convo is None:
-        try:
-            convo = load_conf(CONVO_CONF)
-        except (OSError, ValueError):
-            convo = {}
-    st = load_state(state_path)
-    state = {"seen": list(st.get("seen", [])), "sent": dict(st.get("sent", {})), "known": dict(st.get("known", {})),
-             "cal": dict(st.get("cal", {})), "uidvalidity": st.get("uidvalidity"), "last_uid": int(st.get("last_uid", 0)),
-             "last_ok_ts": float(st.get("last_ok_ts", 0)), "fails": int(st.get("fails", 0)), "alerted": dict(st.get("alerted", {})), "login_alerted": bool(st.get("login_alerted")),
-             "seen_dom": dict(st.get("seen_dom", {})), "reminded": dict(st.get("reminded", {})), "defer": dict(st.get("defer", {})),
-             "notes": dict(st.get("notes", {})), "ss_claimed": list(st.get("ss_claimed", [])), "trash": list(st.get("trash", [])),
-             "refetch": dict(st.get("refetch", {}))}
-    first = "last_uid" not in st
-    now = now or datetime.now(TZ)
-    sst = (klasso_state or klasso_state_real)()
-    grace_s = float(conf.get("klasso", {}).get("grace_min", KLASSO_GRACE_MIN)) * 60
+        klasso_state=None, family_cal=None, cal_lookup=None, convo: dict | None = None, cal_diff=None, convo_branch=None,
+        ledger=None, claims=None) -> int:
+    """One round = one LangGraph graph (`gmail_flow.RoundFlow`; spec: docs/design/gmail-watch-flow.md).
+    klasso_state() -> klasso-watch state dict (defaults to its seen.json), for cross-source dedup of Klasso notification mail;
+    ledger (no args -> context manager) = shared handling record: messages / posts Klasso pushed are recognised in its notification mail; bodies of fallback-pushed mail are offered to
+    klasso-watch; mail to push goes through the entry graph. Default: in-process (tests / old callers). claims = NAS PG claim table (None = don't claim).
+    family_cal: see handle_one (school family days written automatically)."""
+    from services.gmail_watch import gmail_flow as GF
+    return GF.run_round(_Here(), connect=connect, classify=classify, web=web, push=push, alert_push=alert_push, cal_write=cal_write,
+                        state_path=state_path, today=today, conf=conf, now=now, invest=invest, klasso_state=klasso_state,
+                        family_cal=family_cal, cal_lookup=cal_lookup, convo=convo, cal_diff=cal_diff, convo_branch=convo_branch,
+                        ledger=ledger, claims=claims)
 
-    class KlassoGate:
-        def __call__(self, sent_ts: float, ids=()) -> str:
-            return klasso_verdict(sent_ts, sst, now.timestamp(), grace_s, ids, state["ss_claimed"])
-
-        def note(self, sent_ts: float, ids=()) -> str:      # which fallback note: say "not caught" only if msg_seen confirms it
-            return fallback_note(sent_ts, sst, ids)
-
-        def claim(self, sent_ts: float, ids=()) -> None:    # claim only when the mail is truly finished (skipped / wait dropped): one Klasso message covers one mail
-            state["ss_claimed"] = (state["ss_claimed"] + [klasso_evidence(i, sent_ts, sst, state["ss_claimed"]) for i in ids])[-500:]
-    klasso = KlassoGate()
-
-    def commit() -> None:
-        state["seen"] = state["seen"][-SEEN_CAP:]
-        state["cal"] = dict(list(state["cal"].items())[-CAL_CAP:])
-        save_state(state_path, {**state})
-
-    check_expect(conf, state, now, lambda t, b, r: push(t, b, r).get("alex"))
-    defer_left = flush_notes(state, push) + resolve_deferred(state, klasso, push, cal_write, save=commit, today=now.date())
-    commit()
-    empty_trash(state)                                      # record deletion is saved; now delete the copied images
-    try:
-        c = connect()
-        uv, nxt = IM.select_inbox(c)
-    except IM.MailError as e:
-        if e.kind == "login":
-            if not state["login_alerted"]:
-                # Ops alerts to Alex (Chinese by design).
-                s = alert_push("Gmail 监看登录失效", "Gmail 应用专用密码被拒(可能改了密码或删了应用密码)。重新生成后在 server 存回:\n"
-                               "bin/gideon secret put gmail.app_password --from-file <600 权限的文件>\n(Gideon 只读这个邮箱,不会发信。)", "gmail-alert-login")
-                print(f"login-failure alert: {s}")
-                if s in ("succeeded", "unknown"):
-                    state["login_alerted"] = True
-            commit()
-            return 1
-        state["fails"] += 1
-        print(f"Gmail read failed ({state['fails']} consecutive runs): {e}")
-        if state["fails"] >= FAIL_ALERT_AFTER and state["alerted"].get("fetch") != today.isoformat():
-            s = alert_push("Gmail 监看连续读不到", f"已连续 {state['fails']} 轮连不上 Gmail IMAP:{str(e)[:100]}", f"gmail-alert-fetch-{today.isoformat()}")
-            if s in ("succeeded", "unknown"):
-                state["alerted"]["fetch"] = today.isoformat()
-        commit()
-        return 1
-    state["fails"], state["login_alerted"] = 0, False
-    backfill_after = state["last_ok_ts"]                    # on a UIDVALIDITY change, only backfill mail received after this moment
-    state["last_ok_ts"] = now.timestamp()
-    backfill = False
-    try:
-        if first:                                           # baseline: record the current max UID, no push
-            state.update(uidvalidity=uv, last_uid=nxt - 1)           # last_ok_ts was recorded above
-            print(f"first run: baseline set (UID≤{nxt - 1}), nothing pushed")
-            commit()
-            return 0
-        if state["uidvalidity"] != uv:                      # UIDVALIDITY changed: backfill by date, dedup by Message-ID
-            since = (now - timedelta(days=int(conf.get("limits", {}).get("baseline_days", 3)))).strftime("%d-%b-%Y")
-            print(f"UIDVALIDITY changed ({state['uidvalidity']}→{uv}); backfilling SINCE {since}")
-            uids = IM.uids_since(c, since)
-            state["uidvalidity"], backfill, state["refetch"] = uv, True, {}     # old UIDs are void; pending retries rely on backfill + Message-ID dedup
-        else:
-            uids = IM.uids_after(c, state["last_uid"])
-        uids = sorted(set(uids) | {int(k) for k in state["refetch"]})     # headers read last run but unfinished: may be archived and missing from SEARCH
-        limit = int(conf.get("limits", {}).get("max_per_run", 6))
-        rc, handled = (1 if defer_left else 0), 0
-        for uid in uids:
-            h = IM.fetch_headers(c, uid)
-            if h["gone"] and str(uid) in state["refetch"]:   # headers read last run, archived before finishing: use stored headers, read the body from All Mail
-                h = {**state["refetch"][str(uid)], "uid": uid, "gone": False}
-            if h["gone"] or IM.headers_blank(h):           # mail left the inbox after SEARCH (FETCH [None]) / fully blank headers: not processable, ⛔ never classified or pushed
-                print(f"UID {uid}:gone —— {'no longer in the inbox at fetch time (archived / deleted), not pushed' if h['gone'] else 'fully blank headers (no sender / subject / date / Message-ID / Received), not pushed'}")
-                state["refetch"].pop(str(uid), None)
-                state["last_uid"] = max(state["last_uid"], uid)
-                commit()
-                continue
-            mid = h["message_id"] or f"uid-{uv}-{uid}"
-            h["message_id"] = mid
-            if backfill and _ts(h["date"]) < backfill_after - 3600:     # backfill mode: mail received before the last successful read (in the baseline) is not new
-                continue
-            if mid in state["seen"]:
-                state["refetch"].pop(str(uid), None)
-                state["last_uid"] = max(state["last_uid"], uid)
-                continue
-            if handled >= limit:
-                break                                       # the rest next run (last_uid stops here)
-            handled += 1
-            try:
-                body = IM.fetch_body_any(c, uid, h)            # archived after the header read: read the original from All Mail
-            except IM.MailError as e:                       # a failed All Mail lookup ≠ mail gone: do not advance the UID, retry next run
-                print(f"UID {uid}:retry —— {e}")
-                state["refetch"][str(uid)] = h              # store headers: next run it may be gone from the inbox; read it from All Mail by header
-                rc = 1
-                commit()
-                break
-            if body["gone"]:                                # not found anywhere (deleted): record gone, no push
-                print(f"UID {uid}:gone —— {h['subject'][:40]} (gone from the inbox when reading the body, not in All Mail either), not pushed")
-                state["seen"].append(mid)
-                state["refetch"].pop(str(uid), None)
-                state["last_uid"] = max(state["last_uid"], uid)
-                commit()
-                continue
-            res, note = handle_one(h, body, conf, state, today, c=c, classify=classify, web=web, push=push, cal_write=cal_write, invest=invest,
-                                   klasso=klasso, now_ts=now.timestamp(), defer_dir=state_path.parent / "defer",
-                                   family_cal=family_cal, cal_lookup=cal_lookup, convo=convo)
-            print(f"UID {uid}:{res} —— {note}")
-            if res in ("pushed", "skipped_ad", "skipped_self", "skipped_mute", "skipped_routine", "skipped_klasso", "deferred"):
-                state["seen"].append(mid)
-                state["refetch"].pop(str(uid), None)
-                state["last_uid"] = max(state["last_uid"], uid)
-            else:                                           # retry / partial: do not advance last_uid, retry next run (partial resends only to missing recipients via sent)
-                state["refetch"][str(uid)] = h              # if archived before next run, it can still be read from All Mail by header
-                rc = 1
-                commit()
-                break
-            commit()
-        else:
-            if uids:
-                state["last_uid"] = max(state["last_uid"], max(uids))
-        commit()
-        return 1 if state["notes"] else rc                  # calendar notes still unsent (incl. this run's): exit code 1, resend next run
-    finally:
-        try:
-            c.logout()
-        except (OSError, imaplib.IMAP4.error):              # logout failure does not affect the result
-            pass
 
 
 def main(argv=None) -> int:
@@ -1243,6 +1061,7 @@ def main(argv=None) -> int:
             st["seen"] = [m for m in st.get("seen", []) if m != a.forget]
             st.get("sent", {}).pop(a.forget, None)
             st.get("defer", {}).pop(a.forget, None)
+            st.get("route", {}).pop(a.forget, None)
         if a.rewind:
             st["last_uid"] = a.rewind - 1
         save_state(path, st)
@@ -1267,9 +1086,34 @@ def main(argv=None) -> int:
         if ist is not None:
             def invest(h, body):
                 return IX.ingest(h, body, load_conf(), ist)
+        from services.gmail_watch import caldiff as CD, caldiff_flow as CDF
+        real_flag = a.real or not os.environ.get(DISPATCH_SESSION_ENV)
+
+        def cal_diff_real(h, body, *, child_sender, child_model, conf, today, already_created, known=None):
+            # schedule-diff graph gmail-caldiff: course-provider mail runs the course-change subgraph, others get a confirm card (decision thread)
+            # proposals are returned so the entry graph notes "另有确认卡" in the summary
+            return CD.process(
+                h, body, child_sender=child_sender, child_model=child_model, conf=conf, today=today,
+                already_created=already_created, dry_run=not real_flag, known=known,
+                deps=CDF.real_deps(conf, real=real_flag),
+            )
+
+        from gideon.msgentry import claims as CL, ledger as L
+        from services.convo_cal import watch as CV
+        lg_open = L.open_ledger if real_flag else L.snapshot_ledger()
+        claims = (CL.default_claims() if real_flag else None) or CL.MemoryClaims()   # dry-run / file mode: in-process (⛔ don't write the production claim table)
+        try:
+            convo_conf = load_conf(CONVO_CONF)
+        except (OSError, ValueError):
+            convo_conf = {}
+
+        def convo_branch(h):                                # the entry graph's conversation-calendar branch: teacher mail judged / calendar changed in the same round
+            return CV.mail_branch(h, conf=convo_conf, today=datetime.now(TZ).date(), write=real_flag, ledger=lg_open)
+
         return run(connect=IM.connect, invest=invest, classify=classify_real, cal_lookup=cal_lookup_real, web=web_real, push=push, alert_push=alert_push,
-                   cal_write=lambda p, r: cal_write_real(p, r, real=a.real or not os.environ.get(DISPATCH_SESSION_ENV)), state_path=path, today=datetime.now(TZ).date(),
-                   family_cal=lambda raw, mt, td: SW.FD.apply(raw, td, model_text=mt, real=a.real or not os.environ.get(DISPATCH_SESSION_ENV)))
+                   cal_write=lambda p, r: cal_write_real(p, r, real=real_flag), state_path=path, today=datetime.now(TZ).date(),
+                   family_cal=lambda raw, mt, td: SW.FD.apply(raw, td, model_text=mt, real=real_flag), cal_diff=cal_diff_real,
+                   convo=convo_conf, convo_branch=convo_branch, ledger=lg_open, claims=claims)
 
 
 if __name__ == "__main__":

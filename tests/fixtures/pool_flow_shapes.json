@@ -1,0 +1,409 @@
+{
+ "report_abandoned": {
+  "env_file": "",
+  "rc": 0,
+  "result": {
+   "avoid": [
+    "claude",
+    "claude_all"
+   ],
+   "flow": "fl-12192102-134aba07",
+   "legs": [],
+   "machine": "friday",
+   "note": "",
+   "remote": false,
+   "result": {
+    "kind": "wait",
+    "reasons": {
+     "1.claude-opus-5-5 high/agy agy:google": "the caller gave no claude command line (argv); can't tell whether it translates to agy",
+     "1.claude-opus-5-5 high/agy claude:claude": "the caller said not to use it this time (avoid)",
+     "1.claude-opus-5-5 high/agy claude:claude_all": "the caller said not to use it this time (avoid)",
+     "1.claude-opus-5-5 high/paid claude-api:claude": "every registered lot is at the safety margin / void / unestimable: not using this key for now (estimated balance 0.00 ≤ safety margin 20.00, this lot is not touched again)",
+     "1.claude-opus-5-5 high/paid claude:claude": "the caller said not to use it this time (avoid)",
+     "1.claude-opus-5-5 high/paid claude:claude_all": "the caller said not to use it this time (avoid)",
+     "1.claude-opus-5-5 high/subscription claude:claude": "the caller said not to use it this time (avoid)",
+     "1.claude-opus-5-5 high/subscription claude:claude_all": "the caller said not to use it this time (avoid)"
+    },
+    "until": null
+   },
+   "status": "abandoned",
+   "waiting_for": ""
+  },
+  "stderr": "<STDERR scrubbed>"
+ },
+ "report_failed_closed": {
+  "env_file": "",
+  "rc": 0,
+  "result": {
+   "avoid": [],
+   "flow": "fl-12192102-bb4d5bbd",
+   "legs": [
+    {
+     "account": "claude:claude",
+     "action": "none",
+     "at": 1797739374.852496,
+     "choice": {
+      "config_dir": "/Users/alex/.claude"
+     },
+     "env_file": "<ENV_FILE>",
+     "family": "claude",
+     "model": "claude-opus-5-5",
+     "outcome": "failed",
+     "report": {},
+     "ticket": "66a736e7ff5649d6",
+     "tier": "subscription"
+    }
+   ],
+   "machine": "friday",
+   "note": "",
+   "remote": false,
+   "status": "failed",
+   "waiting_for": ""
+  },
+  "stderr": "<STDERR scrubbed>"
+ },
+ "start_ticket_pool_host": {
+  "env_file": "<ENV_FILE>",
+  "rc": 0,
+  "remote": {
+   "env": {},
+   "env_file": "<ENV_FILE>",
+   "env_from_files": {},
+   "pool_host": true,
+   "usable_remotely": false,
+   "why": "the caller is on the pool host: the subprocess reads the whole env_file (0600, same user as the pool service; removed after 6 hours); unreadable = wrong machine"
+  },
+  "result": {
+   "avoid": [],
+   "basis": "mixed",
+   "blind": false,
+   "calibration": "calibration 2026-12-19 (account table fleet.machines.friday.calibration_dir)",
+   "carry": {},
+   "choice": {
+    "account": "claude:claude",
+    "argv": [],
+    "blind": false,
+    "config_dir": "/Users/alex/.claude",
+    "env": [
+     "ANTHROPIC_API_KEY",
+     "ANTHROPIC_AUTH_TOKEN",
+     "CLAUDE_CONFIG_DIR"
+    ],
+    "evidence": {
+     "axes": "session quota=unknown · weekly quota (all models)=9% used",
+     "basis": "usage-panel",
+     "cached": false,
+     "reset_at": null,
+     "resets": {
+      "7d": 1798333200.0
+     },
+     "session_pct": null,
+     "state": "available",
+     "stayed": false,
+     "week_models": {},
+     "week_pct": 9
+    },
+    "key_sha": "",
+    "kind": "choice",
+    "model": "claude-opus-5-5",
+    "name": "claude",
+    "promoted": false,
+    "skipped": {
+     "claude:claude_all": "probe found no quota: rate limit hit (response header unified-status=rejected, stuck on 7d; resets 12-22 06:00 MST; session quota=0% used · weekly quota (all models)=100% used)"
+    },
+    "tier": "subscription",
+    "token_fp": "e15c17fe842787ef",
+    "token_source": "files",
+    "why": "subscription account probe found quota: claude usage session quota=unknown · weekly quota (all models)=9% used"
+   },
+   "dur": 2904.403,
+   "effort": "high",
+   "env_file": "<ENV_FILE>",
+   "family": "claude",
+   "flow": "fl-12192102-bb4d5bbd",
+   "id": "66a736e7ff5649d6",
+   "index": 0,
+   "kind": "ticket",
+   "legs": [],
+   "machine": "friday",
+   "meter": "claude/subscription",
+   "model": "claude-opus-5-5",
+   "need": {
+    "5h": 48.0,
+    "7d": 1.742
+   },
+   "note": "",
+   "probed": false,
+   "readings": {
+    "5h": {
+     "max": 95.0,
+     "resets_at": null,
+     "used": null
+    },
+    "7d": {
+     "axis": "7d",
+     "max": 100.0,
+     "resets_at": 1798333200.0,
+     "used": 9.0
+    }
+   },
+   "remote": false,
+   "skipped": {
+    "1.claude-opus-5-5 high/subscription claude:claude_all": "probe found no quota: rate limit hit (response header unified-status=rejected, stuck on 7d; resets 12-22 06:00 MST; session quota=0% used · weekly quota (all models)=100% used)"
+   },
+   "start": 1797739373.242791,
+   "status": "running",
+   "tier": "subscription",
+   "tokens": {
+    "cache_read": 37102215,
+    "cache_write": 532782,
+    "input": 376,
+    "output": 144155
+   },
+   "usd": 12.865,
+   "waiting_for": "wait_report",
+   "why": "enough: 5h: P80 of 24 similar items (layer 4); 7d: estimated by tokens (79 similar items, quantile; percentage points per dollar: 78 segments of this account); times calibration correction ×2.00 (site=gideon/dispatch|category=claude|model=claude-opus-5-5|effort=high, 19 items); token-based windows times the dollar-based calibration correction ×1.14 (site=gideon/dispatch|category=claude|model=claude-opus-5-5|effort=high, 59 items); some accounts have no registered plan or no published multiplier for this window, converted 1:1 across accounts; headroom (remaining − in flight) 85%"
+  },
+  "stderr": "<STDERR scrubbed>"
+ },
+ "start_ticket_remote_server": {
+  "env_file": "<ENV_FILE>",
+  "rc": 0,
+  "remote": {
+   "env": {
+    "ANTHROPIC_API_KEY": "",
+    "ANTHROPIC_AUTH_TOKEN": "",
+    "CLAUDE_CONFIG_DIR": ""
+   },
+   "env_from_files": {
+    "CLAUDE_CODE_OAUTH_TOKEN": "~/.claude/.oauth-token"
+   },
+   "usable_remotely": true,
+   "why": ""
+  },
+  "result": {
+   "avoid": [],
+   "basis": "mixed",
+   "blind": false,
+   "calibration": "calibration 2026-12-19 (account table fleet.machines.friday.calibration_dir)",
+   "carry": {},
+   "choice": {
+    "account": "claude:claude",
+    "argv": [],
+    "blind": false,
+    "config_dir": "/Users/alex/.claude",
+    "env": [
+     "ANTHROPIC_API_KEY",
+     "ANTHROPIC_AUTH_TOKEN",
+     "CLAUDE_CONFIG_DIR"
+    ],
+    "evidence": {
+     "axes": "session quota=unknown · weekly quota (all models)=9% used",
+     "basis": "usage-panel",
+     "cached": true,
+     "reset_at": null,
+     "resets": {
+      "7d": 1798333200.0
+     },
+     "session_pct": null,
+     "state": "available",
+     "stayed": false,
+     "week_models": {},
+     "week_pct": 9
+    },
+    "key_sha": "",
+    "kind": "choice",
+    "model": "claude-opus-5-5",
+    "name": "claude",
+    "promoted": false,
+    "skipped": {
+     "claude:claude_all": "probe found no quota: rate limit hit (response header unified-status=rejected, stuck on 7d; resets 12-22 06:00 MST; session quota=0% used · weekly quota (all models)=100% used)"
+    },
+    "tier": "subscription",
+    "token_fp": "e15c17fe842787ef",
+    "token_source": "files",
+    "why": "subscription account probe found quota: claude usage session quota=unknown · weekly quota (all models)=9% used"
+   },
+   "dur": 2904.403,
+   "effort": "high",
+   "env_file": "<ENV_FILE>",
+   "family": "claude",
+   "flow": "fl-12192102-1b081cfc",
+   "id": "1f83df65e51040d8",
+   "index": 0,
+   "kind": "ticket",
+   "legs": [],
+   "machine": "server",
+   "meter": "claude/subscription",
+   "model": "claude-opus-5-5",
+   "need": {
+    "5h": 48.0,
+    "7d": 1.742
+   },
+   "note": "",
+   "probed": false,
+   "readings": {
+    "5h": {
+     "max": 95.0,
+     "resets_at": null,
+     "used": null
+    },
+    "7d": {
+     "axis": "7d",
+     "max": 100.0,
+     "resets_at": 1798333200.0,
+     "used": 9.0
+    }
+   },
+   "remote": true,
+   "skipped": {
+    "1.claude-opus-5-5 high/subscription claude:claude_all": "probe found no quota: rate limit hit (response header unified-status=rejected, stuck on 7d; resets 12-22 06:00 MST; session quota=0% used · weekly quota (all models)=100% used)"
+   },
+   "start": 1797739374.920848,
+   "status": "running",
+   "tier": "subscription",
+   "tokens": {
+    "cache_read": 37102215,
+    "cache_write": 532782,
+    "input": 376,
+    "output": 144155
+   },
+   "usd": 12.865,
+   "waiting_for": "wait_report",
+   "why": "enough: 5h: P80 of 24 similar items (layer 4); 7d: estimated by tokens (79 similar items, quantile; percentage points per dollar: 78 segments of this account); times calibration correction ×2.00 (site=gideon/dispatch|category=claude|model=claude-opus-5-5|effort=high, 19 items); token-based windows times the dollar-based calibration correction ×1.14 (site=gideon/dispatch|category=claude|model=claude-opus-5-5|effort=high, 59 items); some accounts have no registered plan or no published multiplier for this window, converted 1:1 across accounts; headroom (remaining − in flight) 85%"
+  },
+  "stderr": "<STDERR scrubbed>"
+ },
+ "start_wait_all_avoided": {
+  "env_file": "",
+  "rc": 75,
+  "result": {
+   "avoid": [
+    "claude",
+    "claude_all"
+   ],
+   "flow": "fl-12192102-134aba07",
+   "legs": [],
+   "machine": "friday",
+   "note": "",
+   "remote": false,
+   "result": {
+    "kind": "wait",
+    "reasons": {
+     "1.claude-opus-5-5 high/agy agy:google": "the caller gave no claude command line (argv); can't tell whether it translates to agy",
+     "1.claude-opus-5-5 high/agy claude:claude": "the caller said not to use it this time (avoid)",
+     "1.claude-opus-5-5 high/agy claude:claude_all": "the caller said not to use it this time (avoid)",
+     "1.claude-opus-5-5 high/paid claude-api:claude": "every registered lot is at the safety margin / void / unestimable: not using this key for now (estimated balance 0.00 ≤ safety margin 20.00, this lot is not touched again)",
+     "1.claude-opus-5-5 high/paid claude:claude": "the caller said not to use it this time (avoid)",
+     "1.claude-opus-5-5 high/paid claude:claude_all": "the caller said not to use it this time (avoid)",
+     "1.claude-opus-5-5 high/subscription claude:claude": "the caller said not to use it this time (avoid)",
+     "1.claude-opus-5-5 high/subscription claude:claude_all": "the caller said not to use it this time (avoid)"
+    },
+    "until": null
+   },
+   "status": "wait",
+   "waiting_for": "hold"
+  },
+  "stderr": "<STDERR scrubbed>"
+ },
+ "order_show_ok": {
+  "rc": 0,
+  "result": {
+   "site": "a",
+   "category": "b",
+   "chain": [
+    "claude-opus-5-5 high",
+    "gemini-4-neon high"
+   ]
+  },
+  "stderr": ""
+ },
+ "order_show_undefined": {
+  "rc": 78,
+  "result": {
+   "site": "nope",
+   "category": "",
+   "chain": null
+  },
+  "stderr": "[order show] nope has no model order defined"
+ },
+ "order_show_bad_error": {
+  "rc": 1,
+  "result": "",
+  "stderr": "[order show] unknown model 'zzz 1': give a concrete id (e.g. claude-opus-5-5 / gpt-5.5 / gemini-<…>)"
+ },
+ "account_list_claude": {
+  "rc": 0,
+  "result": {
+   "accounts": [
+    {
+     "family": "claude",
+     "name": "claude_all",
+     "dir": "/home/u/.claude_all",
+     "email": "owner@example.invalid",
+     "enabled": true,
+     "retire": null,
+     "usable": true,
+     "login": {
+      "ok": true,
+      "kind": "ok",
+      "reason": "has setup-token (fingerprint 00000000…)",
+      "fp8": "00000000"
+     }
+    },
+    {
+     "family": "claude",
+     "name": "claude",
+     "dir": "/home/u/.claude",
+     "email": "owner@example.invalid",
+     "enabled": true,
+     "retire": null,
+     "usable": true,
+     "login": {
+      "ok": true,
+      "kind": "ok",
+      "reason": "has setup-token (fingerprint 00000000…)",
+      "fp8": "00000000"
+     }
+    }
+   ]
+  },
+  "stderr": ""
+ },
+ "pool_status_claude": {
+  "claude": {
+   "order": [
+    "claude_all",
+    "claude"
+   ],
+   "api_leg": {
+    "switch": "on",
+    "accounts": [
+     "claude_all",
+     "claude"
+    ],
+    "marks": {},
+    "mode": "subscription",
+    "eta": null,
+    "eta_local": "",
+    "due": [],
+    "episode": {},
+    "dm": {},
+    "api_limit": {},
+    "key_bad_sha": "",
+    "state_path": "/home/u/state/claude-api-leg.json"
+   },
+   "cooldowns": {
+    "now": 1797743474.7929149,
+    "model_family": "",
+    "accounts": {},
+    "unreadable": ""
+   },
+   "reserve": {
+    "accounts": {},
+    "error": "",
+    "now": 1797743474.793032
+   }
+  }
+ }
+}

@@ -77,7 +77,7 @@ class FakeIMAP:
                 hit = [u for u in mails if want in hdr(u, "Message-ID")]
             elif crit[0] == "X-GM-RAW":
                 hit = []
-            elif crit[0] in ("FROM", "TO"):
+            elif crit[0] in ("FROM", "TO", "CC"):
                 want = crit[1].strip('"')
                 hit = [u for u in mails if want in hdr(u, crit[0].title())]       # substring match, like real IMAP
             elif crit[0] == "X-GM-THRID":
@@ -294,10 +294,10 @@ def test_message_id_and_address_must_agree(world):
 
 
 def test_receipt_mail_carries_code_extracted_payment(world):
-    # Red if: read_thread lacks the code-extracted payment facts → Elsa reading the mail still calls "Paid via PAD 3695" (pre-authorized bank debit)
-    # "the card ending 3695" / omits the amount; non-payment mail must not get a payment field
+    # Red if: read_thread lacks the code-extracted payment facts → Elsa reading the mail still calls "Paid via PAD 0042" (pre-authorized bank debit)
+    # "the card ending 0042" / omits the amount; non-payment mail must not get a payment field
     world.all[20] = (mail("Classportal <noreply@classportal.example>", G.USER, "***PAYMENT RECEIVED***", "<pay@x>",
-                          "Payment Summary\r\nAmount Paid\r\n11/15/2026\r\n157.00\r\nPayment:\r\n 157.00\r\nPaid via PAD 3695\r\nSUCCESS"), "99")
+                          "Payment Summary\r\nAmount Paid\r\n11/15/2026\r\n157.00\r\nPayment:\r\n 157.00\r\nPaid via PAD 0042\r\nSUCCESS"), "99")
     r = G.read_thread({"message_id": "<pay@x>"}, Ctx())
-    assert r["messages"][-1]["payment"] == "扣款:157.00 加元,PAD 预授权银行扣款 尾号 3695(从银行账户直接扣,不是信用卡)"
+    assert r["messages"][-1]["payment"] == "扣款:157.00 加元,PAD 预授权银行扣款 尾号 0042(从银行账户直接扣,不是信用卡)"
     assert all("payment" not in m for m in G.read_thread({"message_id": "<m3@x>"}, Ctx())["messages"])

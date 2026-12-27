@@ -5,6 +5,7 @@ update_event / delete_event (fake CalDAV), idempotently. Each test's failure con
 Calendar titles and test inputs stay Chinese where the product writes Chinese for the family."""
 from __future__ import annotations
 
+import functools
 import importlib.util
 import json
 from datetime import date, datetime, timedelta
@@ -32,6 +33,7 @@ TODAY = date(2026, 11, 16)
 spec = importlib.util.spec_from_file_location("school_watch_act", ROOT / "services" / "school_watch" / "watch.py")
 W = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(W)
+W.run = functools.partial(W.run, get=lambda rid: None)   # empty receipt store; cases that need read-back pass their own get
 
 
 def ev(summary, start, end=None, uid=None, source=None):
@@ -498,3 +500,111 @@ def test_exists_day_remembers_slid_out_item_for_later_recreate(cal):
     r = sync(cal, [trip], today=edge + timedelta(days=2), existing=lambda d: [])
     assert r.failed == 0
     assert activity_events(cal.fake)[date(2027, 6, 10)] == "Mia 学校活动:K Field Trip / Spring Concert(EXS)"
+
+
+# ---------------- fixed along the way (graph migration) ----------------
+
+def _twins():
+    """The same thing: the calendar calls it "K-5 Grandparents Day", the newsletter "Grandparents Day and Christmas Matinee"."""
+    cal_item = ev("EC: K-5 Grandparents Day", "2027-06-10", "2027-06-11")
+    news_item = ev("EC: Grandparents Day and Christmas Matinee", "2027-06-10", "2027-06-11", source="newsletter")
+    news_item["published"] = "2026-11-16"
+    return cal_item, news_item
+
+
+@pytest.mark.parametrize("withdrawn_before_slide", [True, False])
+def test_withdrawn_calendar_twin_not_carried_back_from_slid_newsletter(cal, withdrawn_before_slide):
+    # Red if: after the calendar withdraws it, the same item under another name in the newsletter slides out of the window and is brought back for good, leaving a cancelled activity on the calendar
+    cal_item, news_item = _twins()
+    sync(cal, [cal_item, news_item])
+    edge = date(2026, 11, 16) + timedelta(days=KD.LOOKBACK_DAYS)
+    if withdrawn_before_slide:
+        sync(cal, [news_item], today=edge - timedelta(days=3))                 # calendar withdraws first while the newsletter is still in the window: keep
+        assert date(2027, 6, 10) in activity_events(cal.fake)
+    for t in (edge, edge + timedelta(days=1), edge + timedelta(days=2)):
+        r = sync(cal, [], today=t)
+        assert r.failed == 0
+    assert date(2027, 6, 10) not in activity_events(cal.fake)
+
+
+def test_slid_newsletter_twin_still_kept_while_calendar_has_it(cal):
+    # Red if: over-corrected — the calendar item is still there, but once the richer newsletter item slides out it is not carried, shortening the title
+    cal_item, news_item = _twins()
+    sync(cal, [cal_item, news_item])
+    edge = date(2026, 11, 16) + timedelta(days=KD.LOOKBACK_DAYS)
+    r = sync(cal, [cal_item], today=edge)
+    assert not any(x.startswith("updated: ") for x in r.lines)
+    assert activity_events(cal.fake)[date(2027, 6, 10)] == "Mia 学校活动:Grandparents Day and Christmas Matinee(EXS)"
+
+
+def test_recreate_during_incomplete_newsletter_keeps_recorded_sources(cal):
+    # Red if: a day that exists is re-created during an incomplete-newsletter round and the record is overwritten with incomplete sources → the missed newsletter item is deleted / unrecoverable after sliding out
+    trip, concert = _mixed_day()
+    theirs = [{"all_day": True, "uid": "manual-1", "summary": "K Field Trip and Spring Concert", "description": ""}]
+    sync(cal, [trip, concert], existing=lambda d: theirs)
+    before = json.loads(cal.path.read_text())["days"]["2027-06-10"]["items"]
+    r = sync(cal, [trip], today=date(2026, 11, 17), news_full=False, existing=lambda d: [])
+    assert any(x.startswith("created: 2027-06-10") for x in r.lines)
+    assert json.loads(cal.path.read_text())["days"]["2027-06-10"]["items"] == before
+
+
+def test_calendar_history_survives_newsletter_retitle(cal):
+    # Red if: after the calendar withdraws it, a later newsletter issue changes punctuation in the title, the mark is inherited by the old name → lost, brought back for good after sliding out
+    cal_item, news_item = _twins()
+    sync(cal, [cal_item, news_item])
+    renamed = {**news_item, "summary": "EC: Grandparents Day, and Christmas Matinee!", "published": "2026-11-17"}
+    sync(cal, [renamed], today=date(2026, 11, 17))
+    edge = date(2026, 11, 17) + timedelta(days=KD.LOOKBACK_DAYS)
+    for t in (edge, edge + timedelta(days=1), edge + timedelta(days=2)):
+        sync(cal, [], today=t)
+    assert date(2027, 6, 10) not in activity_events(cal.fake)
+
+
+def test_recreate_during_incomplete_newsletter_also_records_what_it_wrote(cal):
+    # Red if: re-creation in an incomplete round keeps only the old record and omits the new newsletter item written this time → removed from the calendar after it slides out
+    trip, concert = _mixed_day()
+    theirs = [{"all_day": True, "uid": "manual-1", "summary": "K Field Trip", "description": ""}]
+    sync(cal, [trip], existing=lambda d: theirs)
+    r = sync(cal, [trip, concert], today=date(2026, 11, 17), news_full=False, existing=lambda d: [])
+    assert any(x.startswith("created: 2027-06-10") for x in r.lines)
+    items = json.loads(cal.path.read_text())["days"]["2027-06-10"]["items"]
+    assert set(items) == {"EC: K Field Trip", "EC: Spring Concert"}
+
+
+def test_calendar_history_not_passed_on_through_a_combined_newsletter_title(cal):
+    # Red if: the mark travels through the newsletter's combined title to a separate activity → the separate Christmas Matinee is deleted as "calendar withdrew it" after sliding out
+    cal_item = ev("EC: Grandparents Day", "2027-06-10", "2027-06-11")
+    combined, matinee = (ev(n, "2027-06-10", "2027-06-11", source="newsletter")
+                         for n in ("EC: Grandparents Day and Christmas Matinee", "EC: Christmas Matinee"))
+    combined["published"] = matinee["published"] = "2026-11-16"
+    sync(cal, [cal_item, combined])
+    sync(cal, [cal_item, matinee], today=date(2026, 11, 17))
+    edge = date(2026, 11, 16) + timedelta(days=KD.LOOKBACK_DAYS)
+    for t in (edge, edge + timedelta(days=1), edge + timedelta(days=2)):
+        sync(cal, [cal_item], today=t)
+    assert "Christmas Matinee" in activity_events(cal.fake)[date(2027, 6, 10)]
+
+
+def test_withdrawn_item_not_brought_back_because_the_other_half_is_still_on_calendar(cal):
+    # Red if: the combined title names two things, the calendar withdraws one and still lists the other → the combined title counts as "still on the calendar", bringing the withdrawn one back
+    grand, matinee = (ev(n, "2027-06-10", "2027-06-11") for n in ("EC: Grandparents Day", "EC: Christmas Matinee"))
+    combined = ev("EC: Grandparents Day and Christmas Matinee", "2027-06-10", "2027-06-11", source="newsletter")
+    combined["published"] = "2026-11-16"
+    sync(cal, [grand, matinee, combined])
+    edge = date(2026, 11, 16) + timedelta(days=KD.LOOKBACK_DAYS)
+    for t in (edge, edge + timedelta(days=1)):
+        sync(cal, [matinee], today=t)
+    assert activity_events(cal.fake)[date(2027, 6, 10)] == "Mia 学校活动:Christmas Matinee(EXS)"
+
+
+def test_combined_calendar_item_shrunk_does_not_bring_withdrawn_half_back(cal):
+    # Red if: the calendar had them as one item and later only half remains, still counted as "on the calendar" → the half listed separately in the newsletter is brought back after sliding out
+    combined = ev("EC: Grandparents Day and Christmas Matinee", "2027-06-10", "2027-06-11")
+    matinee = ev("EC: Christmas Matinee", "2027-06-10", "2027-06-11")
+    grand = ev("EC: Grandparents Day", "2027-06-10", "2027-06-11", source="newsletter")
+    grand["published"] = "2026-11-16"
+    sync(cal, [combined, grand])
+    edge = date(2026, 11, 16) + timedelta(days=KD.LOOKBACK_DAYS)
+    for t in (edge, edge + timedelta(days=1)):
+        sync(cal, [matinee], today=t)
+    assert activity_events(cal.fake)[date(2027, 6, 10)] == "Mia 学校活动:Christmas Matinee(EXS)"

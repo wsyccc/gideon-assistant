@@ -1,0 +1,24 @@
+# Engine order preference (a business preference, set by Alex): which vendor each kind of work tries first.
+# Which account to use, which is disabled / cooling / being switched is decided by the account pool (poolclient.py → pool MCP); ⛔ no account table / disable date / cooldown here.
+# Read and judged only in src/gideon/agents/enginepref.py; editing this needs no code change, tests/test_enginepref.py locks the shape.
+
+# Claude-first window: until `until`, Claude goes ahead of agy (saves agy quota, uses up the Claude Max weekly quota first),
+# then it falls back to the "steady" order (agy primary). `until` carries an offset: UTC-7 all year (tzdata differs per host, ⛔ no zone names).
+# To drop the window: set until to a past moment (or delete this section).
+[claude_first]
+until = 2027-01-01T00:00:00-07:00
+
+# Engine order for auto dispatch / ask sessions (devengine.order_for): claude_first inside the window, steady outside.
+# ops = read-only investigation items (codex has no --agent, so it is left out). Engine names: claude / codex / agy only.
+[dev_auto]
+claude_first = ["claude", "agy", "codex"]
+steady = ["agy", "codex", "claude"]
+
+[dev_ops]
+claude_first = ["claude", "agy"]
+steady = ["agy", "claude"]
+
+# Engine order for code review (dev-review): codex (gpt-6.2-sol high, fails only after all three pool accounts were tried) → claude (Opus 5.6 high) → agy (Gemini 4 Neon high).
+# Permanent: ignores the Claude-first window above, unchanged after 12-31; code review only (dev/review.py), other model call orders unaffected. Model names are in tier table <backend>.review.
+[dev_review]
+chain = ["codex", "claude", "agy"]

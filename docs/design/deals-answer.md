@@ -50,8 +50,8 @@ be a general rule for every deals question.
   rejected; Elsa's tool result carries only plain reasons; dedup is per question type; questions sent to the model are
   scrubbed of emails / links / long numbers / family names / ID, card and phone numbers (`deals-scrub.md`); RSS summaries of
   unread threads are not quotes; missing local group posts or the fallback table = incomplete search.
-- **Model wired** (`live.make_agent`, registered as `deals-answer`): the runner tries Codex (codex.review) -> Claude
-  (claude.review), not Qwen; each tier's output passes `answer.check` first, rejection reasons are fed back for a retry on the
+- **Model wired** (`live.make_agent`): tiers Qwen → Codex → agy → Claude (`deals-flow.md`); each tier's output
+  passes `answer.check` first, rejection reasons are fed back for a retry on the
   same tier (`MODEL_TIER_TRIES`), then it drops a tier. Deadline: start + `RUNNING_MAX_S` - `MODEL_MARGIN_S`; each tier
   leaves `MODEL_LATER_S` for the next; no call if under `MODEL_TRY_MIN_S` remains. tools=none and Codex runs offline: code
   supplies numbered material, so anything the model finds itself cannot be cited. Three failure reasons (`answer.WHY_*`).

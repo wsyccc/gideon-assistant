@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
+
 from gideon import calendar_same as CS
 from gideon.connectors import calendar_write as CW
 
@@ -24,7 +26,7 @@ MUSEUM = {"summary": "Mia 学校参观 Maplewood Village Museum", "start": "2026
           "location": "Maplewood Village Museum, 6501 Lakeview Ave., Maplewood, BC V0X 1A1",
           "description": "需家长同意；准备午餐，邮件对返校时间分别写了 14:30 和 14:40。 (来自邮件,Gideon 自动添加)\n(由 Gideon 创建)",
           "uid": "gideon-gmail-cal-51a38e68f4581311", "recurrence_id": ""}
-WALK = {"summary": "Wonder Walk", "start": "2026-12-02T10:45:00-07:00", "end": "2026-12-02T11:45:00-07:00", "all_day": False,
+WALK = {"summary": "Nature Walk", "start": "2026-12-02T10:45:00-07:00", "end": "2026-12-02T11:45:00-07:00", "all_day": False,
         "location": "Northgate Greenway", "description": "(由 Gideon 创建)", "uid": "gideon-fs-0cbd85426d", "recurrence_id": "2026-12-02 17:45:00+00:00"}
 DEC2 = [MARKER, SCHOOLDAY, MUSEUM, WALK]
 
@@ -146,7 +148,7 @@ def test_school_sync_marker_counts_as_existing_and_is_never_modified():
 def test_recurring_occurrence_with_diff_holds():
     # Fails if: one occurrence of a recurring series is updated as a one-off (scope=series would change the whole series)
     ex = Exec()
-    o = ensure(CS.Want(title="Wonder Walk", day=DAY, start="11:00", location="Northgate Greenway"), DEC2, ex)
+    o = ensure(CS.Want(title="Nature Walk", day=DAY, start="11:00", location="Northgate Greenway"), DEC2, ex)
     assert o.status == "hold" and ex.calls == [] and "重复安排" in o.line
 
 
@@ -192,7 +194,7 @@ def _dup_msg(day_iso: str) -> str:
 
 def test_create_refused_as_duplicate_same_day_is_silent():
     # Fails if (acceptance 1): create_event refused as duplicate -> pushes "not written / suggest adding"
-    o = ensure(CS.Want(title="x", day=DAY), [], Exec(create_event=("failed", _dup_msg("2026-12-02"))))
+    o = ensure(CS.Want(title="x", day=DAY), None, Exec(create_event=("failed", _dup_msg("2026-12-02"))))
     assert (o.status, o.line) == ("exists", "")
     o = ensure(CS.Want(title="x", day=DAY), [], Exec(create_event=("failed", _dup_msg("2026-12-02")[:60])))   # refusal text truncated
     assert o.status == "hold" and "看不出是哪天" in o.line                         # day unclear: not swallowed as existing
@@ -298,7 +300,7 @@ def test_series_instance_without_recurrence_id_is_refused_and_held():
     # capability refusal is pushed as "update failed"
     ex = Exec(update_event=("failed", CW.SINGLE_ONLY_MARK))
     walk = {**WALK, "recurrence_id": ""}
-    o = ensure(CS.Want(title="Wonder Walk", day=DAY, start="11:00", location="Northgate Greenway"), [walk], ex)
+    o = ensure(CS.Want(title="Nature Walk", day=DAY, start="11:00", location="Northgate Greenway"), [walk], ex)
     assert ex.calls[0][1]["require_single"] is True and o.status == "hold" and "重复安排" in o.line
 
 
@@ -494,3 +496,129 @@ def test_want_of_normalises_clock_strings():
     assert CS.Want.of({"title": "x", "date": "2026-12-02", "start": "9:00", "end": "10:30:00"}).start == "09:00"
     assert CS.Want.of({"title": "x", "date": "2026-12-02", "end": "10:30:00"}).end == "10:30"
     assert CS.Want.of({"title": "x", "date": "2026-12-02", "start": "nine"}).start == ""
+
+
+# ---------------------------------------------------------------- leftover follow-up fixes
+
+def _day_of(events: list[dict]):
+    """Return events only when asked for DAY, empty for other days (looking for "the same one, moved" reads a few days around)."""
+    return lambda d: events if d == DAY else []
+
+
+def test_partial_restore_replays_same_update_request_id():
+    # Red if: request_id is derived from the fields that still differ -> the first start/end change is unknown, the user restores only the start,
+    # and replaying the same mail gets a new id and writes again
+    w = CS.Want(title=MUSEUM["summary"], day=DAY, start="09:00", end="11:00", source="Gmail 12-01")
+    first = Exec(update_event=("unknown", ""))
+    CS.ensure(w, {}, lookup=_day_of([MUSEUM]), execute=first, rid="r")
+    restored = {**MUSEUM, "end": "2026-12-02T11:00:00-07:00"}              # the end is already the new value, the start still the old one
+    again = Exec(update_event=("rejected", "request_id 已用于另一个请求,⛔ 不复用"))
+    o = CS.ensure(w, {}, lookup=_day_of([restored]), execute=again, rid="r")
+    assert again.calls[0][2] == first.calls[0][2] and o.status == "hold" and "不再改" in o.line
+
+
+def test_update_rid_differs_by_letter_uid_and_wanted_values():
+    # Red if (the other way round): the id depends only on the mail / uid -> a change to another time hits the old receipt and counts as already tried
+    a = CS.Want(title=MUSEUM["summary"], day=DAY, start="09:00")
+    b = CS.Want(title=MUSEUM["summary"], day=DAY, start="08:45")
+    ids = {CS.update_rid("r", w, CS.match(w, [MUSEUM])) for w in (a, b)}
+    ids.add(CS.update_rid("r2", a, CS.match(a, [MUSEUM])))
+    assert len(ids) == 3
+
+
+def test_stale_duplicate_refusal_is_reported_when_day_has_no_such_event():
+    # Red if: replaying the same create request gets the same-day duplicate refusal from the old receipt and ends silently as exists although this round read no such event that day
+    def run():
+        return CS.ensure(CS.Want(title="x", day=DAY), {"title": "x"}, lookup=_day_of([]),
+                         execute=Exec(create_event=("failed", _dup_msg("2026-12-02"))), rid="r")
+    o = run()
+    assert o.status == "hold" and "没读到同一件" in o.line and "没建" in o.line
+    assert o.key == run().key                                                        # same key -> the caller reports it only once
+
+
+def test_update_carries_expected_start():
+    # Red if: ensure does not pass the start it read to update_event -> an event moved to another day is still overwritten with the old date
+    ex = Exec()
+    ensure(CS.Want(title=MUSEUM["summary"], day=DAY, start="09:00"), [MUSEUM], ex)
+    assert ex.calls[0][1]["expect_start"] == MUSEUM["start"]
+    moved = Exec(update_event=("failed", CW.MOVED_MARK))
+    o = ensure(CS.Want(title=MUSEUM["summary"], day=DAY, start="09:00"), [MUSEUM], moved)
+    assert o.status == "hold" and "刚被人挪过" in o.line
+
+
+def test_verified_unchanged_end_is_written_with_new_start():
+    # Red if: 09:30–12:00 -> 09:00–12:00 omits the unchanged end -> the capability shifts it to 11:30 by the old duration
+    ev = {**MUSEUM, "end": "2026-12-02T12:00:00-07:00"}
+    w = CS.Want(title=MUSEUM["summary"], day=DAY, start="09:00", end="12:00")
+    p = CS.update_params(w, CS.match(w, [ev], "New time: 9:00 am to 12:00 pm"))
+    assert p["start"] == "2026-12-02T09:00:00-07:00" and p["end"] == "2026-12-02T12:00:00-07:00"
+    assert "end" not in CS.update_params(w, CS.match(w, [ev], "Buses leave at 9:00 am."))     # end not checked against the source text: not passed
+    late = CS.Want(title=MUSEUM["summary"], day=DAY, start="13:00", end="12:00")
+    assert "end" not in CS.update_params(late, CS.match(late, [ev]))                           # end not after start: not passed
+
+
+MOVED_MUSEUM = {**MUSEUM, "start": "2026-12-05T09:30:00-07:00", "end": "2026-12-05T10:30:00-07:00"}
+
+
+def _on(events: list[dict]):
+    return lambda d: [e for e in events if CS.ev_day(e) == d.isoformat()]
+
+
+def test_same_event_on_another_day_holds_instead_of_creating():
+    # Red if: the activity moved (beyond the 1 day around that dedup looks at) -> a new one is created and the old one stays
+    w = CS.Want(title=MUSEUM["summary"], day=DAY, start="09:30", location=MUSEUM["location"])
+    ex = Exec()
+    o = CS.ensure(w, {"title": w.title}, lookup=_on([MOVED_MUSEUM]), execute=ex, rid="r")
+    assert o.status == "hold" and ex.calls == [] and "2026-12-05" in o.line and "改了日子" in o.line
+    assert o.key == CS.ensure(w, {"title": w.title}, lookup=_on([MOVED_MUSEUM]), execute=Exec(), rid="r2").key
+
+
+def test_own_event_moved_to_another_day_holds_even_with_new_title():
+    # Red if: an event this path created itself sits on another day, and a changed title creates one more
+    w = CS.Want(title="完全不同的标题", day=DAY, uid=MUSEUM["uid"])
+    ex = Exec()
+    assert CS.ensure(w, {}, lookup=_on([MOVED_MUSEUM]), execute=ex, rid="r").status == "hold" and ex.calls == []
+
+
+@pytest.mark.parametrize("other", [
+    {**MOVED_MUSEUM, "location": "Science World, 1 Museum St"},                       # different location
+    {**MOVED_MUSEUM, "summary": "Dentist checkup"},                                       # different title
+    {**MOVED_MUSEUM, "recurrence_id": "2026-12-05 17:30:00+00:00"},                       # one instance of a weekly class
+    {**MOVED_MUSEUM, "uid": "gideon-school-activity-exs-20261205-aa"},                     # school-calendar sync entry
+    {**MOVED_MUSEUM, "start": "2026-12-20T09:30:00-07:00"},                               # beyond the days around
+])
+def test_unrelated_events_on_other_days_do_not_block_create(other):
+    # Red if (the other way round): anything slightly similar in the days around means hold -> events that should be created are missed
+    w = CS.Want(title=MUSEUM["summary"], day=DAY, start="09:30", location=MUSEUM["location"])
+    assert CS.ensure(w, {"title": w.title}, lookup=_on([other]), execute=Exec(), rid="r").status == "created"
+
+
+def test_nearby_read_failure_still_creates():
+    # Red if: unreadable days around count as existing -> events that should be created are missed
+    o = CS.ensure(CS.Want(title="x", day=DAY), {"title": "x"}, lookup=lambda d: [] if d == DAY else None,
+                  execute=Exec(), rid="r")
+    assert o.status == "created"
+
+
+def test_one_unreadable_nearby_day_does_not_stop_the_search():
+    # Red if: one unreadable day aborts the search -> a later readable day holds the same event and one more is created
+    w = CS.Want(title=MUSEUM["summary"], day=DAY, start="09:30", location=MUSEUM["location"])
+    look = _on([MOVED_MUSEUM])
+    o = CS.ensure(w, {"title": w.title}, lookup=lambda d: None if (d - DAY).days == -1 else look(d), execute=Exec(), rid="r")
+    assert o.status == "hold" and "2026-12-05" in o.line
+
+
+def test_update_rid_ignores_location_spelling_drift():
+    # Red if: rerunning the same mail with a location differing only in case / punctuation / trailing street address gets a new id and writes the time again
+    def rid(loc):
+        w = CS.Want(title=MUSEUM["summary"], day=DAY, start="09:00", location=loc)
+        return CS.update_rid("r", w, CS.match(w, [MUSEUM]))
+    assert rid("Maplewood Village Museum") == rid("maplewood village museum.") == rid(MUSEUM["location"])
+    assert rid("Maplewood Village Museum") != rid("Science World")
+
+
+def test_same_weekday_a_week_apart_is_not_a_moved_event():
+    # Red if: separately booked weekly classes with the same name and place (exactly 7 days apart) count as rescheduled and the second cannot be created
+    last_week = {**MUSEUM, "start": "2026-11-25T09:30:00-07:00", "end": "2026-11-25T10:30:00-07:00"}
+    w = CS.Want(title=MUSEUM["summary"], day=DAY, start="09:30", location=MUSEUM["location"])
+    assert CS.ensure(w, {"title": w.title}, lookup=_on([last_week]), execute=Exec(), rid="r").status == "created"

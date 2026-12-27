@@ -135,7 +135,7 @@ def test_write_is_held_then_executed_only_after_confirm(reg, tmp_path):
     llm = FakeLlm(call("calendar__create_event", args), {"content": "我打算建个日程"})
     tag, fs, ex = run(ev("建个日程"), reg, llm, tmp=tmp_path)
     assert tag == "replied-pending" and ex.calls == []
-    assert "待确认" in fs.replies[0][1] and "回复「做」" in fs.replies[0][1]
+    assert "待确认" in fs.replies[0][1] and "按钮卡这次没发出来" in fs.replies[0][1]
     tag, fs2, ex = run(ev("做", mid="om_2"), reg, FakeLlm(), ex=ex, fs=fs, tmp=tmp_path)
     assert tag == "confirmed" and [c[:2] for c in ex.calls] == [("calendar.create_event", args)]
     assert ex.calls[0][4].startswith("fs-")
@@ -312,7 +312,7 @@ def test_pending_echo_never_truncated(reg, tmp_path):
     sent = fs.replies[0][1]
     assert "长" * 9000 in sent and "已截断" not in sent
     parts = LL.split(sent)
-    assert len(parts) >= 3 and parts[-1].startswith("待确认的操作") and parts[-1].rstrip().endswith("回复别的内容则作废。")
+    assert len(parts) >= 3 and parts[-1].startswith("待确认的操作") and parts[-1].rstrip().endswith("说别的就作废。")
     assert all("待确认的操作" not in x for x in parts[:-1])
 
 

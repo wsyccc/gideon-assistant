@@ -490,7 +490,7 @@ def test_long_push_continuation_failure_is_unknown_with_sent_parts(tmp_path):
     with pytest.raises(notifyfeishu.NotifyUnknown) as ei:
         _push(tmp_path, lark, _deals_body())
     d = ei.value.deliveries[0]
-    assert d["parts"] == ["om_1", "om_2"] and "continuation outcome unknown" in str(ei.value)
+    assert d["parts"] == ["om_1", "om_2"] and "continuation send outcome unknown" in str(ei.value)
 
 
 def test_nested_split_keys_never_collide(tmp_path):

@@ -65,7 +65,9 @@ Outputs: `latest.json` (full result), `reports/YYYY-MM-DD.jsonl` (daily, UTC), `
   come from two different sites corroborating the same provider. Provider matching uses the full name, never a single
   shared word, and the provider's own sites do not count as evidence. The regexes run on untrusted web text and use
   possessive quantifiers to avoid catastrophic backtracking.
-- **Merge**: within `MERGE_KINDS`, same device (MAC) + kind + verdict + identity is pushed at most once per 6 hours.
+- **Merge**: within `MERGE_KINDS`, same device (MAC) + kind + verdict + identity (scan kinds also: ports / trigger
+  reason / destination owners) is pushed at most once per 6 hours. See "Investigation graph" for what is recorded
+  after a push.
 
 ## Alert-flood control
 
@@ -87,8 +89,81 @@ produced a "new alert" / "recovered" pair on every run.
   without program-level evidence is removed.
 - Tests: `tests/test_netsec_flood.py` (includes a replay of the original flood: registered pattern -> 0 pushes).
 
+## Investigation graph
+
+`triage.process` runs each queued batch through the LangGraph graph `netsec-triage` (via
+`gideon.adapters.flowgraph`; the outer per-batch loop keeps no cross-batch state and is not part of the graph).
+**No checkpointer**: cross-run state lives in files under `state/` (queue files, `triage-decisions.json`), which is
+what an interrupted process resumes from; ⛔ never re-enter the graph midway. langgraph is imported only when there
+are batches.
+
+**`bark_notify.dispatch` (monitor side) is not a graph**: importing langgraph measured about 4.5 s on the server,
+the monitor starts a new process every 5 minutes and a run took 7-9 s, so a graph would add about half again; it is
+a linear merge + delivery, and a graph buys no resume. See `docs/design/langgraph-inventory-2.md`.
+
+<!-- flowgraph:netsec-triage -->
+```mermaid
+graph TD
+    START --> load
+    all_known --> END
+    claim_push --> push
+    collect --> enrich
+    enrich --> judge
+    healed --> END
+    identify -.->|investigate| collect
+    identify -.->|known| all_known
+    judge -.-> plan
+    judge -.->|review| search
+    load -.-> resume
+    load -.->|fresh| recheck
+    mark_sent --> record
+    plan -.->|push| claim_push
+    plan -.->|quiet| record
+    push -.->|delivered| mark_sent
+    push -.->|failed| release
+    recheck -.-> healed
+    recheck -.->|standing| identify
+    record --> END
+    release --> END
+    resume -.->|delivered| mark_sent
+    resume -.->|recorded| record
+    resume -.->|redo| recheck
+    review --> plan
+    search --> review
+```
+
+**Push claim and resume**: `claim_push` first writes the request_id, the card text and what this batch will record
+into the queue file → `push` → `mark_sent` records sent → `record` writes merge state / verdicts / log and deletes
+the queue file last. A later run that finds a claimed queue file takes `resume` and reads the executor receipt back
+by request_id:
+
+| Read back | Path |
+| --- | --- |
+| already recorded as sent | only finish the bookkeeping (`record`) |
+| succeeded / unknown / running (past the send point) | treated as sent: `mark_sent`, ⛔ no re-push, no model call |
+| no receipt / failed (including running stopped before sending) | surely not sent: drop the claim, redo the batch (services are re-tested first, ⛔ no stale card) |
+
+A failed send that does not read back as sent → `release` drops the claim and the queue stays for the next run. If
+the claim cannot be written (disk full) the push still goes out and the queue is deleted afterwards, ⛔ no re-push.
+request_id = queue file name + this verdict (level + each event's conclusion) + how many times it surely failed to go
+out: an interruption before the claim is recorded resumes to the same receipt when the verdict is the same, so nothing
+is sent twice; a different verdict is a different notification and is sent. Finishing a stuck old batch does not
+overwrite verdicts of later batches. A batch that was pushed but cannot be recorded does not block later ones; the
+run still reports the error at the end.
+
+**Merge signature and occurrence**: for scan alerts the signature also carries the ports of the half-open targets, the
+trigger reason and the destination owners, and anything not among what was pushed causes a new push (DROP signatures
+are unchanged; outbound anomalies with only a reason and no target list merge by reason, since the owners of current
+connections change every run and ⛔ stay out of the signature). dispatch records `first_seen` on an event, which goes
+through the queue into the verdict's `since`; "keep the old active" and "send recovered" only accept records of the
+same occurrence (an event without `first_seen` was tracked before deployment and follows the old rule; an old record
+without `since` is not carried over if its verdict predates this occurrence). A push merged away within 6 hours keeps
+the earlier pushed mark; events whose keys were moved at deployment also match records under the old key.
+
 ## Rules
 
+| Category | Condition | Push |
+| --- | --- | --- |
 | Category | Condition | Push |
 | --- | --- | --- |
 | SSH identity / brute force | Successful login with an unknown key, account or method; >=10 distinct failed connections from one source per window (deduped per connection) | WARNING immediately |
@@ -100,20 +175,9 @@ produced a "new alert" / "recovered" pair on every run.
 | Services / protection | 14 fixed positive/negative checks, two consecutive failures; ufw/fail2ban/cron/unattended-upgrades inactive | WARNING at threshold |
 | Public ingress 8443 -> 1.4 | `ubuntu4_monitor.py`: TCP probe; ufw/fail2ban not active; fleet-telemetry container down; >=60 TLS handshake failures per window; image tag drift; new GitHub release (checked daily) | WARNING for handshakes / ufw / container; REVIEW for image / new version |
 | Public MCP gateway 1.6:18765 | `expected_listeners` in `config.json` count as baseline; rebinding the port elsewhere still alerts; inbound from the reverse proxy is not an outbound scan | not pushed; rebind -> REVIEW |
+| Notification receiver 10.100.0.1:8780 | server pm2 `pool-notify` (`bin/gideon-owner-dm serve`, POST /notify DMs the owner): tailnet address only, Bearer key. Not bound to the `tailscale0` device, so the tailnet exemption does not apply; listed in `expected_listeners` and `local_inbound_service_ports`. Rebinding to 0.0.0.0 / UDP or another port on that address still alerts. **Running copy**: the monitor reads `~/services/home-network-monitor/config.json`; after changing the repo entry, back that up and sync it | not pushed; rebind -> REVIEW |
 | Coverage gaps | Journal truncation / read errors, router collector failure, stale feed, monitoring gap > 1h | WARNING |
 | Neighbor cache | Infrastructure MAC change needs review; new MAC is INFO | REVIEW two runs; INFO not pushed |
-
-HTTPS probes (with `sni`) may set `path` (default `/`) and `expect_status` (exact code; default 200-399 passes).
-A failed-probe alert is re-tested before push; if healed it is logged as `recheck-healed` without a model call.
-
-## Community sources
-
-Rules adapt ideas, not engines: Zeek scan detection (per-port / per-host dedup, 15/25 thresholds, approximated from
-SYN_SENT snapshots and rate-limited UFW logs), Wazuh sshd rules (success / failure / duplicate separation),
-Sigma sshd anomalies (journal-observable subset only), MITRE T1098.004 (authorized-keys monitoring; hashes cannot
-attribute the writer), Spamhaus DROP (public IPv4 JSON, refreshed every 24h, retried every 3h when old; upstream-late
-is a minor notice, fetch failure is an alert). No community code is downloaded or executed. Not covered: packet
-signatures (Suricata/Zeek), DNS rules, auditd process/file-writer attribution, IPv6 threat intel.
 
 ## Bark
 

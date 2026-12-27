@@ -63,7 +63,7 @@ non-empty (category school, sent to the EXS family group); `request_id_for` is c
 diff rerun the same or next day doesn't push again; only changed content counts as new). The first run (no previous
 snapshot) only builds a baseline without pushing, otherwise a fresh deployment would report everything as "added".
 
-Family Days `family_days` / school-day blocks `school_days` / activity days `activity_days`: see
+Flow (graph): `school-watch-flow.md`; Family Days / school days / activity days: see
 `school-family-day.md` / `school-day.md` / `school-activity-day.md`.
 
 Grade filtering uses today's campus. On the day the campus changes (promotion across campuses), events already in the

@@ -1,8 +1,8 @@
 # Butler capability-gap self-learning
 
 Motivating case: a family member asked the bot to look at her profile picture and Gideon had no tool for it. The loop: can't answer -> record
-the gap -> an agent drafts a capability proposal and DMs Alex -> Alex replies "ok" -> code creates a backlog item and auto-dispatches it ->
-once deployed, the bot replies "done" in the same thread.
+the gap -> an agent drafts a capability proposal and DMs Alex -> Alex presses 「确认执行」 (confirm and run) -> code creates a backlog item and auto-dispatches it ->
+once deployed, the bot replies "done" in the same thread. Graph: `capability-gap-flow.md`.
 
 ## Who decides what (code vs model)
 
@@ -12,20 +12,20 @@ once deployed, the bot replies "done" in the same thread.
 - **Recording and dedupe = `feishu_bot/gaps.py`**: `<state dir>/feishu/gaps.json` (flock transactions; both the bot and gapwatch write it).
   Similar gaps (normalized text + bigram Jaccard >= 0.6) merge into an existing one; at most 10 new gaps per day; gaps Alex rejected are not
   raised again for 30 days.
-- **Proposal = model** (`gapwatch.make_plan`, registered as `capability-gap-plan`): runner default Qwen -> Codex -> Claude (family content not
+- **Proposal = model** (`gapwatch.make_plan`, registered as `capability-gap-plan`): runner default Qwen -> Codex -> agy -> Claude (family content not
   special-cased). The model sees recently completed backlog items; if it identifies an existing fix (`already_done`) and code confirms that item
   is really done -> no proposal; the system bot tells Alex where it already exists (marked covered). Output is checked by `parse_plan` (capability
   id shape, not already existing, expert registered); busy / invalid model -> queued retry (`PLAN_WAIT`=30 minutes, no empty template), and only
   after timeout a code-built short template saying "full proposal to follow" and "not model-evaluated".
-- **DM = code**: at most 3 proposals per day, sent to Alex via `send_text` by the "Gideon system" bot (`alex_target`, union_id; not Elsa), plus
+- **DM = code**: at most 3 proposals per day, sent to Alex as a button card by the "Gideon system" bot (`alex_target`, union_id; not Elsa), plus
   a reply in the source thread (the question in Elsa) saying the proposal was DMed; approval replies also work in the system-bot thread (bot.py
   uses the shared state dir); includes the original question, asker and repeat count; the read-back `message_id` becomes the thread id; no
   read-back -> `unknown`, no resend.
-- **Approval = code, Alex only**: a confirmation word from actor=alex in the proposal thread (root = proposal message; `bot.CONFIRM_WORDS`:
-  可以 / 做 / 好… = ok / do it / sure) -> `Backlog.add(kind=feature, auto=True, expert=gideon-dev)` with the gap id in notes (re-delivery dedupes by it) -> thread
+- **Approval = code, Alex only**: the card button, or a confirmation word from actor=alex in the proposal thread (root = proposal message; same table
+  `gaps.PROPOSAL_YES`; if not taken, `why_not_taken` says why) -> `filing.file(kind=feature, auto=True, expert=gideon-dev)` (duplicate check first, `backlog-dedup.md`) with the gap id in notes (re-delivery creates no second item) -> thread
   reply "scheduled bl-xxx". Explicit rejection -> `dropped`. Sam's replies don't count (they can't reach Alex's DM; code re-checks the actor).
   New capability code is implemented by gideon-dev (same as intake); the owning expert from the proposal goes into acceptance and notes.
-- **Follow-up = `gapwatch.progress`** (server cron every 5 minutes): reads the backlog item back; `done` and the new capability is `enabled` in the
+- **Follow-up = `gapwatch.progress`** (server cron every 10 minutes): reads the backlog item back; `done` and the new capability is `enabled` in the
   server registry (after autosync pulls and pm2 restarts) -> thread reply "done" + evidence summary, and a reply to the asker's original message
   that they can ask again; `done` but not enabled within 6 hours -> one honest "not live yet"; `blocked` -> the blocker text in the thread (once
   per blocker); item dropped -> explained.
@@ -51,13 +51,13 @@ code (`gateway/capcatalog.py`, data sources in `config/datasources.toml`):
 
 - A: build it (this design) on the existing feishu-bot / backlog DB / unified runner / dispatch queue, ~300 lines of glue; no new dependencies, licenses or external surface.
 - B: an open-source agent self-learning / skill-library framework. They assume the agent writes and runs new tools itself, conflicting with Gideon's boundary (new capabilities must be registered, go through the executor, be verified on hardware and approved by the owner); they would add a second tool registry. Not chosen.
-- C: prompt the model to ask for help. Violates `workflow.code-over-prose`. Not chosen.
+- C: prompt the model to ask for help: breaks `workflow.code-over-prose`. No.
 Conclusion: build (A) -- it reuses existing infrastructure and keeps approval and item creation in code; frameworks conflict with the safety boundary.
 
 ## Source of truth and periodic review
 
 - Gaps: `feishu/gaps.json` in the server state dir (read/written only by the server bot and the gap-watch cron); backlog: gideon DB on the Synology (`Backlog`); whether a capability is live: the registry in the server checkout.
-- Review: `gap-watch` is registered in `config/services.toml` (server, every 5 minutes), drift via `bin/gideon-dev deploy check`, max_silence 1h.
+- Review: `gap-watch` is registered in `config/services.toml` (server, every 10 minutes), drift via `bin/gideon-dev deploy check`, max_silence 1h.
 
 ## How changing facts are derived
 
@@ -67,7 +67,7 @@ Conclusion: build (A) -- it reuses existing infrastructure and keeps approval an
 
 ## Agent fallback
 
-The model only drafts proposals (`capability-gap-plan`): Qwen -> Codex -> Claude; invalid output is retried for 30 minutes, then the short template states it wasn't model-evaluated; recording gaps and approval never depend on the model.
+The model only drafts proposals (`capability-gap-plan`): Qwen -> Codex -> agy -> Claude; invalid output is retried for 30 minutes, then the short template states it wasn't model-evaluated; recording gaps and approval never depend on the model.
 
 ## What will change / what to do on errors
 

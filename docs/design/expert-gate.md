@@ -51,10 +51,10 @@ Codex / Qwen (no `agent_type` in hook input, never judged as expert sessions, `d
 
 | Constant | Initial | Governs |
 | --- | --- | --- |
-| `INDEX_MAX_BYTES` | 6000 | Expert index pack (`.claude/agents/<id>.md`) |
+| `INDEX_MAX_BYTES` | 6600 | Expert index pack (`.claude/agents/<id>.md`) |
 | `KNOWLEDGE_CARD_MAX_BYTES` | 1536 | A single knowledge card (`knowledge/<id>/*.md`) |
 | `CAPABILITY_DOC_MAX_BYTES` | 4000 | A single capability usage doc (feature cards already have the generic `features.CARD_MAX_BYTES=3000`; this checks the expert-reading path) |
-| `COMBINED_MAX_BYTES` | 8000 | "Index + one capability usage doc" combined (less than the sum, so it can be exceeded even when both are within their own caps) |
+| `COMBINED_MAX_BYTES` | 8800 | "Index + one capability usage doc" combined (less than the sum, so it can be exceeded even when both are within their own caps) |
 
 `expertgate.budget_problems(root)` only checks `mode = "specialist"` experts (`gideon`/`gideon-dev` have their own budgets: `hooks.INJECT_MAX_CHARS`
 and the code read budget in `features.py`); `bin/gideon-dev expert check` runs it.

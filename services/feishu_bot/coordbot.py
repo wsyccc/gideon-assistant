@@ -3,6 +3,8 @@
 """Coordinator entry point of the system bot. When the owner DMs the system bot or, in any system thread, says things like
 "show the backlog / dispatch 1, 2, 3 / pause auto-dispatch / why xxx", **code** recognizes the intent, calls the
 executor-registered backlog.* / queue.* / dispatch.status capabilities, reads back, then replies. No chat model involved.
+Two graphs: `coordflow.py` = which path one message takes (analyse → propose); `coordplanflow.py` = one plan version waits for confirmation → file and enqueue.
+This module keeps the public entry points, the intent regexes and `coord.json` reads / writes.
 - Other "why / what happened" questions (devices, network, check-ins...) are NOT intercepted: return None and let the
   investigation chain Qwen -> Codex -> Claude handle them (`sysagent.py`).
 
@@ -10,8 +12,8 @@ executor-registered backlog.* / queue.* / dispatch.status capabilities, reads ba
   analysis (`coord.analyze`, Codex -> Claude) producing "root cause + planned fix + items to create". It **only replies
   with a plan and creates nothing**; the plan is stored as pending confirmation.
 - Items are created (with the owner's words and evidence) and queued at the planned position only when the owner
-  confirms ("dispatch it / write it to the backlog / auto-dispatch"); a change request regenerates the plan and asks
-  again; "never mind" discards it.
+  clicks confirm on the button card (typed "dispatch it / write it to the backlog / auto-dispatch" still counts); a change
+  request regenerates the plan and asks again; clicking cancel discards it.
 - Item done / stuck is reported in the original thread by `sysbot.progress()` (recorded in fixes.json under
   `<root>#<item id>`); when the whole batch finishes it says so.
 - Items involving public exposure / vehicle control / spending money / login authorization are never auto-dispatched:
@@ -32,6 +34,8 @@ COORD_FILE = "coord.json"
 APPROVER = sysbot.APPROVER
 PAUSE_RE = re.compile(r"(暂停|先停|停止|停掉|(?<![特差分区辨识])别|不要).{0,6}(自动派|派活|派单|队列)|^(先)?暂停(自动派)?(吧|一下)?$")
 RESUME_RE = re.compile(r"(恢复|继续|重新开始|重新开|开启|打开).{0,6}(自动派|派活|派单|队列)|^(恢复|继续)(吧|派)?$")
+#: discussing pause / resume, not giving an order ("let's keep discussing pausing auto-dispatch" once resumed the queue)
+DISCUSS_RE = re.compile(r"(讨论|聊聊|聊一下|说说|研究|考虑|想想|商量|评估)[^,，。;；!！]{0,8}(暂停|先停|停掉|停止|恢复|继续|重新开|开启|打开)")
 QUEUE_TARGET = r"(?:自动派(?:活|单)?|派活|派单|队列)"
 DIRECT_PAUSE_RE = re.compile(rf"(?:暂停|先停|停止|停掉|别|不要)\s*(?:一下\s*)?{QUEUE_TARGET}(?:一下)?")
 DIRECT_RESUME_RE = re.compile(rf"(?:继续派|(?:恢复|继续|重新开始|重新开|开启|打开)\s*{QUEUE_TARGET})")
@@ -40,8 +44,12 @@ STATUS_RE = re.compile(r"派活(状态|进度|情况)|派到哪|队列(状态|�
 WHY_RE = re.compile(r"为啥|为什么|怎么回事|什么原因|咋回事|怎么又|咋又")
 NUMS_RE = re.compile(r"^\s*(?:把)?\s*(\d+(?:\s*[、,，和及]\s*\d+)*)\s*(?:号|条|个)?\s*(?:都|全都|全部)?\s*(?:去|给我|帮我)?\s*(?:派|入队|排上)(?:了|吧|掉|下去)?\s*$")
 IDS_RE = re.compile(r"^\s*(?:把|帮我)?\s*((?:bl-[0-9a-f]{8}[\s、,，和及]*)+)(?:都|全部)?\s*(?:去|给我)?\s*(?:派|入队|排上)(?:了|吧|掉|下去)?\s*$")
-AFTER_RE = re.compile(r"(bl-[0-9a-f]{8}).{0,8}(?:插|放|排)到?\s*(bl-[0-9a-f]{8})\s*(?:之)?后")
-FRONT_RE = re.compile(r"(bl-[0-9a-f]{8}).{0,8}(?:插|放|排)到?(?:最前|队首|最前面|第一)")
+#: jumping the queue accepts only a direct affirmative sentence (anything could sit between the item id and the verb, so "no need to put it first" also wrote the queue)
+_LEAD = r"(?:(?:请|帮我|麻烦|把|将|先)\s*)*"
+_MOVE = r"\s*(?:这(?:一)?[单条张]|这个单)?\s*(?:(?:也|直接|给我|帮我|现在|马上)\s*)*(?:插队(?!首)|插|放|排)\s*(?:到|在|去)?\s*"
+_TAIL = r"(?:去|吧|了|一下)*[。!！]*(?:[ ,，]*(?:谢谢|辛苦了?))?[。!！]*"
+AFTER_RE = re.compile(rf"{_LEAD}(bl-[0-9a-f]{{8}}){_MOVE}(bl-[0-9a-f]{{8}})\s*(?:之)?后(?:面|边)?{_TAIL}")
+FRONT_RE = re.compile(rf"{_LEAD}(bl-[0-9a-f]{{8}}){_MOVE}(?:队列(?:的)?)?(?:最前面?|队首|第一(?:个|位)?){_TAIL}")
 #: The coordinator only analyzes "why" in these topics: backlog / dispatch / queue / item ids (a question about a desktop PC
 #: was once intercepted here and could not be answered from the backlog alone).
 COORD_TOPIC_RE = re.compile(r"bl-[0-9a-f]{8}|排期|派活|派单|自动派|队列|单号|建单|(这|那|哪|第.)(一)?(单|张单)|dispatch", re.I)
@@ -49,7 +57,7 @@ CONFIRM_RE = re.compile(r"^(对|好的?|行|可以|没问题|嗯)?(就这样)?(�
 CANCEL_RE = re.compile(r"^(算了|不用了|先不|不修了?|取消|不做了?|不派了?)(吧|了)?$")
 
 
-NEG_RE = re.compile(r"(不要|别|不用|不必|先别)(再)?.{0,4}(暂停|先停|停)|(不要|(?<![特差分区辨识])别|不用|不必|先别)[^,，。;；!！]*(插|放到|排到|恢复|继续)")
+NEG_RE = re.compile(r"(不要|别|不用|不必|先别|无需|不需要|没必要)(再)?.{0,4}(暂停|先停|停)|(不要|(?<![特差分区辨识])别|不用|不必|先别|无需|不需要|没必要)[^,，。;；!！]*(插|放到|排到|恢复|继续)")
 QUESTION_RE = re.compile(r"[吗?？]|是不是|有没有|了没|怎么|为啥|为什么|是否")
 
 
@@ -83,14 +91,65 @@ _LIST_DELIVERY = {"listed_reply_mids": [], "listed_shown_ts": None}
 
 
 def _remember(shared: Path, root: str, **kw) -> None:
+    """Write this thread's record. A new plan (`plan` key) = version + 1, old delivery records cleared; with a new plan the previous "already filed" no longer counts."""
     if "plan" in kw:
-        kw = {**_PLAN_DELIVERY, **kw}
+        kw = {**_PLAN_DELIVERY, **({"confirmed": False} if kw["plan"] else {}), **kw}
     if "listed" in kw:
         kw = {**_LIST_DELIVERY, **kw}
     with sysbot.txn(shared, COORD_FILE) as d:
-        d.setdefault(root, {}).update(kw)
+        cur = d.setdefault(root, {})
+        if "plan" in kw:
+            cur["version"] = int(cur.get("version") or 0) + 1
+        cur.update(kw)
         if "listed" in kw:
             d["_last_listed"] = kw["listed"]
+
+
+def _bump(shared: Path, root: str, version: int) -> int:
+    """Bump the version alone (plan unchanged but that version's thread has finished) → new version; 0 if someone else changed it, seen under the lock."""
+    with sysbot.txn(shared, COORD_FILE) as d:
+        cur = d.setdefault(root, {})
+        if int(cur.get("version") or 0) != version:
+            return 0
+        cur["version"] = version + 1
+        return version + 1
+
+
+def save_retry(shared: Path, root: str, tries: dict, due: dict) -> None:
+    """Merge the retry accounts back (other version threads of the thread may record too): counts only grow; pending entries whose id changed this round are dropped; ⛔ never rewind one someone moved further."""
+    with sysbot.txn(shared, COORD_FILE) as d:
+        cur = d.setdefault(root, {})
+        had = {k: int(v) for k, v in (cur.get("tries") or {}).items()}
+        pending = dict(cur.get("retry_due") or {})
+        for k, n in tries.items():
+            if n > had.get(k, 0):
+                pending.pop(k, None)
+        pending.update({k: v for k, v in due.items() if tries.get(k, 0) >= had.get(k, 0)})
+        cur["tries"] = {**had, **{k: max(n, had.get(k, 0)) for k, n in tries.items()}}
+        cur["retry_due"] = pending
+
+
+def finish_plan(shared: Path, root: str, version: int) -> None:
+    """This plan version's filing is done → remove it; the version is compared under the write lock, ⛔ leave a newer plan alone if he changed it meanwhile (same text also counts as new)."""
+    with sysbot.txn(shared, COORD_FILE) as d:
+        cur = d.get(root) or {}
+        if int(cur.get("version") or 0) == version and cur.get("plan"):
+            cur.update(_PLAN_DELIVERY, plan=None, confirmed=True, version=version + 1)
+
+
+def set_plan(shared: Path, root: str, plan: dict | None, how: str = "revise", **kw) -> int:
+    """Replace / remove this thread's plan: record the new version, finish the old version's confirmation thread per how (revise / cancel) → new version."""
+    from feishu_bot import coordplanflow as CPF
+    old = _read(shared).get(root) or {}
+    _remember(shared, root, plan=plan, **kw)
+    if old.get("plan"):
+        CPF.retire(shared, root, int(old.get("version") or 0), old["plan"], how)
+    return int(_read(shared)[root]["version"])
+
+
+def direct_words(t: str) -> str:
+    """Strip politeness and final particles; what remains must be the command as a whole sentence."""
+    return re.sub(r"^(?:(?:请|帮我|先)\s*)+", "", t).rstrip("。!！吧 ")
 
 
 def _plan_dump(p: AN.Plan) -> dict:
@@ -166,104 +225,11 @@ def handle(shared: Path, root: str, mid: str, actor_id: str, text: str, **kw) ->
 def _handle(shared: Path, root: str, mid: str, actor_id: str, text: str, *, ex, kind: str, sender: str, bl_factory,
            ctx_fn=lambda: "", dispatch_text=lambda: "", analyze=None, action=None, strict_writes=False, parent=None,
            seen=lambda shown: False) -> str | None:
-    """-> reply text; not a coordinator message / wrong identity -> None (back to the normal flow)."""
-    if actor_id != APPROVER:
-        return None
-    t = (text or "").strip()
-    n = sysbot.norm(t)
-    st = _read(shared).get(root) or {}
-    plan_d = st.get("plan")
-    legacy = action is None
-    if plan_d and (CANCEL_RE.match(n) if legacy else action == "cancel" and CANCEL_RE.fullmatch(n)):
-        _remember(shared, root, plan=None)
-        return "好,这个方案作废了,没建任何单。"
-    if not plan_d and st.get("confirmed") and (action == "confirm" or sysbot.is_fix(t) or sysbot.is_do(t)):
-        return "这个话题的方案已经建单入队了,不会重复建;要看进展说「派活状态」。"      # Never return None: it would fall into the "fix" flow and create another auto item.
-    if plan_d and (CONFIRM_RE.match(n) or sysbot.is_do(t) or sysbot.is_fix(t) if legacy else
-                   action == "confirm" and (sysbot.is_do(t) or sysbot.is_fix(t)
-                                            or n in {"派吧", "就这样派吧", "写进排期", "写到排期"})):
-        return confirm(shared, root, mid, _plan_load(plan_d), ex=ex, kind=kind, sender=sender, question=st.get("question") or "", bl_factory=bl_factory)
-    # Only "why" questions naming backlog / dispatch / queue / item ids get coordinator analysis (plan only, no items).
-    # Every other "why" goes to the investigation chain (which has evidence tools), even in notification threads: the
-    # coordinator only sees thread text + backlog + queue and could only answer "cannot tell" for device/network issues.
-    if legacy and WHY_RE.search(t):
-        if not COORD_TOPIC_RE.search(t):
-            return None
-        return analysis(shared, root, mid, t, bl_factory(), ctx_fn(), dispatch_text(), analyze=analyze)
-    asking = bool(QUESTION_RE.search(t) or NEG_RE.search(t))      # A question about state ("is auto-dispatch resumed?") is never executed as a command.
-    # On the new path the model picks tools, but the owner's words must still authorize the queue write.
-    direct = re.sub(r"^(?:(?:请|帮我|先)\s*)+", "", t).rstrip("。！!吧 ")
-    pause = (PAUSE_RE.search(t) if legacy and not strict_writes
-             else (legacy or action == "pause") and DIRECT_PAUSE_RE.fullmatch(direct))
-    resume = (RESUME_RE.search(t) if legacy and not strict_writes
-              else (legacy or action == "resume") and DIRECT_RESUME_RE.fullmatch(direct))
-    if not asking and pause:
-        out, _ = _run(ex, "queue.pause", {}, kind, sender, _rid(mid, "pause"))
-        return ("已暂停自动派(读回确认:暂停中)。正在做的那条做完为止,新的不会再起。说「恢复自动派」继续。"
-                if out.status == "succeeded" else f"暂停没成功({out.status}):{out.message}")
-    if not asking and resume:
-        out, _ = _run(ex, "queue.resume", {}, kind, sender, _rid(mid, "resume"))
-        return "已恢复自动派(读回确认:没有暂停)。" if out.status == "succeeded" else f"恢复没成功({out.status}):{out.message}"
-    m = None if asking else AFTER_RE.search(t) if legacy else AFTER_RE.fullmatch(direct) if action == "after" else None
-    if m:
-        out, res = _run(ex, "queue.insert_after", {"ids": m.group(1), "after": m.group(2)}, kind, sender, _rid(mid, "after"))
-        return _enqueue_reply(res, out)
-    m = None if asking else FRONT_RE.search(t) if legacy else FRONT_RE.fullmatch(direct) if action == "front" else None
-    if m:
-        out, res = _run(ex, "queue.insert_after", {"ids": m.group(1), "after": ops.FRONT}, kind, sender, _rid(mid, "front"))
-        return _enqueue_reply(res, out)
-    refs = _refs(t, shared, root, parent=parent, strict=strict_writes, seen=seen) if legacy or action == "add" else []
-    if isinstance(refs, str):
-        return refs
-    if refs:
-        out, res = _run(ex, "queue.add", {"ids": " ".join(refs)}, kind, sender, _rid(mid, "add"))
-        return _enqueue_reply(res, out)
-    if LIST_RE.search(t) if legacy else action == "list":
-        out, res = _run(ex, "backlog.list", {}, kind, sender)
-        if out.status != "succeeded":
-            return f"读不到排期库({out.status}):{out.message}"
-        if strict_writes:
-            lines = [line for line in str(res.get("text") or "").splitlines() if re.match(r"^\d+\. bl-", line)][:5]
-            _remember(shared, root, listed=(res.get("ids") or [])[:len(lines)], listed_mid=mid, listed_reply_mids=[])
-            body = "\n".join(lines) or "没有在办的排期。"
-            return (f"结论:在办排期共 {res.get('total')} 条，这里列前 {len(lines)} 条。\n发生了什么:\n{body}\n"
-                    "要你做什么:回复此列表说「1 去派吧」，也可以直接写排期号。")
-        _remember(shared, root, listed=res.get("ids") or [])
-        return f"在办排期(共 {res.get('total')} 条,按优先级分组;说「1、2、3 去派吧」就按序号入队):\n{res.get('text')}"
-    if STATUS_RE.search(t) if legacy else action == "status":
-        out, res = _run(ex, "dispatch.status", {}, kind, sender)
-        qo, q = _run(ex, "queue.status", {}, kind, sender)
-        if out.status != "succeeded":
-            return f"读不到派活状态({out.status}):{out.message}"
-        cur = f"正在做 {res['current']}「{res['current_title']}」" if res.get("current") else "现在没有在做的"
-        order = q.get("order") or [] if qo.status == "succeeded" else []
-        qs = "、".join(r["id"] for r in order[:8]) or "空"
-        return (f"派活器{'在跑' if res.get('running') else '没在跑'}{',已暂停自动派' if res.get('paused') else ''};{cur}。\n"
-                f"队列({res.get('queue_len')} 条):{qs}。" + (f"\n卡住的:{'、'.join(res['blocked'])}" if res.get("blocked") else ""))
-    if action == "analyze" or (legacy and plan_d and not (
-        QUESTION_RE.search(t) and not COORD_TOPIC_RE.search(t) and not re.search(r"方案|这几|那几", t)
-    )):
-        # Pending plan + something else = a change request: regenerate the plan and ask again; questions unrelated to
-        # the plan go to the investigation chain.
-        return analysis(shared, root, mid, t, bl_factory(), ctx_fn(), dispatch_text(),
-                        prior=_plan_load(plan_d) if plan_d else None, revision=t if plan_d else "", analyze=analyze)
-    return None
-
-
-def analysis(shared: Path, root: str, mid: str, question: str, bl, ctx_text: str, dispatch_text: str, *, prior=None,
-             revision: str = "", analyze=None) -> str:
-    """Produce a plan and store it as pending (never creates or queues items). If analysis fails, say so; never invent."""
-    try:
-        plan = (analyze or AN.analyze)(question, ctx_text, bl, dispatch_text, prior=prior, revision=revision)
-    except Exception as e:  # noqa: BLE001 -- the analysis itself failed: report it honestly, create nothing
-        _remember(shared, root, plan=None)      # Analysis failed: discard the old plan so a confirmation cannot run the version the owner wanted changed
-        return f"这次没分析成({type(e).__name__}),没建任何单。你可以再问一次。"
-    if plan is None:
-        _remember(shared, root, plan=None)
-        return "强模型这次都没给出可用的分析(Codex、Claude 都没成),我不编结论,也没建任何单。稍后再问我一次。"
-    orig = _read(shared).get(root, {}).get("question") if prior else None
-    _remember(shared, root, plan=_plan_dump(plan) if plan.proposals else None, question=orig or question, plan_mid=mid)
-    return AN.render(plan)
+    """One message runs once through graph `coord-turn` (`coordflow.py`). → reply text; not a coordinator message / wrong identity → None (back to the normal flow)."""
+    from feishu_bot import coordflow      # the node module imports this one back, ⛔ not at module top (circular import)
+    return coordflow.run(coordflow.Ctx(
+        shared, root, mid, actor_id, text, ex=ex, kind=kind, sender=sender, bl_factory=bl_factory, ctx_fn=ctx_fn,
+        dispatch_text=dispatch_text, analyze=analyze, action=action, strict_writes=strict_writes, parent=parent, seen=seen))
 
 
 def reply_delivered(shared: Path, root: str, source: str, replies: list[str], *, at: float | None = None) -> None:
@@ -278,74 +244,17 @@ def reply_delivered(shared: Path, root: str, source: str, replies: list[str], *,
 
 
 def confirm(shared: Path, root: str, mid: str, plan: AN.Plan, *, ex, kind: str, sender: str, question: str, bl_factory) -> str:
-    """Owner confirmed -> code creates the items (owner's words + evidence), queues them and reads back. The dedup tag
-    carries the plan identity (a replaced plan in the same thread yields new items). Proposals needing authorization are
-    created as manual items and not queued. If any step fails, the plan is kept and another confirmation completes it
-    (creation dedups by tag and request ids are stable, so nothing is duplicated).
-    Request ids are counted per **step**: the executor replays even failed receipts for the same id, so only a step that
-    clearly failed before any side effect (RETRYABLE) gets a new id next time; unknown / running steps keep the old id and
-    the executor only replays, never re-runs. "Next time" = the next *different* confirmation message: failed is only
-    recorded in `retry_due` (step -> that message id) and the new id waits for a new message; a redelivered message
-    (process crashed before caching the reply) keeps the id and only replays -- never auto-retry on the owner's behalf."""
-    bl = bl_factory()
-    st = _read(shared).get(root) or {}
-    # Count from 0, never from the old thread-wide `attempt`: it is not per plan, so starting from it would skip ids the
-    # plan never used and re-run unknown writes under new ids. Walking from 0 and only skipping failed receipts is safe.
-    tries = {k: int(v) for k, v in (st.get("tries") or {}).items()}
-    due = {k: str(v) for k, v in (st.get("retry_due") or {}).items()}
-    for k in [k for k, at in due.items() if at != mid]:
-        tries[k] = tries.get(k, 0) + 1
-        del due[k]
-    pid = hashlib.sha256(json.dumps(_plan_dump(plan), sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:8]
-
-    def rid(key: str) -> str:                          # Counted per (plan identity + step): switching plans back and forth never lets one plan's failures affect another
-        return _rid(f"{root}|{pid}|{tries.get(f'{pid}#{key}', 0)}", key)
-
-    def settle(key: str, out) -> None:
-        if out.status in RETRYABLE:
-            due[f"{pid}#{key}"] = mid
-    lines, created, clean = [], [], True
-    for n, p in enumerate(plan.proposals, 1):
-        tag = f"协调方案 {root}#{pid}#{n}"      # Dedup marker (kept verbatim: existing backlog items are matched by it).
-        notes = (f"{tag}(Gideon system-bot coordinator). Owner's words:{question[:200]}。"
-                 f" Root cause: {plan.conclusion[:300]}. Evidence: {plan.evidence[:400]}")
-        why = ops.risky_text(" ".join([p.title, *p.acceptance, notes]))      # Owner's words / evidence in notes count too (queue.add checks notes; same rule both sides)
-        it = next((x for x in bl.items() if tag in (x.notes or "")), None)
-        if it is None:
-            out, res = _run(ex, "backlog.add", {"title": p.title, "kind": p.kind, "priority": p.priority,
-                                                "acceptance": "; ".join(p.acceptance), "notes": notes, "auto": False},
-                            kind, sender, rid(f"add{n}"))
-            settle(f"add{n}", out)
-            if out.status != "succeeded" or not res.get("id"):
-                lines.append(f"{n}. 「{p.title}」建单没成功({out.status}),没入队;其余照常。")
-                clean = False
-                continue
-            iid = res["id"]
-        else:
-            iid = it.id
-        created.append((iid, p, why))
-        reg_progress(shared, root, iid, p.title)
-        lines.append(f"{n}. {iid}「{p.title}」")
-    for iid, p, why in created:
-        if why:
-            lines.append(f"  {iid}:涉及「{why}」,要你先授权,已建单但没入队、没设自动派。")
-            continue
-        cap = "queue.add" if p.queue == "end" else "queue.insert_after"
-        args = {"ids": iid} if p.queue == "end" else {"ids": iid, "after": ops.FRONT if p.queue == "front" else p.queue[6:]}
-        out, res = _run(ex, cap, args, kind, sender, rid(f"q{iid}"))
-        settle(f"q{iid}", out)
-        lines.append(f"  {iid}:" + _enqueue_reply(res, out))
-        if out.status != "succeeded":
-            clean = False
-    _remember(shared, root, tries=tries, retry_due=due)
-    if not created:
-        return "一条都没建成,方案还留着,你再回一次「就这样派吧」可重试。\n" + "\n".join(lines)
-    if clean:
-        _remember(shared, root, plan=None, confirmed=True)
-        tail = "每条做完或卡住我会在这个话题里回。"
-    else:
-        tail = "有一步没成,方案还留着:再回一次「就这样派吧」补齐(已建的单不会重复)。"
-    return "已按方案建单并处理队列(都读回过):\n" + "\n".join(lines) + "\n" + tail
+    """Owner confirmed → graph `coord-plan` (`coordplanflow.py`) resumes on the current version's thread: create items one by one (owner's words + evidence)
+    → read back → enqueue → receipt. The dedup tag carries the plan identity (a replaced plan in the same thread yields new items); proposals needing
+    authorization become manual items and are not queued; if any step fails the plan is kept and another confirmation completes it (dedup by tag,
+    stable request ids, nothing duplicated).
+    Request ids are counted per **step**: the executor replays even failed receipts for the same id, so only a step that clearly failed before any
+    side effect (RETRYABLE) gets a new id next time; unknown / running steps keep the old id and the executor only replays, never re-runs.
+    "Next time" = the next *different* confirmation message: failed is only recorded in `retry_due` (step -> that message id) and the new id waits
+    for a new message; a redelivered message (process crashed before caching the reply) keeps the id and only replays -- never auto-retry on the owner's behalf."""
+    from feishu_bot import coordplanflow as CPF
+    return CPF.dispatch(CPF.Deps(shared, root, ex=ex, kind=kind, sender=sender, bl_factory=bl_factory, plan=plan,
+                                 question=question), mid)
 
 
 def reg_progress(shared: Path, root: str, item_id: str, title: str) -> None:

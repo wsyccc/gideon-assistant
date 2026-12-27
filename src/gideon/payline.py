@@ -4,7 +4,7 @@ docs/design/gmail-payline.md).
 Used in two places: gmail-watch pushes (title + body supplement) and the per-mail `payment` field of
 `gmail.read_thread` (read by Elsa for follow-up questions).
 
-Motivation: a "PAYMENT RECEIVED" card only said "November tuition charged"; the amount and "Paid via PAD 3695" were
+Motivation: a "PAYMENT RECEIVED" card only said "November tuition charged"; the amount and "Paid via PAD 0042" were
 lost (the model summary dropped them and the plain-language rewrite can lose numbers). ⛔ Not left to the prompt:
 code extracts by regex from the source and adds them to the title and body; nothing found (not a payment / no
 amount) = empty, unchanged.
@@ -27,7 +27,7 @@ _AMT = r"(?:(CAD|USD|C\$|US\$|CA\$|\$)\s*)?(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2}
 #: Total labels by priority ("Amount Paid" before generic "Payment / Total"); only whitespace / colon may precede the amount (a header followed by a date does not count)
 LABELS = ("amount paid", "total paid", "amount charged", "payment amount", "total charged", "grand total", "you paid",
           "you were charged", "charged", "total", "payment")
-#: Payment method + last 4: "Paid via PAD 3695", "Visa ending in 1234", "Mastercard ****1234", "card ending 1234"
+#: Payment method + last 4: "Paid via PAD 0042", "Visa ending in 1234", "Mastercard ****1234", "card ending 1234"
 METHOD_RES = (
     re.compile(r"paid\s+(?:via|by|with|using)\s+([A-Za-z][A-Za-z .]{0,24}?)\s*(?:ending(?:\s+in)?|x{2,}|\*+|#|-)?\s*(\d{4})\b", re.I),
     re.compile(r"\b(visa|mastercard|master\s*card|amex|american\s+express|interac|debit|discover|pad)\b[^\n\d]{0,20}?"
@@ -40,7 +40,7 @@ METHOD_NAME_RE = re.compile(r"paid\s+(?:via|by|with|using)\s+(?:a\s+|an\s+|your\
 METHOD_ZH = {"pad": "PAD 预授权银行扣款", "visa": "Visa 卡", "mastercard": "Mastercard 卡", "master card": "Mastercard 卡",
              "amex": "Amex 卡", "american express": "Amex 卡", "interac": "Interac", "debit": "借记卡", "discover": "Discover 卡",
              "card": "卡", "account": "账户"}
-#: Extra note for methods the model tends to misdescribe (it once called "PAD 3695" a card)
+#: Extra note for methods the model tends to misdescribe (it once called "PAD 0042" a card)
 METHOD_NOTE = {"pad": "(从银行账户直接扣,不是信用卡)"}
 
 
@@ -60,7 +60,7 @@ def amount(text: str) -> tuple[str, str]:
 
 
 def method(text: str) -> str:
-    """→ payment method in plain words (e.g. "PAD 预授权银行扣款 尾号 3695" = PAD pre-authorized debit, ending 3695); not found = ""."""
+    """→ payment method in plain words (e.g. "PAD 预授权银行扣款 尾号 0042" = PAD pre-authorized debit, ending 0042); not found = ""."""
     return _method(text)[0]
 
 

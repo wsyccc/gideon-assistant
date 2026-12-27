@@ -9,10 +9,12 @@ from __future__ import annotations
 import tomllib
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from gideon import config as C
+from gideon.adapters import flowgraph as FG
 from gideon.agents.runner import AgentResult, Attempt
 from gideon.core.executor import Outcome
 from gideon.dev import ask as ASK
@@ -20,6 +22,8 @@ from gideon.dev import backlogdb as BD
 from gideon.dev import catalog_aliases as AL
 from gideon.dev import onboard as OB
 from gideon.gateway import say as SAY
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _reg():
@@ -721,3 +725,52 @@ def test_cli_say_nonzero_exit_on_failure(monkeypatch, capsys):
     rc = GCLI.main(["say", "随便问点什么"])
     out, _ = capsys.readouterr()
     assert rc == 1 and "模型暂时不可用" in out
+
+
+# ---------------------------------------------------------------- the `say` graph: edge by edge + full walk + diagram check
+
+@pytest.mark.parametrize("src,verdict,dst", [
+    ("identify", "ok", "search_catalog"), ("identify", "denied", "__end__"),
+    ("search_catalog", "candidates", "pick_expert"), ("search_catalog", "none", "fallback_reply"),
+    ("pick_expert", "expert", "triage"), ("pick_expert", "none", "fallback_reply"),
+    ("triage", "ambiguous", "ask_which"), ("triage", "onboard", "onboard_item"), ("triage", "ask", "snapshot"),
+])
+def test_say_edges(src, verdict, dst):
+    # Red if: a branch is wired wrong (asking the routing model with no candidates, onboarding directly on ambiguity …)
+    assert FG.route(SAY.APP, src, {"verdict": verdict}) == dst
+
+
+def test_say_graph_walks_every_edge():
+    # Red if: an edge is unreachable in a real run, or it still dispatches on ambiguity / identity refusal
+    paths = []
+
+    def go(db, run_agent=None, principal=("cli", "alex"), **kw):
+        turn = SAY.SayTurn(text="特斯拉电量", principal_kind=principal[0], principal_id=principal[1], reg=C.load(ROOT / "config"),
+                           db=db, now=None, run_agent=run_agent or (lambda task: AgentResult(ok=False)),
+                           ask_fn=lambda e, t, **k: SimpleNamespace(ok=True, text="专家说", path=None, detail=""),
+                           live_snapshots_fn=lambda *a, **k: [],
+                           onboard_fn=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+        _, path = FG.trace(SAY.APP, {"turn": turn})
+        paths.append(path)
+        return turn.out
+
+    def db_of(*items):
+        rows = [{"id": f"i{n}", "expert": "gideon-ha", "item": f"项{n}", "summary": "s", "status": st, "category": cat}
+                for n, (st, cat) in enumerate(items)]
+        return SimpleNamespace(search=lambda *a, **k: rows)
+
+    def pick(task):
+        return AgentResult(ok=True, data={"expert": "gideon-ha"}, text="{}")
+
+    assert go(None, principal=("ha_user", "stranger")).degraded == "identity"
+    assert go(None).degraded == "fallback_unavailable"
+    assert go(db_of(("enabled", "gideon_capability")), lambda task: AgentResult(ok=False)).degraded == "fallback_unavailable"
+    assert go(db_of(("enabled", "gideon_capability")), pick).text == "专家说"
+    assert go(db_of(("available", "x"), ("available", "x")), pick).degraded == "onboard_ambiguous"
+    assert go(db_of(("available", "x")), pick).degraded == "dispatch_failed"
+    assert FG.missing_edges(SAY.APP, paths) == []
+
+
+def test_say_flow_doc_matches_graph():
+    # Red if: the graph changed but the doc did not
+    assert FG.doc_problem(SAY.APP, ROOT / "docs/design/say-graph.md", SAY.FLOW) is None

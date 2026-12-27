@@ -13,19 +13,23 @@ wrote the code) takes a look.
 
 ## Two entry points, separate responsibilities
 
-1. **`bin/gideon-dev review [--base REF]`** (`src/gideon/dev/review.py::run`) -- actually runs an adversarial review: online, calls a model,
+1. **`bin/gideon-dev review [--base REF] [--all-batches]`** (`src/gideon/dev/review.py::run`) -- actually runs an adversarial review: online, calls a model,
    slow (seconds to tens of seconds), **triggered explicitly by developers / dispatch sessions**, not hooked into git (hooks must be fast and offline).
    - What: `git diff --cached` if something is staged; otherwise everything from `--base` (default `git merge-base origin/main HEAD`) to `HEAD` --
      a dispatch item is usually a branch off origin/main, so the default covers "what this item changed".
-   - How: `gideon.agents.runner.run_agent` (docs/design/agents.md); strong-model review uses `REVIEW_CHAIN` = codex -> claude (tier table
-     *.review), skipping Qwen; the point is a second pair of eyes.
+   - How: `gideon.agents.runner.run_agent` (docs/design/agents.md); the review chain is `[dev_review].chain` in `config/engine_prefs.toml` =
+     **codex -> claude -> agy, permanently** (`enginepref.review_chain()`: it does not follow the Claude-priority window and does not change after it;
+     it covers code review only, other chains such as `REVIEW_CHAIN` are unchanged). codex counts as failed only after all three pool accounts were
+     tried, then claude, then agy (tools=read allows only in-repo read_file, plan mode, model `agy.review`). Tiers that failed earlier and why are
+     written to the output (`↪ …`), `Verdict.fallbacks` and the review record; a local codex that won't start: `codex-binary-guard.md`. The point is
+     a second pair of eyes.
    - The prompt (`review.PROMPT`) asks only for correctness issues (logic errors, edge cases, resource leaks, concurrency / idempotency, security),
      not style; `tools="read"` lets it read `cwd=root` for context, ⛔ nothing outside cwd (cwd can't be in `/tmp`, see
      `knowledge/gideon-dev/codex-permission-profile-read-cwd.md`). **The diff body is limited to paths covered by `blobs` via
      `git diff -- <code paths>`**, ⛔ never an unfiltered diff -- non-code files staged alongside (credentials, `.env`…) are never sent to external
      Codex / Claude (`safety.secrets-stay-on-host`).
    - Diffs over `MAX_DIFF_CHARS` (60000) are reviewed completely in batches by file (see "batching" in dev-review-coverage.md); only unsplittable
-     content or too many batches is truncated, and **truncated runs don't count as coverage** (`save_record(..., truncated=True)`, skipped by `reviewed_shas`).
+     content or too many batches is truncated (add `--all-batches` to review a large item completely), and **truncated runs don't count as coverage** (`save_record(..., truncated=True)`, skipped by `reviewed_shas`).
    - Pure deletions / renames out of code paths count as "deleting code" and record the **pre-delete** `mode:sha` (the deleted content is visible
      in the diff and worth reviewing); the `mode:` prefix makes a pure `chmod +x` (same blob sha) a real change.
    - Results are saved to `.rules-gate/review/<digest>.json` (gitignored, same mechanism as `claims.py`). Digest = first 16 hex chars of sha256 over

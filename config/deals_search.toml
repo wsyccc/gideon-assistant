@@ -11,50 +11,65 @@
 # Slang (e.g. 商白 = Business Platinum) is handled by config/deals_glossary.toml - do not duplicate it here. Card
 # networks / bank names (Amex, Chase) are recognised via node aliases in config/deals_kb.toml (treated as merchant
 # names, ranked last, not evidence of relevance). Adding a word: include a test case in the same commit.
+#   cat   category (name only, e.g. airline): [[imply]] rules match on it
+#
+# [[imply]] association (bl-4859ae8a): a topic the question leaves unsaid but an expert knows at once. A name of category
+# cat plus any word in with, and topic add not recognised in the question -> add a group for add (the topic above whose
+# zh contains it). E.g. 商白 + 西南 is about using the card's yearly airline fee credit (Southwest selected); without this
+# the forum / community / method searches drift. with: Chinese by substring, English by whole word, case-insensitive.
 
 # ---------------------------------------------------------------- Airlines
 [[word]]
 kind = "name"
+cat = "airline"
 zh = ["西南", "西南航空"]
 en = ["Southwest"]
 
 [[word]]
 kind = "name"
+cat = "airline"
 zh = ["美联航", "联合航空", "美联"]
 en = ["United Airlines", "United"]
 
 [[word]]
 kind = "name"
+cat = "airline"
 zh = ["达美", "达美航空"]
 en = ["Delta"]
 
 [[word]]
 kind = "name"
+cat = "airline"
 zh = ["美航", "美国航空"]
 en = ["American Airlines"]
 
 [[word]]
 kind = "name"
+cat = "airline"
 zh = ["阿拉斯加航空", "阿航"]
 en = ["Alaska Airlines"]
 
 [[word]]
 kind = "name"
+cat = "airline"
 zh = ["捷蓝"]
 en = ["JetBlue"]
 
 [[word]]
 kind = "name"
+cat = "airline"
 zh = ["夏威夷航空"]
 en = ["Hawaiian Airlines"]
 
 [[word]]
 kind = "name"
+cat = "airline"
 zh = ["加航", "加拿大航空"]
 en = ["Air Canada"]
 
 [[word]]
 kind = "name"
+cat = "airline"
 zh = ["西捷"]
 en = ["WestJet"]
 
@@ -104,3 +119,9 @@ en = ["hotel credit"]
 kind = "topic"
 zh = ["餐饮报销"]
 en = ["dining credit"]
+
+# ---------------------------------------------------------------- Associations
+[[imply]]
+cat = "airline"
+with = ["商白", "个白", "白金", "Business Platinum", "Amex Platinum", "Platinum", "ABP", "biz plat", "Aspire", "CSR", "Sapphire Reserve"]
+add = "航空报销"

@@ -453,3 +453,28 @@ def test_prepush_enforced_run_check_passes_when_actually_ran(repo):
         return 0
 
     assert P.prepush(work, refline(work), log=io.StringIO(), run=fake_run) == 0
+
+
+# ---------------- parallelism per machine (bl-0ba23bee) ----------------
+
+def test_parallel_args_by_host_cores_and_xdist():
+    # Red if: friday runs serially (the full suite ~8× slower) / no cores left for omlx and dev-harness / server (4 cores) parallel too / -n passed without xdist (pytest errors out)
+    assert P.parallel_args("friday", cpus=18, have_xdist=True) == ["-n", "12"]
+    assert P.parallel_args("friday", cpus=10, have_xdist=True) == ["-n", "4"]
+    assert P.parallel_args("friday", cpus=7, have_xdist=True) == []          # only 1 worker left after reserving cores = serial
+    assert P.parallel_args("friday", cpus=18, have_xdist=False) == []
+    assert P.parallel_args("server", cpus=4, have_xdist=True) == []
+    assert P.parallel_args("mac", cpus=10, have_xdist=True) == ["-n", "8"]   # mac: 10 cores, keep 2
+    assert P.parallel_args("rusty", cpus=10, have_xdist=True) == []
+
+
+def test_prepush_uses_parallel_args_only_when_caller_gave_none(repo, monkeypatch):
+    # Red if: pre-push doesn't use parallel_args (friday stays serial) / the caller's explicit pytest args are overridden by the machine's parallel args
+    _, work, _ = repo
+    seen = []
+    monkeypatch.setattr(P, "parallel_args", lambda *a, **k: ["-n", "12"])
+    assert P.prepush(work, refline(work), log=io.StringIO(), run=lambda args, cwd, env: seen.append(args) or 0) == 0
+    assert seen[-1][-2:] == ["-n", "12"]
+    assert P.prepush(work, refline(work), pytest_args=["-k", "x"], log=io.StringIO(),
+                     run=lambda args, cwd, env: seen.append(args) or 0) == 0
+    assert seen[-1][-2:] == ["-k", "x"] and "-n" not in seen[-1]

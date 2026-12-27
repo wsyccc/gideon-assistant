@@ -1,91 +1,89 @@
 # -*- coding: utf-8 -*-
-"""Regression locks for Gideon's integration with the model_accounts pool v0.6.2 + all cloud reasoning tiers permanently capped at high."""
+"""Regression locks for Gideon's use of the model_accounts pool, and for cloud reasoning tiers permanently capped at high."""
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
 
 import pytest
 
+#: macOS has no /bin/true, only /usr/bin/true: look it up on PATH, never hard-code it
+TRUE = shutil.which("true") or "/usr/bin/true"
+
 from gideon.agents import claude as CL
 from gideon.agents import codex as CX
-from gideon.agents import cooldown as CD
-from gideon.agents import creds as CR
 from gideon.agents import modeltiers as MT
-from gideon.agents import poolhost as PH
+from gideon import hostid as PH
+from gideon.agents import enginepref as EP
+from gideon.agents import poolclient as PC
 from gideon.agents import poolpick as PP
+from gideon.agents import ticketproc as TP
 from gideon.dev import devengine as DE
 from gideon.dev import hooks
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-# ---------------- 1. installed package version & injection of every host slot ----------------
+# ---------------- 2. order per pool call site, cloud capped at high, astra banned ----------------
 
-def test_model_accounts_version_and_all_host_slots_provided():
-    # Red when: the pinned version drifts from 0.6.2, or Gideon's poolhost misses a host.SLOTS slot newly added to the pool
-    import model_accounts
-    from model_accounts import host
-    assert model_accounts.__version__ == "0.6.2"
-    PH.ensure_installed(force=True)
-    assert set(host.SLOTS) <= set(host.provided())
-    assert host.get("project_name")() == "gideon"
-    assert host.get("host_root")().startswith(os.environ["GIDEON_STATE_DIR"])
-
-
-def test_conftest_seals_calibration_and_ledger_envs():
-    # Red when: test fixtures don't remove MODEL_ACCOUNTS_CALIBRATION_DIR / LEDGER_DIR, so estimates apply this machine's real correction factors
-    assert "MODEL_ACCOUNTS_CALIBRATION_DIR" not in os.environ
-    assert "MODEL_ACCOUNTS_LEDGER_DIR" not in os.environ
-
-
-# ---------------- 2. modelorders.json & all-cloud cap at high & no astra ----------------
-
-def test_modelorders_json_all_sites_valid_and_high_capped():
-    # Red when: modelorders.json contains xhigh/max or astra, or the code-writing chain departs from claude-opus-5-5 high -> gemini-4-neon high
-    PH.ensure_installed()
-    from model_accounts import modelorder as MO
-    tbl = MO.load(str(PP.DEFAULT_ORDERS_FILE))
-    assert tbl["version"] == 1 and tbl["sites"]
-    for site_key in tbl["sites"]:
-        cands = MO.parse_chain(tbl["sites"][site_key]["chain"])
+def test_generated_sites_are_valid_and_high_capped(fakepool):
+    # Red if: the seed yields xhigh/max or astra, or the coding chain is not claude-sonnet-5-6 high -> gemini-helium medium
+    tbl = PP.load_table()
+    assert tbl["version"] == 1 and set(tbl["sites"]) == set(PP.SITE_TIERS)
+    for site_key, row in tbl["sites"].items():
+        cands = [PP.parse_entry(t) for t in PC.order_show(tbl, *(site_key.split("#", 1) + [""])[:2])]   # parsing / normalising is the pool's job
         assert PP.ceiling_problem(cands) == "", site_key
         for c in cands:
-            if not c.model.startswith("local:"):
-                assert c.effort not in MT.ABOVE_CLOUD_CEILING, (site_key, c)
-                assert "astra" not in c.model.lower(), (site_key, c)
-    # key call sites validated against the owner's decisions
-    disp = PP.order_for("gideon/dispatch", "code")
-    assert [c.text() for c in disp] == ["claude-opus-5-5 high", "gemini-4-neon high"]
-    runner_def = PP.order_for("gideon/runner", "default")
-    assert runner_def[0].model.startswith("local:") and runner_def[1].text() == "gpt-6-luna high"
-    codex_dev = PP.order_for("gideon/codex-dev")
-    assert [c.text() for c in codex_dev] == ["gpt-6.2-sol high"]
+            assert c.effort not in MT.ABOVE_CLOUD_CEILING, (site_key, c)
+            assert "astra" not in c.model.lower(), (site_key, c)
+    disp = PP.order_for("gideon/dispatch", "code", now=EP.claude_first_until() + 60)
+    assert [c.text() for c in disp] == ["claude-sonnet-5-6 high", "gemini-helium medium"]
+
+
+def test_order_for_reorders_claude_before_gemini_inside_the_engine_prefs_window(fakepool):
+    # Red if: inside the window gemini still comes before claude; after the window the original order does not return by itself (window in config/engine_prefs.toml)
+    end = EP.claude_first_until()
+    table = {"version": 1, "sites": {"t/w": {"chain": ["gpt-6.2-sol high", "gemini-4-neon high", "claude-opus-5-6 high"]}}}
+    before = PP.order_for("t/w", table=table, now=end - 60)
+    after = PP.order_for("t/w", table=table, now=end + 60)
+    assert [c.text() for c in before] == ["gpt-6.2-sol high", "claude-opus-5-6 high", "gemini-4-neon high"]
+    assert [c.text() for c in after] == ["gpt-6.2-sol high", "gemini-4-neon high", "claude-opus-5-6 high"]
+
+
+def test_order_for_caps_effort_forbids_astra_and_asks_the_pool_to_parse(fakepool):
+    # Red if: xhigh/max not lowered to high, astra not blocked, the order not parsed by the pool (guessed locally), or local parsing used when the pool is unreachable
+    table = {"version": 1, "sites": {
+        "t/a": {"chain": ["claude-opus-5-5 xhigh", "gemini-4-neon max"]},
+        "t/b": {"chain": ["gpt-6.2-astra high"]}}}
+    after = EP.claude_first_until() + 60
+    assert [c.text() for c in PP.order_for("t/a", table=table, now=after)] == ["claude-opus-5-5 high", "gemini-4-neon high"]
+    assert any(tool == "order_show" for tool, _ in fakepool.calls)
+    with pytest.raises(PP.OrderError, match="astra"):
+        PP.order_for("t/b", table=table)
+    assert PP.order_for("t/none", table=table) is None                        # undefined = None (the caller asks the owner)
+    fakepool.down = True
+    PP._ORDER_MEMO.clear()
+    with pytest.raises(PC.PoolUnreachable):
+        PP.order_for("t/a", table=table)
 
 
 def test_ceiling_problem_and_capped_enforce_high_and_forbid_astra():
-    # Red when: xhigh/max or astra isn't blocked or capped to high
-    PH.ensure_installed()
-    from model_accounts import modelorder as MO
-    bad_eff = MO.parse_chain("claude-opus-5-5 xhigh -> gemini-4-neon max")
+    # Red if: xhigh/max or astra not blocked or not lowered to high
+    bad_eff = [PP.parse_entry("claude-opus-5-5 xhigh"), PP.parse_entry("gemini-4-neon max")]
     assert "permanently capped at high" in PP.ceiling_problem(bad_eff)
     assert [c.effort for c in PP.capped(bad_eff)] == ["high", "high"]
-    bad_mod = MO.parse_chain("gpt-6.2-astra high")
-    assert "astra" in PP.ceiling_problem(bad_mod)
-    local_ok = MO.parse_chain("local:qwen xhigh -> gpt-6-luna high")
-    assert PP.ceiling_problem(local_ok) == ""
+    assert "astra" in PP.ceiling_problem([PP.parse_entry("gpt-6.2-astra high")])
+    assert PP.ceiling_problem([PP.parse_entry("local:qwen xhigh"), PP.parse_entry("gpt-6-luna high")]) == ""
 
 
-# ---------------- 3. Undefined -> ask the owner -> save and commit the reply -> resume ----------------
+# ---------------- 3. undefined: ask the owner ----------------
 
-def test_undefined_asks_owner_dedupes_then_reply_writes_and_unblocks(tmp_path):
-    # Red when: an undefined order doesn't ask the owner / spams repeatedly / a reply above high or containing astra is accepted / still unresolvable after saving
-    from model_accounts import modelorder as MO, pool
-    orders = tmp_path / "modelorders.json"
-    orders.write_text(json.dumps({"version": 1, "sites": {}}), encoding="utf-8")
+def test_undefined_site_asks_owner_once(tmp_path, fakepool):
+    # Red if: an unregistered call site does not ask the owner / asks repeatedly / borrows another order
     asks = tmp_path / "asks.json"
     pushed = []
 
@@ -93,88 +91,32 @@ def test_undefined_asks_owner_dedupes_then_reply_writes_and_unblocks(tmp_path):
         pushed.append((title, body, cat, request_id))
         return "succeeded"
 
-    res = PP.pick_task("gideon/new-site", "default", orders_file=orders)
-    assert isinstance(res, pool.Undefined)
+    assert PP.order_for("gideon/new-site", "default") is None
     r1 = PP.ask_owner_for_order("gideon/new-site", "default", task_id="t-1", asks_path=asks, push_fn=fake_push)
     r2 = PP.ask_owner_for_order("gideon/new-site", "default", task_id="t-1", asks_path=asks, push_fn=fake_push)
     assert r1["ok"] and not r1["deduped"] and r2["deduped"] and len(pushed) == 1
-    assert "gideon/new-site#default" in pushed[0][1]
-
-    # replies above high or containing astra are always rejected
-    with pytest.raises(MO.OrderError, match="permanently capped at high"):
-        PP.apply_owner_reply("gideon/new-site", "claude-opus-5-5 xhigh", category="default", path=orders, asks_path=asks)
-    with pytest.raises(MO.OrderError, match="astra"):
-        PP.apply_owner_reply("gideon/new-site", "gpt-6.2-astra high", category="default", path=orders, asks_path=asks)
-
-    # a valid reply is saved + the question closes + resume can resolve it
-    got = PP.apply_owner_reply(
-        "gideon/new-site", "claude-opus-5-5 high -> gemini-4-neon high",
-        category="default", by="owner", path=orders, asks_path=asks,
-    )
-    assert got["row"]["chain"] == ["claude-opus-5-5 high", "gemini-4-neon high"]
-    assert json.loads(asks.read_text())["gideon/new-site#default"]["status"] == "answered"
-    cands = PP.order_for("gideon/new-site", "default", path=orders)
-    assert [c.text() for c in cands] == ["claude-opus-5-5 high", "gemini-4-neon high"]
-
-
-# ---------------- 4. Wait results and reserve lines decided by the pool ----------------
-
-def test_pick_for_returns_wait_with_earliest_until_and_honors_pool_reserve(tmp_path):
-    # Red when: claude:claude at 7d >= 90% is still picked by automated tasks, or an all-unavailable chain doesn't return Wait + the earliest reset time
-    from model_accounts import pool
-    now = 1_800_000_000.0
-    toks = {"claude": "sk-" "ant-oat01-BBBBBBBBBBBB", "claude_all": "sk-" "ant-oat01-AAAAAAAAAAAA"}
-
-    # claude at its reserve line (92%), claude_all with headroom (40%) -> the pool must pick claude_all
-    def probe_one_reserved(name, tok):
-        if name == "claude":
-            return {"usable": True, "reply_probe": True, "session_pct": 10.0, "week_pct": 92.0,
-                    "week_models": {}, "resets": {"7d": now + 3600}, "reason": "ok"}
-        return {"usable": True, "reply_probe": True, "session_pct": 10.0, "week_pct": 40.0,
-                "week_models": {}, "resets": {"7d": now + 7200}, "reason": "ok"}
-
-    t = PP.pick_task(
-        "gideon/claude", "review", task_id="r1", now=now,
-        claude={"token_source": toks, "config_dir": lambda a: str(tmp_path / a),
-                "order": ["claude", "claude_all"], "no_keys": True, "probe_fn": probe_one_reserved},
-    )
-    assert isinstance(t, pool.Ticket) and t.choice.name == "claude_all"
-    PP.finish_ticket(t, {"outcome": "ok"}, now=now + 10,
-                     claude={"token_source": toks, "config_dir": lambda a: str(tmp_path / a),
-                             "probe_fn": probe_one_reserved},
-                     usage={"input": 1000, "output": 200})
-
-    # both accounts unavailable (claude at reserve 92%, reset +3600; claude_all 100%, reset +1800) -> returns Wait with until = the earliest reset
-    def probe_all_blocked(name, tok):
-        if name == "claude":
-            return {"usable": True, "reply_probe": True, "session_pct": 10.0, "week_pct": 92.0,
-                    "week_models": {}, "resets": {"7d": now + 3600}, "reason": "ok"}
-        return {"usable": False, "reply_probe": True, "session_pct": 100.0, "week_pct": 100.0,
-                "week_models": {}, "resets": {"5h": now + 1800, "7d": now + 7200}, "reset_at": now + 1800,
-                "reason": "limit reached"}
-
-    w = PP.pick_task(
-        "gideon/claude", "review", task_id="r2", now=now,
-        claude={"token_source": toks, "config_dir": lambda a: str(tmp_path / a),
-                "order": ["claude", "claude_all"], "no_keys": True, "probe_fn": probe_all_blocked},
-    )
-    assert isinstance(w, pool.Wait) and w.until == now + 1800 and w.reasons
+    assert "gideon/new-site#default" in pushed[0][1] and "SITE_TIERS" in pushed[0][1]
+    later = lambda: time.time() + PP.ASK_AGAIN_S + 1                    # old record expired: missing again after a rollback must be asked again
+    r3 = PP.ask_owner_for_order("gideon/new-site", "default", asks_path=asks, push_fn=fake_push, now=later)
+    assert not r3["deduped"] and len(pushed) == 2 and pushed[0][3] != pushed[1][3]
 
 
 # ---------------- 5. devengine reads reserved / null_reason from the pool board ----------------
 
 def test_devengine_reads_board_reserved_and_never_treats_null_as_zero():
-    # Red when: devengine compares against 90 itself ignoring the pool's reserved, or treats used_pct=None as 0
+    # Red if: devengine compares with 90 itself and ignores the pool's reserved, or treats used_pct=None as 0
     board_reserved = {
         "generated_at": 1_800_000_000.0,
         "accounts": {
-            "claude:claude": {"windows": {"7d": {"used_pct": 85.0, "reserved": True, "reserve_note": "at reserve line"}}},
+            "claude:claude": {"windows": {"7d": {"used_pct": 85.0, "reserved": True, "reserve_note": "at the reserve line"}}},
             "claude:claude_all": {"windows": {"7d": {"used_pct": 100.0, "reserved": False}}},
         },
     }
+    st = DE.weekly_status(board_reserved, ["claude", "claude_all"], 1_800_000_000.0)
+    assert st["claude"]["reserved"] is True and st["claude_all"]["exhausted"] is True
     ch = DE.choose("auto", ops=False, usage=board_reserved, accounts=["claude", "claude_all"],
                    claude_has_account=True, codex_ready=lambda: (True, ""), now=1_800_000_000.0)
-    assert ch.engine == DE.CODEX and ch.facts["claude_reserved"]["claude"] is True
+    assert ch.facts["claude_reserved"]["claude"] is True             # only logged as a fact, no longer part of the decision
 
     board_null = {
         "generated_at": 1_800_000_000.0,
@@ -185,54 +127,130 @@ def test_devengine_reads_board_reserved_and_never_treats_null_as_zero():
     }
     pcts = DE.weekly_pct(board_null, ["claude", "claude_all"], 1_800_000_000.0)
     assert pcts == {"claude": None, "claude_all": None}
-    ch2 = DE.choose("auto", ops=False, usage=board_null, accounts=["claude", "claude_all"],
-                    claude_has_account=True, codex_ready=lambda: (True, ""), now=1_800_000_000.0)
-    assert ch2.engine == DE.CLAUDE and ch2.facts["claude_null_reason"]["claude"] == "probe failed"
+    st2 = DE.weekly_status(board_null, ["claude", "claude_all"], 1_800_000_000.0)
+    assert st2["claude"]["null_reason"] == "probe failed" and st2["claude"]["exhausted"] is False
 
 
 # ---------------- 6. calib-gate read gate (non-zero folds to 2) ----------------
 
-def test_calib_gate_blocks_uncalibrated_and_folds_errors_to_2(tmp_path):
-    # Red when: an estimate-submitting command passes without reading the summary / exceptions don't fold to rc=2 / ordinary commands are blocked / settings.json doesn't wire calib-gate
+def _est_payload(tmp_path, cmd="bin/gideon-dev pool pick --site gideon/dispatch --size M"):
+    return json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "transcript_path": str(tmp_path / "t.jsonl")})
+
+
+def _shim(tmp_path):
+    d = tmp_path / "shim" / "model_accounts"
+    d.mkdir(parents=True)
+    (d / "calibgate.py").write_text("", encoding="utf-8")
+    return str(tmp_path / "shim")
+
+
+def test_calib_gate_hands_estimate_to_pool_hook_and_folds_nonzero_to_2(tmp_path, monkeypatch):
+    # Red if: an estimate command does not start the pool shim / non-zero not folded to rc=2 / an ordinary command blocked / a timeout or a shim that cannot start lets it through
     import io
-    # ordinary Bash commands pass on the hot path
-    assert PP.calib_gate_run(json.dumps({"tool_name": "Bash", "tool_input": {"command": "git status"}})) == 0
-    # hits estimate submission but no calibration dir configured -> rc=2
+    monkeypatch.setenv(PC.URL_ENV, "http://pool.test/mcp")
+    monkeypatch.setenv(PC.KEY_FILE_ENV, str(tmp_path / "k"))
+    shim = _shim(tmp_path)
+    env = {PP.SHIM_SRC_ENV: shim}
+    calls = []
+
+    def fake(rc, stderr=""):
+        def run(argv, **kw):
+            calls.append((argv, kw))
+            return subprocess.CompletedProcess(argv, rc, "", stderr)
+        return run
+
+    # ordinary Bash command: hot path, allowed without a subprocess
+    assert PP.calib_gate_run(json.dumps({"tool_name": "Bash", "tool_input": {"command": "git status"}}), env=env,
+                             runner=fake(2)) == 0 and not calls
+    # estimate: the shim gets address / key file / machine name / every pattern, the raw hook input on stdin, PYTHONPATH pointing at the shim
+    payload = _est_payload(tmp_path)
+    assert PP.calib_gate_run(payload, env=env, runner=fake(0)) == 0
+    argv, kw = calls[-1]
+    assert argv[1] == "-c" and "calibgate" in argv[2] and "sys.exit(G.hook" in argv[2]
+    assert argv[argv.index("--mcp-url") + 1] == "http://pool.test/mcp"
+    assert argv[argv.index("--key-file") + 1] == str(tmp_path / "k")
+    assert argv[argv.index("--machine") + 1] == PH.machine_name()
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--match"] == list(PP.CALIB_MATCH_PATTERNS)
+    assert kw["input"] == payload and kw["env"]["PYTHONPATH"] == shim
+    # blocked by the pool (rc 2) / shim crashed (other non-zero) -> always 2, reason passed on to stderr
+    for rc in (1, 2, 3, 78):
+        err = io.StringIO()
+        assert PP.calib_gate_run(payload, env=env, err_stream=err, runner=fake(rc, "Read /x.md first")) == 2
+        assert "Read /x.md first" in err.getvalue()
+
+    def slow(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 1)
     err = io.StringIO()
-    est_payload = json.dumps({
-        "tool_name": "Bash",
-        "tool_input": {"command": "bin/gideon-dev pool pick --site gideon/dispatch --size M"},
-        "transcript_path": str(tmp_path / "t.jsonl"),
-    })
-    assert PP.calib_gate_run(est_payload, env={}, err_stream=err) == 2 and "calib-gate" in err.getvalue()
-    # bad JSON containing the keyword -> rc=2
-    assert PP.calib_gate_run("{not-json pool pick", env={}, err_stream=io.StringIO()) == 2
-    # the calibration dir has a valid summary, unread -> 2; fully read (timestamp >= mtime) -> 0
-    cdir = tmp_path / "calib"
-    cdir.mkdir()
-    md = cdir / "calibration-2026-12-07.md"
-    md.write_text("# calibration summary\n", encoding="utf-8")
-    now = time.time()
-    (cdir / "calibration.json").write_text(json.dumps({
-        "generated_at": now, "md": md.name, "factors": {}, "rates": {},
-    }), encoding="utf-8")
-    tr = tmp_path / "transcript.jsonl"
-    tr.write_text("", encoding="utf-8")
-    p_un = json.dumps({"tool_name": "Bash",
-                       "tool_input": {"command": "bin/gideon-dev pool pick --site gideon/dispatch --size M"},
-                       "transcript_path": str(tr)})
-    assert PP.calib_gate_run(p_un, env={PH.CALIB_DIR_ENV: str(cdir)}, err_stream=io.StringIO()) == 2
-    ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 5))
-    tr.write_text("\n".join([
-        json.dumps({"type": "assistant", "timestamp": ts_iso,
-                    "message": {"content": [{"type": "tool_use", "id": "tu1", "name": "Read",
-                                             "input": {"file_path": str(md)}}]}}),
-        json.dumps({"type": "user", "timestamp": ts_iso,
-                    "message": {"content": [{"type": "tool_result", "tool_use_id": "tu1",
-                                             "is_error": False, "content": "# calibration summary"}]}}),
-    ]) + "\n", encoding="utf-8")
-    assert PP.calib_gate_run(p_un, env={PH.CALIB_DIR_ENV: str(cdir)}, err_stream=io.StringIO()) == 0
-    # check the settings.json wiring
+    assert PP.calib_gate_run(payload, env=env, err_stream=err, runner=slow) == 2 and "did not finish" in err.getvalue()
+
+    def oserr(argv, **kw):
+        raise OSError("exec failed")
+    assert PP.calib_gate_run(payload, env=env, err_stream=io.StringIO(), runner=oserr) == 2
+    # pool address not found -> block
+    monkeypatch.delenv(PC.URL_ENV)
+    monkeypatch.setattr(PC, "_registry_mcp_cell", lambda: {})
+    err = io.StringIO()
+    assert PP.calib_gate_run(payload, env=env, err_stream=err, runner=fake(0)) == 2 and "check raised" in err.getvalue()
+
+
+def test_calib_gate_blocks_when_shim_missing(tmp_path, monkeypatch):
+    # Red if: a missing pool shim lets it through (fail-open), or default candidates are used although the env is set
+    import io
+    err = io.StringIO()
+    called = []
+    assert PP.calib_gate_run(_est_payload(tmp_path), env={PP.SHIM_SRC_ENV: str(tmp_path / "nope")}, err_stream=err,
+                             runner=lambda *a, **k: called.append(1)) == 2
+    assert "pool hook shim not found" in err.getvalue() and not called
+    monkeypatch.setattr(PP, "SHIM_SRC_CANDIDATES", (str(tmp_path / "a"), str(tmp_path / "b")))
+    assert PP.shim_src({}) == ""
+    (tmp_path / "b" / "model_accounts").mkdir(parents=True)
+    (tmp_path / "b" / "model_accounts" / "calibgate.py").write_text("", encoding="utf-8")
+    assert PP.shim_src({}) == str(tmp_path / "b")
+    assert PP.shim_src({PP.SHIM_SRC_ENV: str(tmp_path / "a")}) == ""
+
+
+def test_calib_gate_bad_json_with_keyword_still_goes_to_pool(tmp_path, monkeypatch):
+    # Red if: malformed JSON containing the keyword is allowed or judged locally (only the pool shim judges; it returns non-zero when it cannot read stdin)
+    import io
+    monkeypatch.setenv(PC.URL_ENV, "http://pool.test/mcp")
+    got = []
+
+    def run(argv, **kw):
+        got.append(kw["input"])
+        return subprocess.CompletedProcess(argv, 2, "", "[calib-gate] hook stdin is not JSON: cannot tell, blocking")
+    err = io.StringIO()
+    assert PP.calib_gate_run("{not-json pool pick", env={PP.SHIM_SRC_ENV: _shim(tmp_path)}, err_stream=err, runner=run) == 2
+    assert got == ["{not-json pool pick"] and "blocking" in err.getvalue()
+
+
+def test_poolpick_does_not_import_model_accounts():
+    # Red if: poolpick.py imports model_accounts again, so a pool upgrade breaks the read gate (LEGACY_IMPORTERS may only shrink)
+    import ast
+    assert "src/gideon/agents/poolpick.py" not in PC.LEGACY_IMPORTERS
+    tree = ast.parse((ROOT / "src" / "gideon" / "agents" / "poolpick.py").read_text(encoding="utf-8"))
+    mods = [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
+    mods += [n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
+    assert not [m for m in mods if m.split(".")[0] == "model_accounts"]
+
+
+def test_hook_calib_gate_passes_the_stdin_payload_to_the_gate(tmp_path, monkeypatch):
+    # Red if: hooks._main reads stdin first and the gate reads it again as an empty string -> the gate allows every command (it used to return rc 0 always)
+    import io
+    seen = []
+
+    def fake(raw, **kw):
+        seen.append(raw)
+        return 2
+    monkeypatch.setattr(PP, "calib_gate_run", fake)
+    monkeypatch.setattr(hooks.C, "REPO_ROOT", tmp_path)
+    payload = _est_payload(tmp_path)
+    monkeypatch.setattr("sys.stdin", io.StringIO(payload))
+    assert hooks.main("calib-gate") == 2
+    assert seen == [payload]
+
+
+def test_calib_gate_wiring_in_settings():
+    # check the wiring in settings.json
     settings = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
     pre = settings["hooks"]["PreToolUse"]
     cmds = [h["command"] for g in pre for h in g["hooks"]]
@@ -242,18 +260,62 @@ def test_calib_gate_blocks_uncalibrated_and_folds_errors_to_2(tmp_path):
     assert "calib-gate" in hooks.EVENTS
 
 
-# ---------------- 7. legacy code cleanup lock ----------------
+# ---------------- 7. locks on removed code ----------------
 
 def test_deleted_codexauto_relay_and_legacy_defaults_absent():
-    # Red when: DEFAULT_ACCOUNTS, the codex half of cooldown.py or the removed codexauto interactive relay creep back
+    # Red if: DEFAULT_ACCOUNTS, cooldown.py (removed entirely) or the removed codexauto interactive relay comes back
     assert not hasattr(CL, "DEFAULT_ACCOUNTS")
     assert not hasattr(CX, "DEFAULT_ACCOUNTS")
-    cd_file = Path(os.environ["GIDEON_STATE_DIR"]) / "cd-old.json"
-    cd_file.parent.mkdir(parents=True, exist_ok=True)
-    cd_file.write_text(json.dumps({"codex:codex": {"until": 9e12}, "agy:rusty": {"until": 9e12}}), encoding="utf-8")
-    c = CD.Cooldowns(cd_file, now=lambda: 100.0)
-    assert "codex:codex" not in c.all() and "agy:rusty" in c.all()
     for p in list((ROOT / "src").rglob("*.py")) + list((ROOT / "services").rglob("*.py")):
         txt = p.read_text(encoding="utf-8")
         for dead in ("codexauto_supervisor", "execute_prompt", "python -m model_accounts.codexauto"):
             assert dead not in txt, (p, dead)
+
+
+# ---------------- 8. is the ticket process alive / the child holds the lock ----------------
+
+def test_process_alive_guards_pid_reuse_reboot_zombie_comm_parens_and_cross_host(monkeypatch):
+    # Red if: relying on os.kill(pid, 0) alone misses pid reuse / reboot / zombies, a comm with parentheses is parsed wrongly, or another machine's ticket is killed
+    me = PH.machine_name()
+    cur_boot = TP.boot_id() or "boot-a"
+    cur_ticks = TP._proc_stat_fields(os.getpid())[1] if Path("/proc").is_dir() else 12345
+
+    # the current live process -> True
+    alive_rec = {"pid": os.getpid(), "host": me, "boot_id": cur_boot, "start_ticks": cur_ticks, "uid": os.getuid()}
+    assert TP.process_alive(alive_rec, local_host=me, local_boot=cur_boot) is True
+
+    # same pid but other start_ticks (pid reused by the OS) -> False (must release)
+    if Path("/proc").is_dir():
+        reused = {**alive_rec, "start_ticks": cur_ticks + 999}
+        assert TP.process_alive(reused, local_host=me, local_boot=cur_boot) is False
+
+    # same pid and start_ticks but other boot_id (machine rebooted) -> False (must release)
+    rebooted = {**alive_rec, "boot_id": "other-boot-id"}
+    assert TP.process_alive(rebooted, local_host=me, local_boot="current-boot-id") is False
+
+    # other host / no host / invalid pid -> None (cannot tell, never kill)
+    assert TP.process_alive({**alive_rec, "host": "other-host"}, local_host=me, local_boot=cur_boot) is None
+    assert TP.process_alive({**alive_rec, "host": ""}, local_host=me, local_boot=cur_boot) is None
+    assert TP.process_alive({**alive_rec, "pid": True}, local_host=me, local_boot=cur_boot) is None
+    assert TP.process_alive({**alive_rec, "pid": 0}, local_host=me, local_boot=cur_boot) is None
+
+    # comm in /proc/<pid>/stat with a space and a closing parenthesis + zombie state Z
+    stat_z = "42 (foo ) bar) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 98765 0"
+    assert TP._parse_proc_stat(stat_z) == ("Z", 98765)
+    monkeypatch.setattr(TP, "_proc_stat_fields", lambda pid: ("Z", 98765))
+    assert TP.process_alive({"pid": 42, "host": me, "boot_id": cur_boot, "start_ticks": 98765},
+                            local_host=me, local_boot=cur_boot, has_proc=True) is False
+
+
+def test_run_with_ticket_child_holds_the_worker_lock_until_it_exits(tmp_path):
+    # Red if: the ticket process was killed while the child still runs, yet the worker record says it is not running (ticket reclaimed too early), or it says started although it never was
+    path = str(tmp_path / "isolated.json")
+    worker = TP.worker_path("tk-1", path)
+    assert TP.worker_state(worker) == (False, False)                       # never started
+    with TP.run_with_ticket("tk-1", subprocess.Popen, ["/bin/cat"], stdin=subprocess.PIPE, path=path) as child:
+        assert TP.worker_state(worker) == (True, True)                     # the child inherited the lock and still runs
+        assert TP.worker_state(worker, remove=True) == (True, True) and worker.exists()   # lock not available: record kept
+        child.stdin.close()
+        assert child.wait(timeout=5) == 0
+    assert TP.worker_state(worker, remove=True) == (True, False) and not worker.exists()   # can be cleared only after it exits
+    assert TP.run_with_ticket("tk-1", subprocess.run, [TRUE], path=path).returncode == 0

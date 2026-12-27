@@ -19,11 +19,14 @@ import time
 import threading
 import tomllib
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from ..timeutil import home_tz
 from . import tokshape
 from . import tools as T
+from .confirm import task_id_for
 from .state import PW_FILE, RateLimiter, State, check_password, write_private
 
 CONFIG = Path(__file__).resolve().parents[3] / "config" / "mcp_gateway.toml"
@@ -33,6 +36,8 @@ WELLKNOWN_AS = ("/.well-known/oauth-authorization-server", "/.well-known/oauth-a
 WELLKNOWN_PR = ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp")
 CLI = "bin/gideon-mcp"            # command prefix the owner copies from alerts (⛔ never a nonexistent subcommand)
 IDLE_CLIENT_TTL = 86400           # clients registered 24 h ago that still have no token / code are purged at the next registration (keeps max_clients from filling up)
+CONFIRM_DEDUP_TTL = 30 * 86400  # no second card while a confirmation with the same content and authorization has no result (send cards never expire, so remember long; released once resolved)
+OPEN_STATES = ("waiting_for_confirmation", "running", "unknown")
 RID_WINDOW = 120                  # write-tool request_id dedup window (seconds, from first sight, not renewed): same request inside = retry, reuse rid; outside = new call
 PROBE_HEADER = "x-gideon-probe"   # header for our own probe credential (see State.issue_probe; ⛔ never in audit / logs)
 PROBE_PER_MIN = 120               # per-minute request cap per probe session (per session, no crowding; outside IP rate limits and alerts; the credential exists only on server, this is a backstop)
@@ -57,9 +62,13 @@ def config_problems(cfg: dict, reg=None) -> list[str]:
                 p.append(f"tool {t} in profile.{name} is not defined")
                 continue
             cap = T.TOOLS[t]["cap"]
-            if any(cap.startswith(f) for f in T.FORBIDDEN_CAPS):
-                p.append(f"tool {t} in profile.{name} → capability {cap} is in the spending / vehicle-control / deletion / internal class and may not be allow-listed")
-            if reg is not None and reg.capability(cap) is None:
+            c = reg.capability(cap) if reg is not None else None
+            why = T.blocked(t, getattr(c, "kind", None))
+            if why:
+                p.append(f"tool {t} in profile.{name}: {why}")
+            if T.TOOLS[t].get("owner_only") and name != T.OWNER_PROFILE:
+                p.append(f"tool {t} in profile.{name} may only be given to the owner profile ({T.OWNER_PROFILE})")
+            if reg is not None and c is None:
                 p.append(f"capability {cap} referenced by tool {t} is not registered in capabilities.toml")
     return p
 
@@ -359,6 +368,7 @@ class Gateway:
         self.origins = set(s.get("allowed_origins", [])) | {f"{u.scheme}://{u.netloc}"}   # browsers send their own Origin on the authorize page's form POST
         self.L, self.ttl = cfg["limits"], cfg["ttl"]
         self._rids, self._rid_lock = {}, threading.Lock()   # canonical request → (rid, last time)
+        self._confirm_lock, self._confirming = threading.Lock(), set()   # content keys with a card being sent (never two concurrently for the same thing)
         self._busy, self._busy_lock = 0, threading.Lock()   # in-flight request count (for the exit drain)
         self._tl = threading.local()   # this request's probe marker (reset on each entry to _handle; the http shell handles one request per thread)
 
@@ -688,12 +698,26 @@ class Gateway:
             return self._call(rec, mid, params, ip, ok, err)
         return err(-32601, "method not found")
 
+    def _listed(self, prof: str) -> list[str]:
+        return list(self.cfg["profile"].get(prof, {}).get("tools", []))
+
+    def _enabled(self, cap_id: str) -> bool:
+        cap = self.reg.capability(cap_id)
+        return cap is not None and cap.enabled
+
     def _visible(self, prof: str) -> list[str]:
         out = []
-        for n in self.cfg["profile"].get(prof, {}).get("tools", []):
-            cap = self.reg.capability(T.TOOLS[n]["cap"]) if n in T.TOOLS else None
-            if cap is not None and cap.enabled and not any(cap.id.startswith(f) for f in T.FORBIDDEN_CAPS):
-                out.append(n)
+        for n in self._listed(prof):
+            t = T.TOOLS.get(n)
+            if t is None or T.blocked(n, getattr(self.reg.capability(t["cap"]), "kind", None)):
+                continue
+            if t.get("owner_only") and prof != T.OWNER_PROFILE:
+                continue
+            if not self._enabled(t["cap"]):
+                continue
+            if t.get("tier") == T.CONFIRM and not (self._enabled(T.CONFIRM_CAP) and self._enabled(T.STATUS_CAP)):
+                continue                       # can't send a confirm card / query the result = the whole critical-write class is off
+            out.append(n)
         return out
 
     def _rid(self, prof: str, canon: str) -> str:
@@ -712,27 +736,88 @@ class Gateway:
             return rid
 
     def _call(self, rec: dict, mid, params: dict, ip: str, ok, err) -> Resp:
+        # identity is only this token's profile (rec); other body fields (claimed identity / whether it is an automated task) are never read
         name, prof, cid = params.get("name"), rec["profile"], rec["client"]
         if not isinstance(name, str) or name not in self._visible(prof):
             self._audit(ev="tool_not_allowed", client=cid, profile=prof, tool=str(name)[:60], ip=ip)
             self.alert(f"wl-{cid}", "有个应用想做它没被允许的事,已拒", "它要调用的功能不在它那一档的允许范围里,没有执行。",
                        "偶尔一次不用你做;反复出现可以删掉这个应用的授权。", f"客户端 {cid}(档 {prof})调 {_NAME_BAD.sub('?', str(name))[:40]}")
+            if isinstance(name, str) and name in T.TOOLS and name not in self._listed(prof):   # another profile's tool: 403
+                return _json(403, {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "forbidden for this profile"}})
             return err(-32602, "unknown tool")
         args, bad = T.validate(name, params.get("arguments", {}))
         if args is None:
             self._audit(ev="tool_bad_args", client=cid, profile=prof, tool=name, why=bad)
             return err(-32602, bad)
         t = T.TOOLS[name]
-        rid = self._rid(prof, json.dumps([name, args, mid, cid, rec["family"]], sort_keys=True, ensure_ascii=False)) if t["write"] else None
-        out = self.execute(t["cap"], args, prof, rid)
+        rid = None
+        if t.get("tier") == T.CONFIRM:   # redelivery is stopped by open-task dedup; rid is new every time, never reused (an old receipt would replay as "card just sent")
+            rid = f"mcp-{prof}-{secrets.token_hex(12)}"
+        elif t["write"]:
+            rid = self._rid(prof, json.dumps([name, args, mid, cid, rec["family"]], sort_keys=True, ensure_ascii=False))
+        text = lambda body, is_error=False: ok({"content": [{"type": "text", "text": body}], "isError": is_error})
+        if t.get("tier") == T.CONFIRM:
+            return self._ask_confirm(rec, name, args, rid, ip, text)
+        out = self.execute(t["cap"], T.cap_params(name, args), prof, rid)
         st = out.get("status")
-        self._audit(ev="tool_call", client=cid, profile=prof, tool=name, status=st, request_id=rid, ip=ip,
-                      args={k: (v if not isinstance(v, str) else f"<str {len(v)}>") for k, v in args.items()})
+        self._audit_call(rec, name, args, st, rid, ip)
         if st == "succeeded":
-            body = T.filter_result(name, out.get("result"))
-            return ok({"content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False)}], "isError": False})
+            return text(T.fit(T.filter_result(name, out.get("result"))))
         msg = {"unknown": "executed but not confirmed; do not retry", "needs_clarification": "invalid parameters"}.get(st, f"not done ({st})")
-        return ok({"content": [{"type": "text", "text": msg}], "isError": True})
+        return text(msg, True)
+
+    def _audit_call(self, rec: dict, name: str, args: dict, status, rid, ip: str) -> None:
+        self._audit(ev="tool_call", client=rec["client"], profile=rec["profile"], tool=name, status=status, request_id=rid, ip=ip,
+                    args={k: (v if not isinstance(v, str) else f"<str {len(v)}>") for k, v in args.items()})
+
+    def _ask_confirm(self, rec: dict, name: str, args: dict, rid: str, ip: str, text) -> Resp:
+        """Critical write: ⛔ not executed, the executor only sends a confirm card; returns a task id. Same thing still pending (or unknown) -> the original task id."""
+        day = ""
+        if args.get("date") in ("today", "tomorrow"):   # relative date: after midnight it is a different thing
+            day = datetime.fromtimestamp(self.now(), home_tz()).date().isoformat()
+        key = hashlib.sha256(json.dumps([name, args, rec["client"], rec["family"], day], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        busy = text(json.dumps({"status": "already_requested",
+                                "message": "a card for the same request is being sent; check later with task_result; do not call again."}, ensure_ascii=False), True)
+        with self._confirm_lock:   # ⛔ no remote calls while holding the lock (one slow request would block other connections)
+            if key in self._confirming:
+                return busy
+            self._confirming.add(key)
+        try:
+            prior = self.st.confirm_get(key)
+            if prior:
+                got = self.execute(T.STATUS_CAP, {"task_id": prior}, rec["profile"], None)
+                state = (got.get("result") or {}).get("status")
+                if state in OPEN_STATES or got.get("status") != "succeeded" and "no such task id" not in str(got.get("message")):
+                    return text(json.dumps({"status": "already_requested", "task_id": prior,
+                                            "message": "this was already requested and has no result yet; no new card sent. Check with task_result."}, ensure_ascii=False))
+            return self._send_confirm(rec, name, args, rid, ip, text, key)
+        finally:
+            with self._confirm_lock:
+                self._confirming.discard(key)
+
+    def _send_confirm(self, rec: dict, name: str, args: dict, rid: str, ip: str, text, key: str) -> Resp:
+        slot = self.lim.reserve("confirm-cards", int(self.L.get("confirm_per_hour", 12)), 3600)
+        if slot is None:
+            self._audit(ev="rate_limited", scope="confirm", client=rec["client"], ip=ip)
+            self.alert("rate-confirm", "确认卡发得太多,已暂停受理", "一小时内要你确认的事超过上限,之后的都被拒了、没有执行。",
+                       "不是你在让它做这些,就点下面的按钮关掉入口。", f"`{CLI} kill`")
+            return text("too many confirmation requests; nothing was done", True)
+        task = task_id_for(rid)
+        self.st.confirm_set(key, task, CONFIRM_DEDUP_TTL)   # record before sending: if the process dies mid-send, redelivery doesn't send another
+        out = self.execute(T.CONFIRM_CAP, {"tool": name, "args": json.dumps(args, ensure_ascii=False), "client": rec["client"],
+                                           "family": rec["family"]}, rec["profile"], rid)
+        st = out.get("status")
+        self._audit_call(rec, name, args, st, rid, ip)
+        if st == "succeeded":
+            return text(json.dumps({"status": "confirm_card_sent", "task_id": task,
+                                    "message": "confirm card sent: it runs only when the owner presses 「确认执行」. Nothing has changed yet; check the result with task_result, do not call again."},
+                                   ensure_ascii=False))
+        if st in ("unknown", "running"):
+            return text(json.dumps({"status": "unknown", "task_id": task,
+                                    "message": "the confirm card may or may not have been sent; do not retry, check with task_result."}, ensure_ascii=False), True)
+        self.lim.undo("confirm-cards", slot)
+        self.st.confirm_drop(key)
+        return text(f"not sent, nothing was done: {str(out.get('message') or st)[:300]}", True)
 
 
 # ———— http shell ————

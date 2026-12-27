@@ -99,6 +99,8 @@ def publish_deps(real: bool):
     from ..core.store import Store as ReceiptStore
     from ..connectors.muse import _send as send_idle_card   # Elsa DM to the owner (idle category), same as muse.owner_confirm
     from . import publish as P
+    from . import publishheal as H
+    from . import publishrepair as PR
 
     def chat(text: str, rid: str, **photos):
         out = Executor(CFG.load(), ReceiptStore()).execute("muse.chat", {"text": text, **photos}, principal_kind="cli",
@@ -118,9 +120,19 @@ def publish_deps(real: bool):
     def ctx(rid: str):
         return SimpleNamespace(run=run_cmd, request_id=rid, actor="alex", now=lambda: datetime.now(timezone.utc))
 
+    def update_card(mid: str, card: dict):      # replace the old manual-publish card entirely (only the bot that sent it can edit it)
+        from .. import notifycat, notifyfeishu as NF
+        table = notifycat.load()
+        NF.default_fs_for(table.bots[table.categories["idle"].bot]).update_card(mid, card)
+
+    def receipt(rid: str):                      # read the old receipt after an interrupted photo send: status in the local executor receipt, none -> None
+        rec = ReceiptStore().get(rid)
+        return rec.status if rec is not None else None
+
     return P.Deps(chat=chat, peek=lambda sent, rid: MC.peek(sent, ctx(rid)),
                   push_photos=lambda it: P.push_photos(it, ctx(f"idle-photos-{it['id']}")), send_card=send_idle_card,
-                  busy=MC.phone_busy, archive=MC.archive_peek, send_photos=send_photos, approve=approve)
+                  busy=MC.phone_busy, archive=MC.archive_peek, send_photos=send_photos, approve=approve, receipt=receipt,
+                  agent=H.live_agent, file_fix=PR.file_fix, fix_status=PR.fix_status, update_card=update_card)
 
 
 def sell_tick(store: Store, real: bool, *, ctx=None) -> dict:

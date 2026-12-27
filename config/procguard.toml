@@ -1,0 +1,62 @@
+# Registry of the shared process cleanup (read by src/gideon/dev/procguard.py / procjudge.py / pm2swap.py; doc: docs/design/procguard.md).
+# Decided by Alex: Gideon takes over the shared parts, the company's (acme) are neither taken over nor monitored; ⛔ never touch company services in pm2.
+
+[mode]
+# Report only at first: during observe it just records "what it would handle" (events.jsonl / daily report) and sends no signal.
+# Acting requires all of: ① enforce = true; ② today ≥ enforce_after; ③ observed ≥ observe_days days (from first_observe in state.json);
+# ④ dev-harness has stopped its copy (devharnesscut judges it dormant, or dev_harness_stopped = true below, set after the main session confirms the stop) — ⛔ never both acting at once.
+# enforce is the master switch: false returns to report-only at once.
+enforce = true
+enforce_after = "2026-12-24"
+observe_days = 2
+dev_harness_stopped = true   # flipped 12-27: dev-harness stopped it item by item (NAS gideon-handover lists pm2-dupes / agent-reaper / leak-reaper-orphans, the installs on all four contain 039121d54)
+
+[reap]
+agent_min_age_s = 10800        # a detached claude / codex counts only after running 3 hours (the standard of dev-harness's hourly reaper)
+cpu_sample_min_s = 1800         # an agent must also be idle: compare accumulated CPU (ps time=) of the same process ≥ 30 min apart; first sighting is only recorded
+cpu_idle_max_s = 30            # idle if less than 30 CPU seconds were used between the samples; ≥ means still working (may be a resident run by a service manager)
+cpu_recheck_max_s = 2          # recheck before acting: ≥ 2 more CPU seconds since the verdict = working again, leave it this tick
+test_min_age_s = 600           # test leftovers: the pid in its private dir is confirmed dead, then 10 more minutes (margin between ps and teardown)
+scratch_pm2_min_age_s = 3600   # God Daemon in a throwaway PM2_HOME: orphan + 1 hour old
+dupe_min_age_s = 120           # pm2 duplicates: gap between pm2 spawn and registration, and between the ps and jlist snapshots
+term_wait_s = 10               # wait after SIGTERM before looking again; SIGKILL only if still there (by pid only, ⛔ never by name / process group)
+max_per_tick = 10              # max handled per tick (stop-loss if the rules are all wrong); beyond that only report
+# Company processes (skipped silently: not killed, not reported, not counted as undecidable): cwd / command line / script path contains these
+# The last four are temp trees dev-harness makes: dispatch worktrees (Gideon's are worktrees/<item id>, no clash), pre-push temp trees (Gideon's is .gideon-prepush-clean-), RAM-disk TMPDIR
+company_markers = ["dev_harness", "Work/acme", "code/pods", "code/backend", ".claude/dev_harness", "claude_skill", "design-context-gen",
+                   "Work/Auto/wt-", ".prepush-tree-", ".prepush-kguard-", "devharness-scratch"]
+# Throwaway directories (a test / temp PM2_HOME counts as throwaway only under these)
+scratch_markers = ["gideon-run-", "pytest-of-", "/tmp/", "/var/folders/", "/private/var/folders/", "/private/tmp/"]
+# Services in pm2 that are Gideon's: duplicates are handled only when pm_exec_path is under these; others (company services / tunnels) ⛔ untouched, silent
+owned_roots = ["~/Personal/Gideon", "~/services", "/Volumes/Models/gideon"]
+
+[pm2swap]
+# After a Node change the pm2 daemon still runs the old node: swap automatically on these hosts (save first, time-limited, read back one by one, restore on failure).
+# Method: systemd-user = `systemctl --user restart <unit>` (unit points at the ~/.local/bin symlink, restart only, unit unchanged); pm2-update = `pm2 update` with the target node.
+# window = hour window [start, end) in local time, swap only inside it (friday reloads local models, so early morning); default = any time.
+swap_timeout_s = 240           # hard timeout of the swap step
+verify_s = 120                 # max wait for readback (every service back online)
+settle_s = 15                  # once all online, look again after this (same pid, no restart = stable)
+lock_wait_s = 60               # max wait for the pm2 change lock (not obtained = no swap this tick)
+retry_after_s = 21600          # retry delay after a failed old→new swap
+max_fails = 2                  # consecutive failures of the same old→new before automatic retries stop (wait for a person)
+keep_archives = 5
+
+[pm2swap.host.server]
+method = "systemd-user"
+unit = "pm2-alex.service"
+
+[pm2swap.host.rusty]
+method = "pm2-update"
+
+[pm2swap.host.friday]
+method = "pm2-update"
+window = [3, 6]
+
+[pm2swap.host.mac]
+method = "pm2-update"
+
+[fleet]
+# The server's scheduled job also runs one local tick on these hosts over ssh (hosts without their own job; rusty has only pm2 and the clone). Unreachable = that tick did not run, reported as is.
+remote = ["rusty"]
+repo = "~/Personal/Gideon"

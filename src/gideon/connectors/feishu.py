@@ -16,9 +16,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from urllib.parse import unquote
+
+from ..core import turnlock
 
 APP_ID = "cli_example02"
 ELSA_OPEN_ID = "ou_example03"     # Elsa bot's own open_id (read back via GET /bot/v3/info; not secret). Fallback for group @-mention detection
@@ -40,6 +45,10 @@ LARK_DEFINITE_CODES = frozenset({230001, 230002, 230006, 230013, 230017, 230018,
 class FeishuError(RuntimeError):
     """Never carries token / secret. api=True means the API definitely rejected it (code != 0, nothing sent), so a downgraded resend is safe; network errors are outcome-unknown, never downgraded."""
     api = False
+
+
+class _RecoveryCancelled(FeishuError):
+    api = True  # no resend request has gone out yet; the ledger can drop this claim.
 
 
 def real_http(method: str, url: str, headers: dict, body: dict | None, timeout: float = 20) -> dict:
@@ -173,6 +182,7 @@ class Feishu:
         in place with the same uuid `retries` times (Lark dedups by uuid); definite rejection or an expired window
         raises. lark_long exceptions become FeishuError (api=False = outcome unknown)."""
         from .. import lark_long
+        turnlock.check()          # a turn abandoned on timeout: ⛔ send continuation parts either
         err: FeishuError | None = None
         for attempt in range(retries + 1):
             try:
@@ -225,11 +235,32 @@ class Feishu:
             mids.append(r.get("message_id", ""))
         return {"parts": [first_mid, *mids], "readback": self.parts_readback(first_mid, mids)}
 
-    def _raw_or_error(self, mid: str):
+    def _raw_or_error(self, mid: str, *, raw_card: bool = False):
         try:
-            return self.get_message_raw(mid) if mid else None
+            if mid:
+                return self.get_message_raw(mid, raw_card=True) if raw_card else self.get_message_raw(mid)
         except (FeishuError, OSError, ValueError) as e:
             return f"error:{type(e).__name__}"
+
+    def content_readback(self, mids: list, text: str, *, body_only: bool = False) -> list:
+        """`text` was sent as the messages mids: read back each rendered message and check the body is there. -> per part ok /
+        missing-content / unverified (unreadable, recalled, part count mismatch). Read-only, never raises."""
+        from .. import lark_long
+
+        parts = [text] if len(mids) == 1 else lark_long.label(lark_long.split(text))     # one message (long card): check the whole text
+        if len(parts) != len(mids):
+            return ["unverified"] * len(mids)
+        out = []
+        for mid, part in zip(mids, parts, strict=True):
+            raw = self._raw_or_error(mid, raw_card=True) if mid else None
+            if not isinstance(raw, dict) or raw.get("deleted") or raw.get("message_id") != mid:
+                out.append("unverified")
+                continue
+            gone = missing_lines(part, visible_text(raw, body_only=body_only)) + missing_links(part, raw)
+            if gone:
+                print(f"feishu: readback missing body text {mid}: {len(gone)} place(s)", file=sys.stderr)
+            out.append("missing-content" if gone else "ok")
+        return out
 
     def parts_readback(self, first_mid: str, mids: list) -> list:
         """Read back each part by id (first part first): -> ok / missing / deleted / not-in-thread (continuation not in
@@ -299,8 +330,79 @@ class Feishu:
                         "uuid": uuid_for("post:" + key)})
         return {"message_id": d.get("message_id", ""), "thread_id": d.get("thread_id", "")}
 
-    def reply_text(self, message_id: str, text: str, *, key: str, in_thread: bool = True) -> dict:
-        return self._rendered(f"/im/v1/messages/{message_id}/reply", {"reply_in_thread": in_thread}, text, key, "reply")
+    def reply_text(self, message_id: str, text: str, *, key: str, in_thread: bool = True,
+                   cancelled: Callable[[], bool] | None = None) -> dict:
+        path = f"/im/v1/messages/{message_id}/reply"
+        base = {"reply_in_thread": in_thread}
+        result = self._rendered(path, base, text, key, "reply")
+        if self.style == "system" and (result.get("parts") or result["msg_type"] == "interactive"):
+            self._check_system_reply(result, path, base, text, cancelled)
+        return result
+
+    def _check_system_reply(self, result: dict, path: str, base: dict, text: str,
+                            cancelled: Callable[[], bool] | None) -> None:
+        from .. import lark_long, lark_render
+
+        first = result["message_id"]
+        mids = result.get("parts") or [first]
+        parts = lark_long.label(lark_long.split(text))
+        statuses = result.get("readback")
+        body_mids = list(mids)
+        for idx, (mid, part) in enumerate(zip(mids, parts, strict=True)):
+            paragraphs = lark_render.system_card_paragraphs(part)
+            if not paragraphs or lark_render.classify(part) != "card":
+                continue
+            if statuses is None:
+                statuses = ["ok"] * len(mids)
+            if statuses[idx] != "ok":
+                continue
+            if not mid:
+                statuses[idx] = "missing"
+                continue
+            raw = self._raw_or_error(mid, raw_card=True)
+            if not isinstance(raw, dict) or raw.get("deleted") or raw.get("message_id") != mid:
+                statuses[idx] = "unverified"
+                continue
+            if raw.get("msg_type") in ("post", "text"):   # the card was rejected on send and already downgraded
+                continue
+            body = _plain_card_body(raw) if raw.get("msg_type") == "interactive" else None
+            if body is None:
+                statuses[idx] = "unverified"
+            elif _readback_text(body) != _readback_text("\n".join(paragraphs)):
+                target = path if idx == 0 else f"/im/v1/messages/{first}/reply"
+                reply = base if idx == 0 else {"reply_in_thread": True}
+                recovered_mid, statuses[idx] = self._recover_card_text(target, reply, raw, lark_render.strip_md(part), cancelled)
+                if recovered_mid and statuses[idx] == "ok":
+                    body_mids[idx] = recovered_mid
+        if statuses is not None:
+            result["readback"] = statuses
+        if body_mids != mids:
+            result["body_message_ids"] = body_mids
+
+    def _recover_card_text(self, path: str, base: dict, card: dict, text: str,
+                           cancelled: Callable[[], bool] | None) -> tuple[str, str]:
+        key = f"card-text-recovery:{self.app_id}:{card['message_id']}"
+        content = json.dumps({"text": text}, ensure_ascii=False)
+
+        def send() -> dict:
+            self._sleep(PART_GAP_S)
+            if cancelled and cancelled():
+                raise _RecoveryCancelled("original reply was voided")
+            return self._call("POST", path, {**base, "msg_type": "text", "content": content, "uuid": uuid_for(key)})
+
+        try:
+            sent = self._run_part(self._ledger(key, [text]), 0, send)
+        except _RecoveryCancelled:
+            return "", "superseded"
+        except (FeishuError, OSError, ValueError):
+            return "", "text-recovery-unverified"
+        mid = sent["message_id"]
+        raw = self._raw_or_error(mid)
+        if (isinstance(raw, dict) and raw.get("message_id") == mid and not raw.get("deleted")
+                and raw.get("msg_type") == "text" and _message_content(raw).get("text") == text
+                and _same_reply_topic(card, raw, path.rsplit("/", 2)[-2], base["reply_in_thread"])):
+            return mid, "ok"
+        return mid, "text-recovery-unverified"
 
     def send_card(self, open_id: str, card: dict, *, key: str, id_type: str = "open_id") -> dict:
         """Send a card (DM / group, category cards). API rejection raises FeishuError(api=True); the caller falls back to text / post."""
@@ -376,6 +478,22 @@ class Feishu:
                               f"&sort_type=ByCreateTimeDesc&page_size={n}")
         return [parse_message(m) for m in reversed(d.get("items") or [])]
 
+    def thread_items(self, thread_id: str, limit: int = 40) -> list[dict]:
+        """The latest limit **raw** message items of a thread (ascending by time; used by mail sending to take images / files from the thread)."""
+        url = (f"/im/v1/messages?container_id_type=thread&container_id={thread_id}"
+               f"&sort_type=ByCreateTimeDesc&page_size={min(limit, 50)}")
+        out: list[dict] = []
+        token = ""
+        for _ in range(10):                            # page through everything: ⛔ silently missing attachments sent earlier
+            d = self._call("GET", url + (f"&page_token={token}" if token else ""))
+            out += d.get("items") or []
+            token = str(d.get("page_token") or "")
+            if not d.get("has_more"):
+                return list(reversed(out))
+            if not token:                              # says there is a next page but gives no token: ⛔ treat as complete
+                break
+        raise FeishuError("thread too long, cannot fetch all attachments")
+
     def list_chats(self) -> list[str]:
         """chat_ids of groups the bot is in (DMs not included; DM chat_ids are derived from handled messages)."""
         d = self._call("GET", "/im/v1/chats?page_size=50")
@@ -387,9 +505,12 @@ class Feishu:
                               f"&start_time={start}&sort_type=ByCreateTimeDesc&page_size={min(limit, 50)}")
         return d.get("items") or []
 
-    def get_message_raw(self, message_id: str) -> dict | None:
+    def get_message_raw(self, message_id: str, *, raw_card: bool = False, user_id_type: str = "") -> dict | None:
         """Raw API message item (chat_type / thread_id / body), used to replay leftover messages at startup."""
-        items = self._call("GET", f"/im/v1/messages/{message_id}").get("items") or []
+        args = [a for a in ("card_msg_content_type=raw_card_content" if raw_card else "",
+                            f"user_id_type={user_id_type}" if user_id_type else "") if a]
+        query = "?" + "&".join(args) if args else ""
+        items = self._call("GET", f"/im/v1/messages/{message_id}{query}").get("items") or []
         return items[0] if items else None
 
     def chat_mode(self, chat_id: str) -> str:
@@ -407,7 +528,150 @@ _MENTION = re.compile(r"@_user_\d+\s*")
 
 
 _TEXT_TAGS = (None, "markdown", "md", "text", "plain_text", "lark_md", "a", "div")
+_POST_TAGS = ("text", "a", "md", "code_block")   # e-mails / URLs read back as `a` elements: ⛔ taking only text (drops them entirely)
 _CONTAINER_KEYS = ("elements", "columns", "fields", "rows", "body", "header", "title", "text", "content")
+
+
+def _json_object(value) -> dict:
+    try:
+        obj = json.loads(value) if isinstance(value, str) else value
+    except ValueError:
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def _message_content(message: dict) -> dict:
+    return _json_object(_json_object(message.get("body")).get("content"))
+
+
+def _readback_text(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _same_reply_topic(card: dict, reply: dict, parent: str, in_thread: bool) -> bool:
+    if card.get("chat_id") and reply.get("chat_id") and card["chat_id"] != reply["chat_id"]:
+        return False
+    if in_thread and card.get("thread_id") and reply.get("thread_id"):
+        return card["thread_id"] == reply["thread_id"]
+    return parent in (reply.get("parent_id"), reply.get("root_id"))
+
+
+def _plain_card_body(message: dict) -> str | None:
+    """Extract only the parsed card body. The default preview and unparseable raw readbacks count as unknown."""
+    card = _json_object(_message_content(message).get("json_card"))
+    body = _json_object(card.get("body"))
+    elements = _json_object(body.get("property")).get("elements", body.get("elements"))
+    if card.get("schema") != "2.0" or not isinstance(elements, list):
+        return None
+    for element in elements:
+        node = _json_object(element)
+        tag = _json_object(node.get("property")).get("originTag", node.get("tag"))
+        if tag == "markdown":
+            return None     # old Markdown cards resumed across versions can't be checked for missing text with the new bullets.
+
+    def strings(node):
+        if isinstance(node, list):
+            for child in node:
+                yield from strings(child)
+        elif isinstance(node, dict):
+            for key, child in node.items():
+                if key == "content" and isinstance(child, str):
+                    yield child
+                elif key in ("elements", "property", "text"):
+                    yield from strings(child)
+
+    return "\n".join(strings(elements))
+
+
+# read back the rendered body: `parts_readback` only proves the message exists; missing lines / dropped columns / replaced text still counted as delivered
+_TEXT_KEYS = ("content", "data", "text", "title")          # keys holding visible text in the readback JSON
+#: in table nodes these keys carry structure / style, ⛔ cell text (else column name c1 could stand in for a "1")
+_STYLE_KEYS = ("tag", "id", "name", "data_type", "width", "horizontal_align", "vertical_align", "format", "element_id")
+_MD_MARKS = re.compile(r"[\s*_`~#>•|\\-]+")                 # stripped from both sides: these symbols don't match before and after rendering
+_MD_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
+_LINE_LEAD = re.compile(r"^\s*(?:(?:[-*+•]|\d{1,2}[.、)])\s+|(?:细节|详情)\s*[::]|#{1,6}\s+|>\s?)+")
+
+
+def visible_text(message: dict, *, body_only: bool = False) -> str:
+    """A read-back message (cards need `raw_card=True`) -> its visible text joined. Every string in table nodes is kept (cell formats vary).
+    body_only = skip card title and buttons (when the body is elsewhere in the card, ⛔ let the title stand in for missing lines)."""
+    content = _message_content(message)
+    nodes = [(content, False)]
+    if message.get("msg_type") == "interactive" and "json_card" in content:
+        nodes = [(_json_object(content.get("json_card")), False), (_json_object(content.get("json_attachment")), True)]
+    out: list[str] = []
+
+    def walk(n, cells: bool) -> None:
+        if isinstance(n, list):
+            for x in n:
+                walk(x, cells)
+        elif isinstance(n, dict):
+            if body_only and n.get("tag") in ("button", "action", "actions"):
+                return
+            cells = cells or n.get("tag") == "table"
+            for k, v in sorted(n.items(), key=lambda kv: kv[0] != "header"):     # the API may order keys alphabetically: title first
+                if not isinstance(v, str):
+                    walk(v, cells)
+                elif cells and k not in _STYLE_KEYS:
+                    out.append(f"\x00{v}\x00")
+                elif k in _TEXT_KEYS:
+                    out.append(v)
+    for node, cells in nodes:
+        if body_only and isinstance(node, dict):
+            node = {k: v for k, v in node.items() if k not in ("header", "title")}    # drop only the card's own title
+        walk(node, cells)
+    return "".join(out)
+
+
+def missing_lines(text: str, shown: str) -> list[str]:
+    """Which lines / cells of the sent Markdown body are absent from the read-back visible text (empty = all there). Matched forward in original order,
+    each place counts once: a missing repeat or swapped rows / columns count as missing."""
+    have = _MD_MARKS.sub("", _MD_LINK.sub(r"\1", shown))      # same normalisation on both sides (readback may still be raw Markdown)
+    wants = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        s = line.strip()
+        if s.startswith("```") or ("|" in s and _is_table_sep(s)):
+            continue
+        for cell in s.split("|"):
+            want = _MD_MARKS.sub("", _MD_LINK.sub(r"\1", _LINE_LEAD.sub("", cell.strip())))
+            if want:
+                wants.append((want, cell.strip()))
+    gone, pos = [], 0
+    for want, cell in wants:
+        at = have.find(want, pos)
+        if at < 0:
+            gone.append(cell)
+        else:
+            pos = at + len(want)
+    return gone
+
+
+def missing_links(text: str, message: dict) -> list[str]:
+    """Markdown link targets of the body not found in the read-back message (link replaced / turned into plain text)."""
+    targets = [m.group(2) for m in _MD_LINK.finditer(text)]
+    if not targets:
+        return []
+    got: list[str] = []
+
+    def walk(n) -> None:
+        if isinstance(n, dict):
+            for v in n.values():
+                walk(v)
+        elif isinstance(n, list):
+            for x in n:
+                walk(x)
+        elif isinstance(n, str):
+            got.append(unquote(n))
+    content = _message_content(message)
+    walk(content)
+    for key in ("json_card", "json_attachment"):
+        if key in content:
+            walk(_json_object(content.get(key)))
+    return [t for t in targets if not any(unquote(t) in v for v in got)]
+
+
+def _is_table_sep(line: str) -> bool:
+    return bool(re.fullmatch(r"\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?", line))
 
 
 def card_text(card) -> str:
@@ -440,21 +704,24 @@ def card_text(card) -> str:
 
 
 def parse_message(m: dict) -> dict:
-    """API message item -> {id, from_bot, sender, text, ts} (non-text messages get a placeholder; placeholders are Chinese because the text feeds Chinese conversation context)."""
+    """API message item -> {id, from_bot, sender, text, ts} (non-text messages get a placeholder; placeholders are Chinese because the text feeds Chinese conversation context); ones with images also get images = count."""
     mt = m.get("msg_type", "")
-    try:
-        content = json.loads((m.get("body") or {}).get("content") or "{}")
-    except ValueError:
-        content = {}
+    content = _message_content(m)
     if mt == "text":
         text = _MENTION.sub("", str(content.get("text", ""))).strip()
     elif mt == "post":
-        parts = [e.get("text", "") for row in (content.get("content") or []) for e in row if e.get("tag") == "text"]
-        text = (content.get("title", "") + " " + "".join(parts)).strip()
+        if "content" not in content:        # with a language layer (zh_cn), take the inner one
+            content = next((v for v in content.values() if isinstance(v, dict)), {})
+        rows = ["".join(str(e.get("text", "")) for e in row if e.get("tag") in _POST_TAGS)
+                for row in (content.get("content") or [])]
+        text = "\n".join([content.get("title", ""), *rows]).strip()
     elif mt == "interactive":
         text = card_text(content) or "[interactive消息]"
     else:
         text = f"[{mt or '未知'}消息]"
+    images = 1 if mt == "image" else 0
+    if mt == "post":          # the receive API has top-level content; a language layer (zh_cn) is accepted too
+        images = sum(e.get("tag") == "img" for row in (content.get("content") or []) for e in row)
     s = m.get("sender") or {}
     return {"id": m.get("message_id", ""), "from_bot": s.get("sender_type") == "app",
-            "sender": s.get("id", ""), "text": text, "ts": m.get("create_time", "")}
+            "sender": s.get("id", ""), "text": text, "ts": m.get("create_time", ""), **({"images": images} if images else {})}

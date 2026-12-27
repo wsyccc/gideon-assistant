@@ -15,7 +15,7 @@
 
 [[exception]]
 id = "elsa-dialog-loop"
-file = "src/gideon/gateway/agent.py"
+file = "src/gideon/gateway/handleflow.py"
 kind = "qwen_first"
 reason = "The Elsa dialog loop needs Qwen to pick Gideon tools, run them through the executor and read back (cloud tiers lack these tools); when Qwen is rate limited the bot layer degrades to Codex -> Claude text answers"
 system_fallback = "services/feishu_bot/fallback.py"
@@ -25,6 +25,27 @@ id = "elsa-bot"
 file = "services/feishu_bot/bot.py"
 kind = "qwen_first"
 reason = "Feishu threads (family and system alike) start with the Qwen tool loop; rate limit / unavailable degrades via fallback.cloud_answer (Codex -> Claude)"
+system_fallback = "services/feishu_bot/fallback.py"
+
+[[exception]]
+id = "elsa-bot-turn"
+file = "services/feishu_bot/turn.py"
+kind = "qwen_first"
+reason = "State object of the per-round Feishu routing graph; it only holds llm_factory to pass to nodes and calls no model itself; degrades as elsa-bot"
+system_fallback = "services/feishu_bot/fallback.py"
+
+[[exception]]
+id = "elsa-bot-intake"
+file = "services/feishu_bot/turnintake.py"
+kind = "qwen_first"
+reason = "Front nodes of the Feishu routing graph pass llm_factory unchanged to the read-only family tier (familyread); degrades as elsa-bot"
+system_fallback = "services/feishu_bot/fallback.py"
+
+[[exception]]
+id = "elsa-bot-prompt"
+file = "services/feishu_bot/turnprompt.py"
+kind = "qwen_first"
+reason = "The Feishu routing graph starts local Qwen and runs the tool loop (formerly bot._handle); rate limit / unavailable goes llm_down → fallback (Codex → Claude)"
 system_fallback = "services/feishu_bot/fallback.py"
 
 [[exception]]
@@ -56,3 +77,10 @@ reason = "Alerts the first network-scan pass (normal chain Qwen -> Codex -> Clau
 chain = "codex,claude,qwen"
 approved = "Alex 2026-11-12: 「这种事情如果不清楚可以再找 codex 复查一下」 (if unclear, have Codex re-check it); runner chain Codex -> Claude -> Qwen; 只用在 the triage.py re-review of first-pass uncertain alerts (只用在 = only used in)"
 system_fallback = ""
+
+[[exception]]
+id = "elsa-family-read"
+file = "services/feishu_bot/familyread.py"
+kind = "qwen_first"
+reason = "Conversations of the read-only family tier also need Qwen to run the Gideon tool loop (only the tier's read capabilities); unfinished answers degrade to a cloud proxy run / text-only answer"
+system_fallback = "services/feishu_bot/fallback.py"

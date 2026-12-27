@@ -24,12 +24,14 @@ import functools
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
 import time
 import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import TypedDict
 
 HERE = Path(__file__).parent
 SSH_JSON = Path("~/services/wifi-channel/ssh.json").expanduser()
@@ -53,6 +55,11 @@ def chanspec_channel(spec: str) -> int | None:
     return (int(m.group(1)) or None) if m else None
 
 
+#: chanim_stats columns persisted (storing only obss/idle/glitch could not tell whether the nocat+nopkt half is own traffic or non-802.11 noise);
+#: taken by header name; columns the firmware lacks are None
+CHANIM_COLS = ("tx", "inbss", "obss", "nocat", "nopkt", "glitch", "badplcp", "knoise", "idle")
+
+
 def parse_chanim(text: str) -> dict | None:
     """Take the first data row (current channel) by header name; column order varies by firmware, so never by position."""
     lines = [ln.split() for ln in text.splitlines() if ln.strip()]
@@ -62,12 +69,19 @@ def parse_chanim(text: str) -> dict | None:
                 if len(row) >= len(cols) and re.match(r"^(0x[0-9a-fA-F]+|\d+)", row[0]):
                     d = dict(zip(cols, row))
                     try:
-                        return {"channel": chanspec_channel(d["chanspec"]), "obss": int(d["obss"]),
-                                "glitch": int(d["glitch"]) if "glitch" in d else None,
-                                "idle": int(d["idle"]) if "idle" in d else None}
+                        obss = int(d["obss"])
                     except ValueError:
                         return None
+                    return {"channel": chanspec_channel(d["chanspec"]), **{c: _int(d.get(c)) for c in CHANIM_COLS}, "obss": obss}
     return None
+
+
+def _int(v: str | None) -> int | None:
+    """Convert the added columns one by one: a '-' / decimal in some firmware column → that column None, ⛔ without taking obss / idle and the whole host down."""
+    try:
+        return int(v) if v is not None else None
+    except ValueError:
+        return None
 
 
 def parse_assoc_count(text: str) -> int:
@@ -149,15 +163,85 @@ def pick_channel(scores: dict[int, float], current: int | None, cfg: dict) -> tu
     return None, f"{best} 没有明显更好(现 {cur:g} vs {new:g}),不切"
 
 
-def rate_limit(state: dict, cfg: dict, now: float) -> str:
-    """Empty string = may switch; otherwise the reason."""
+def rate_limit(state: dict, cfg: dict, now: float, *, revert: bool = False) -> str:
+    """Empty string = may switch; otherwise the reason. revert (back to the previous channel after a switch) ignores the minimum gap but still counts toward and obeys the daily cap."""
     last = state.get("last_switch_ts")
-    if last and now - last < cfg["min_gap_h"] * 3600:
+    if not revert and last and now - last < cfg["min_gap_h"] * 3600:
         return f"less than {cfg['min_gap_h']}h since last switch"
     day = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
     if sum(1 for t in state.get("switches", []) if datetime.fromtimestamp(t).strftime("%Y-%m-%d") == day) >= cfg["daily_max"]:
         return f"already switched {cfg['daily_max']} times today (daily cap)"
     return ""
+
+
+# ---------- scan completeness / median scoring / revert after switching (pure functions) ----------
+# A 1→6 switch once happened on empty scanresults: scoring had only the history term ({1:12.24, 6:0, 11:0}) and moved to a worse channel;
+# of 752 scorings 8 were all empty and 52 incomplete; ch11 has an intermittent -19 dBm hidden AP, so single-scan scores jumped between 500k and 40M.
+
+def scan_counts(aps: list[dict], cfg: dict) -> dict[int, int]:
+    """Neighbour AP count within ±4 of each candidate channel (own SSIDs excluded)."""
+    own = {s.lower() for s in cfg["own_ssids"]}
+    nb = [a for a in aps if a["ssid"].lower() not in own]
+    return {c: sum(1 for a in nb if abs(a["channel"] - c) <= 4) for c in cfg["candidates"]}
+
+
+def scan_problem(aps: list[dict], seen: list[dict], cfg: dict) -> str:
+    """Empty string = this scan is usable; otherwise the reason. seen = {channel: AP count} of recent valid scans (keys may be json strings).
+    Unusable when: neighbour AP count < scan_min_aps; or a candidate has no AP at all within ±4 while more than half of recent valid scans did
+    (more than half, not "once": an occasional phone hotspot / hidden AP ⛔ must not mark everything incomplete for 48 h and block switching)."""
+    own = {s.lower() for s in cfg["own_ssids"]}
+    n = sum(1 for a in aps if a["ssid"].lower() not in own)
+    if n < cfg["scan_min_aps"]:
+        return f"{n} neighbour APs < minimum {cfg['scan_min_aps']}"
+    counts = scan_counts(aps, cfg)
+    gone = [c for c in cfg["candidates"] if counts[c] == 0 and 2 * sum(1 for e in seen if int(e["n"].get(str(c), 0)) > 0) > len(seen)]
+    return f"ch{'/'.join(map(str, gone))}: 0 APs within ±4, present in most recent scans (incomplete)" if gone else ""
+
+
+def recent_seen(state: dict, cfg: dict, now: float) -> list[dict]:
+    """Valid scan counts of the last scan_seen_h hours (expired ones drop: if neighbours really switched off, accept the new reality after at most that long)."""
+    lo = now - cfg["scan_seen_h"] * 3600
+    return [e for e in state.get("scan_seen", []) if e.get("ts", 0) >= lo]
+
+
+def median_scores(scans: list[list[dict]], history: list[dict], cfg: dict) -> dict[int, float]:
+    """Median load of each candidate over the valid scans (damps a strong AP seen only once), plus the history obss term.
+    scan_min_valid = scan_rounds = 3: with only 2 the median is either the mean (a one-off strong AP raises half) or min / max
+    (the most incomplete scan decides → underestimate, wrong switch), so one invalid scan means no scoring this round."""
+    return {c: round(statistics.median(scan_load(a, c, cfg["own_ssids"]) for a in scans)
+                     + cfg["history_weight"] * history_obss(history, c), 2) for c in cfg["candidates"]}
+
+
+def scan_blocked(state: dict, cfg: dict, now: float, cur: int | None) -> str:
+    """Rate limit before scanning: cannot switch this round whatever the score (gap / daily cap; the revert limit when a revert is possible) → reason, ⛔ no 3 wasted scans
+    (each wl scan takes the main router off channel while already congested). Empty string = may switch, go scan.
+    Also: less than scan_cooldown_min since the last scan (scanned without switching / invalid scan; ⛔ no 3 scans every 2 minutes under sustained congestion);
+    auto_switch=false and a suggestion already pushed within min_gap_h (scanning would not push again)."""
+    last_scan = state.get("last_scan_ts")
+    if last_scan and now - last_scan < cfg["scan_cooldown_min"] * 60:
+        return f"less than {cfg['scan_cooldown_min']} minutes since last scan"
+    sug = state.get("suggested_ts")
+    if not cfg["auto_switch"] and sug and now - sug < cfg["min_gap_h"] * 3600:
+        return "suggestion already pushed"
+    limited = rate_limit(state, cfg, now)
+    last = state.get("last_auto") or {}
+    maybe_revert = (not last.get("revert") and last.get("to") == cur and last.get("from") in cfg["candidates"]
+                    and now - last.get("ts", 0) <= cfg["revert_window_min"] * 60)
+    return rate_limit(state, cfg, now, revert=True) if limited and maybe_revert else limited
+
+
+def revert_target(state: dict, scores: dict[int, float], cur: int, now: float, cfg: dict) -> tuple[int | None, str]:
+    """Within revert_window_min after the last automatic switch (congested ≥ min_hits again), if the old channel scores better than the new one by min_improve_abs
+    → go back once (a revert is not reverted, avoiding flapping; ties stay: no evidence the old one is better, don't spend the daily cap).
+    Only back to the old channel, no third one: the old one was proven usable; a third is picked by pick_channel as usual after the 6 h gap."""
+    last = state.get("last_auto") or {}
+    orig = last.get("from")
+    if last.get("revert") or last.get("to") != cur or orig not in scores or cur not in scores:
+        return None, ""
+    if now - last.get("ts", 0) > cfg["revert_window_min"] * 60 or scores[cur] - scores[orig] < cfg["min_improve_abs"]:
+        return None, ""
+    mins = int((now - last["ts"]) // 60)
+    return orig, f"{cur}→{orig}:切换 {mins} 分钟后仍拥堵且原信道打分 {scores[orig]:g} 好于 {cur} 的 {scores[cur]:g},回原信道(一次)"
 
 
 # ---------- Remote (injectable ssh) ----------
@@ -423,73 +507,242 @@ def check_nodes(cfg: dict, hosts: list[dict], state: dict, d: Path, now: float, 
     return allp
 
 
-# ---------- Main flow ----------
+# ---------- Main flow: a LangGraph graph (manual: the flowgraph:wifi-channel block of docs/design/wifi-channel.md) ----------
+# One cron run is one graph run, ⛔ no checkpoints: the only cross-round state is pending in state.json (persisted before writing = claim; next round's recover only reads back, ⛔ never rewrites);
+# readback mismatch / unknown outcome only alerts. At most one external write side effect per node: write only writes the router, notify only pushes.
+
+FLOW = "wifi-channel"
+
+
+class WifiState(TypedDict, total=False):
+    st: dict                 # state.json (pending / last_switch_ts / switches / last_auto / scan_seen / suggested_ts / node_alerts)
+    hosts: list              # this round's samples of the three hosts
+    router_ok: bool          # main router was read
+    cur: int                 # main router's current channel
+    hist: list               # metrics of the last history_days days (+ this round on dry-run)
+    hits: int                # congestion count in the window
+    scans: list              # this round's scan_rounds scanresults (one AP list each)
+    valid: list              # scans passing the completeness check
+    bad: list                # reasons for failures
+    scores: dict             # median score per candidate channel
+    target: int | None       # channel to switch to
+    why: str
+    revert: bool             # this time it is a revert after a switch
+    limited: str             # rate-limit reason (empty = may switch)
+    rc: int                  # write ssh rc
+    ok: bool                 # readback shows all three on the target channel
+    snap: list               # readback snapshot
+    note: list               # [title, body, request_id] to push
+    result: dict             # return value of run_once
+
+
+class WifiFlow:
+    """Catch-up readback → collect → node health → congestion → scan → scan check → score → rate limit → suggest / switch (claim → write → readback) → push.
+    Push titles/bodies are user-facing (Chinese by design); out() lines are operator output (English)."""
+
+    def __init__(self, *, cfg: dict, run, push, d: Path, now: float, dry_run: bool, sleep, out):
+        self.cfg, self.run, self.push, self.d, self.now = cfg, run, push, d, now
+        self.dry_run, self.sleep, self.out = dry_run, sleep, out
+
+    # ---- nodes ----
+    def load(self, s: WifiState) -> WifiState:
+        return {"st": load_state(self.d)}
+
+    def recover(self, s: WifiState) -> WifiState:
+        """Last round wrote but never read back (process killed / readback timeout): only read back, ⛔ never rewrite."""
+        st, pend = dict(s["st"]), s["st"]["pending"]
+        ok, snap = readback(self.run, self.cfg, pend["to"], sleep=self.sleep, tries=1)
+        st.pop("pending")
+        router = next((h for h in snap if h["label"] == "router"), {})
+        if router.get("ok") and router.get("channel") == pend["to"] and st.get("last_switch_ts") != pend["ts"]:
+            # Died inside write (write took effect, not yet recorded): if the main router reads back as the target, record it (nodes lagging still counts as switched; the alert still looks at all three),
+            # else the next round is not bound by gap / daily cap and cannot revert either
+            st["last_switch_ts"] = pend["ts"]
+            st["switches"] = [*st.get("switches", []), pend["ts"]]
+            st["last_auto"] = {"ts": pend["ts"], "from": pend["from"], "to": pend["to"], "revert": bool(pend.get("revert"))}
+        save_state(self.d, st)
+        note = ["Wi-Fi 换信道补读回" + ("成功" if ok else "不符"), f"目标 ch{pend['to']}:{fmt_hosts(snap)}", f"wifi-readback-{int(pend['ts'])}"]
+        return {"st": st, "note": note, "result": {"action": "pending_readback", "ok": ok}}
+
+    def collect(self, s: WifiState) -> WifiState:
+        hosts = collect_all(self.run, self.cfg, now=self.now)
+        if self.dry_run:
+            for ln in fmt_node_health(hosts):
+                self.out(ln)
+        else:
+            append_metrics(self.d, self.now, hosts)
+        return {"hosts": hosts}
+
+    def nodes(self, s: WifiState) -> WifiState:
+        st = dict(s["st"])
+        if not self.dry_run:
+            check_nodes(self.cfg, s["hosts"], st, self.d, self.now, self.push)
+        router = _router(s)
+        if not router or not router.get("ok"):
+            self.out("router unreadable, skipping evaluation")
+            return {"st": st, "router_ok": False, "result": {"action": "none", "reason": "router unreadable"}}
+        return {"st": st, "router_ok": True, "cur": router["channel"]}
+
+    def congestion(self, s: WifiState) -> WifiState:
+        cfg, hosts, router = self.cfg, s["hosts"], _router(s)
+        hist = load_metrics(self.d, self.now, cfg["history_days"])
+        if self.dry_run:
+            hist = [*hist, {"ts": self.now, "hosts": hosts}]
+        hits = count_hits(hist, cfg, now=self.now, channel=s["cur"], since=s["st"].get("last_switch_ts", 0))
+        self.out(f"channel {s['cur']} congested in window {hits}/{cfg['min_hits']}  {fmt_hosts(hosts)}  router idle={router.get('idle')} "
+                 f"obss={router.get('obss')} glitch={router.get('glitch')}")
+        blocked = "" if self.dry_run or hits < cfg["min_hits"] else scan_blocked(s["st"], cfg, self.now, s["cur"])
+        if blocked:
+            self.out(f"rate-limited: {blocked}; not scanning this round")
+            return {"hist": hist, "hits": hits, "limited": blocked,
+                    "result": {"action": "skipped", "hits": hits, "limited": blocked}}
+        return {"hist": hist, "hits": hits, "limited": "", "result": {"action": "none", "hits": hits}}
+
+    def scan(self, s: WifiState) -> WifiState:
+        return {"scans": [do_scan(self.run, self.cfg, sleep=self.sleep) for _ in range(self.cfg["scan_rounds"])]}
+
+    def scan_check(self, s: WifiState) -> WifiState:
+        """Check each scan (earlier valid scans of this round also count as recent); valid ones go into scan_seen. Fewer than scan_min_valid → no scoring this round."""
+        cfg, st = self.cfg, dict(s["st"])
+        seen = recent_seen(st, cfg, self.now)
+        valid, bad = [], []
+        for aps in s["scans"]:
+            why = scan_problem(aps, seen, cfg)
+            if why:
+                bad.append(why)
+                continue
+            valid.append(aps)
+            seen = [*seen, {"ts": self.now, "n": {str(c): k for c, k in scan_counts(aps, cfg).items()}}]
+        st["scan_seen"] = seen[-cfg["scan_seen_keep"]:]
+        st["last_scan_ts"] = self.now                        # scan cooldown (scan_blocked)
+        if not self.dry_run:
+            save_state(self.d, st)
+        if len(valid) < cfg["scan_min_valid"]:
+            self.out(f"invalid scans {len(bad)}/{len(s['scans'])}: {'; '.join(bad)}; no scoring, no switch this round")
+            return {"valid": valid, "bad": bad, "result": {"action": "skipped", "why": "scan_invalid", "bad": bad}}
+        return {"st": st, "valid": valid, "bad": bad}
+
+    def score(self, s: WifiState) -> WifiState:
+        scores = median_scores(s["valid"], s["hist"], self.cfg)
+        target, why = revert_target(s["st"], scores, s["cur"], self.now, self.cfg)
+        revert = target is not None
+        if not revert:
+            target, why = pick_channel(scores, s["cur"], self.cfg)
+        return {"scores": scores, "target": target, "why": why, "revert": revert}
+
+    def limit(self, s: WifiState) -> WifiState:
+        cfg = self.cfg
+        limited = rate_limit(s["st"], cfg, self.now, revert=bool(s.get("revert")))
+        would = bool(s["target"] and not limited and s["hits"] >= cfg["min_hits"])
+        extra = f" (valid scans {len(s['valid'])}/{len(s['scans'])})" if s.get("bad") else ""
+        self.out(f"scores {s['scores']}{extra}; {s['why']}; {'rate-limited: ' + limited if limited else 'not rate-limited'}; "
+                 f"{'would' if would else 'would not'} switch (auto_switch={cfg['auto_switch']})")
+        return {"limited": limited,
+                "result": {"action": "skipped", "scores": s["scores"], "why": s["why"], "limited": limited}}
+
+    def suggest(self, s: WifiState) -> WifiState:
+        """auto_switch=false: only push "suggest switching to X"; one already pushed within min_gap_h stops before the scan (scan_blocked), no spam."""
+        st = dict(s["st"])
+        st["suggested_ts"] = self.now
+        save_state(self.d, st)
+        note = ["Wi-Fi 2.4G 拥堵:建议换信道", f"{s['why']}。{fmt_hosts(s['hosts'])};auto_switch 未开,没动路由器。",
+                f"wifi-suggest-{int(self.now // 3600)}"]
+        return {"st": st, "note": note, "result": {"action": "suggest", "to": s["target"]}}
+
+    def claim(self, s: WifiState) -> WifiState:
+        """Persist pending before writing: after a crash post-write the next round only reads back."""
+        st = {**s["st"], "pending": {"ts": self.now, "from": s["cur"], "to": s["target"], "revert": bool(s.get("revert"))}}
+        save_state(self.d, st)
+        return {"st": st}
+
+    def write(self, s: WifiState) -> WifiState:
+        """The only node that writes the router; rc≠0 is not retried either (restart_wireless drops ssh; rc does not mean it did not take effect)."""
+        rc = apply_channel(self.run, self.cfg, s["target"])
+        st = dict(s["st"])
+        st["last_switch_ts"] = self.now
+        st["switches"] = [*st.get("switches", []), self.now]
+        st["last_auto"] = {"ts": self.now, "from": s["cur"], "to": s["target"], "revert": bool(s.get("revert"))}
+        save_state(self.d, st)
+        return {"st": st, "rc": rc}
+
+    def verify(self, s: WifiState) -> WifiState:
+        ok, snap = readback(self.run, self.cfg, s["target"], sleep=self.sleep)
+        st = dict(s["st"])
+        st.pop("pending", None)
+        save_state(self.d, st)
+        append_metrics(self.d, self.now + 1, snap)
+        note = ["Wi-Fi 2.4G 已换信道" if ok else "⚠ Wi-Fi 换信道读回不符(不重试)",
+                f"{s['why']}。写入 ssh rc={s['rc']};读回:{fmt_hosts(snap)}", f"wifi-switch-{int(self.now)}"]
+        return {"st": st, "ok": ok, "snap": snap, "note": note,
+                "result": {"action": "switched" if ok else "mismatch", "to": s["target"], "snap": snap}}
+
+    def notify(self, s: WifiState) -> WifiState:
+        self.push(*s["note"])
+        return {}
+
+    # ---- routing (named conditional edges, pure functions) ----
+    def after_load(self, s: WifiState) -> str:
+        return "pending" if s["st"].get("pending") and not self.dry_run else "fresh"
+
+    @staticmethod
+    def after_nodes(s: WifiState) -> str:
+        return "router_ok" if s["router_ok"] else "unreadable"
+
+    def after_congestion(self, s: WifiState) -> str:
+        if self.dry_run:
+            return "congested"
+        if s["hits"] < self.cfg["min_hits"]:
+            return "calm"
+        return "limited" if s["limited"] else "congested"
+
+    def after_check(self, s: WifiState) -> str:
+        return "valid" if len(s["valid"]) >= self.cfg["scan_min_valid"] else "invalid"
+
+    def after_limit(self, s: WifiState) -> str:
+        if self.dry_run or s["target"] is None or s["limited"]:
+            return "hold"
+        return "switch" if self.cfg["auto_switch"] else "suggest"
+
+    def build(self):
+        FG = _fg()
+        nodes = {"load": self.load, "recover": self.recover, "collect": self.collect, "nodes": self.nodes,
+                 "congestion": self.congestion, "scan": self.scan, "scan_check": self.scan_check, "score": self.score,
+                 "limit": self.limit, "suggest": self.suggest, "claim": self.claim, "write": self.write,
+                 "verify": self.verify, "notify": self.notify}
+        return FG.build(WifiState, nodes, entry="load", name=FLOW,
+                        edges=[("recover", "notify"), ("collect", "nodes"), ("scan", "scan_check"), ("score", "limit"),
+                               ("suggest", "notify"), ("claim", "write"), ("write", "verify"), ("verify", "notify"),
+                               ("notify", FG.END)],
+                        branches={
+                            "load": (self.after_load, {"pending": "recover", "fresh": "collect"}),
+                            "nodes": (self.after_nodes, {"router_ok": "congestion", "unreadable": FG.END}),
+                            "congestion": (self.after_congestion, {"congested": "scan", "calm": FG.END, "limited": FG.END}),
+                            "scan_check": (self.after_check, {"valid": "score", "invalid": FG.END}),
+                            "limit": (self.after_limit, {"hold": FG.END, "suggest": "suggest", "switch": "claim"}),
+                        })
+
+
+def _router(s: WifiState) -> dict | None:
+    return next((h for h in s.get("hosts") or [] if h["label"] == "router"), None)
+
+
+def _fg():
+    """Import the adapter layer on demand (hosts.py loads this module by path for pure functions only; ⛔ don't make it pay the langgraph import)."""
+    src = str(HERE.parent.parent / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from gideon.adapters import flowgraph
+    return flowgraph
+
+
+def build_flow(**kw):
+    return WifiFlow(**kw).build()
+
 
 def run_once(*, cfg: dict, run, push, d: Path, now: float, dry_run: bool = False, sleep=time.sleep, out=print) -> dict:
-    """Returns {action: none|suggest|switched|mismatch|skipped|pending_readback, ...}.
-    push() titles/bodies are user-facing (Chinese by design); out() lines are operator output (English)."""
-    state = load_state(d)
-    # Previous run wrote but never read back (process killed / readback timeout): only read back, ⛔ never rewrite
-    pend = state.get("pending")
-    if pend and not dry_run:
-        ok, snap = readback(run, cfg, pend["to"], sleep=sleep, tries=1)
-        state.pop("pending")
-        save_state(d, state)
-        push("Wi-Fi 换信道补读回" + ("成功" if ok else "不符"), f"目标 ch{pend['to']}:{fmt_hosts(snap)}", f"wifi-readback-{int(pend['ts'])}")
-        return {"action": "pending_readback", "ok": ok}
-
-    hosts = collect_all(run, cfg, now=now)
-    if dry_run:
-        for ln in fmt_node_health(hosts):
-            out(ln)
-    if not dry_run:
-        append_metrics(d, now, hosts)
-        check_nodes(cfg, hosts, state, d, now, push)
-    router = next((h for h in hosts if h["label"] == "router"), None)
-    if not router or not router.get("ok"):
-        out("router unreadable, skipping evaluation")
-        return {"action": "none", "reason": "router unreadable"}
-    cur = router["channel"]
-    hist = load_metrics(d, now, cfg["history_days"])
-    if dry_run:
-        hist = [*hist, {"ts": now, "hosts": hosts}]
-    hits = count_hits(hist, cfg, now=now, channel=cur, since=state.get("last_switch_ts", 0))
-    out(f"channel {cur} congested in window {hits}/{cfg['min_hits']}  {fmt_hosts(hosts)}  router idle={router.get('idle')} obss={router.get('obss')} glitch={router.get('glitch')}")
-    if hits < cfg["min_hits"] and not dry_run:
-        return {"action": "none", "hits": hits}
-
-    aps = do_scan(run, cfg, sleep=sleep)
-    scores = score_channels(aps, hist, cfg)
-    target, why = pick_channel(scores, cur, cfg)
-    limited = rate_limit(state, cfg, now)
-    would = bool(target and not limited and hits >= cfg["min_hits"])
-    out(f"scores {scores}; {why}; {'rate-limited: ' + limited if limited else 'not rate-limited'}; "
-        f"{'would' if would else 'would not'} switch (auto_switch={cfg['auto_switch']})")
-    if dry_run or target is None or limited:
-        return {"action": "skipped", "scores": scores, "why": why, "limited": limited}
-
-    if not cfg["auto_switch"]:
-        last = state.get("suggested_ts")
-        if last and now - last < cfg["min_gap_h"] * 3600:
-            return {"action": "skipped", "why": "suggestion already pushed"}
-        state["suggested_ts"] = now
-        save_state(d, state)
-        push("Wi-Fi 2.4G 拥堵:建议换信道", f"{why}。{fmt_hosts(hosts)};auto_switch 未开,没动路由器。", f"wifi-suggest-{int(now // 3600)}")
-        return {"action": "suggest", "to": target}
-
-    state["pending"] = {"ts": now, "from": cur, "to": target}
-    save_state(d, state)                                  # persist before writing: a crash after the write only triggers a readback
-    rc = apply_channel(run, cfg, target)
-    state["last_switch_ts"] = now
-    state.setdefault("switches", []).append(now)
-    save_state(d, state)
-    ok, snap = readback(run, cfg, target, sleep=sleep)
-    state.pop("pending", None)
-    save_state(d, state)
-    append_metrics(d, now + 1, snap)
-    body = f"{why}。写入 ssh rc={rc};读回:{fmt_hosts(snap)}"
-    push("Wi-Fi 2.4G 已换信道" if ok else "⚠ Wi-Fi 换信道读回不符(不重试)", body, f"wifi-switch-{int(now)}")
-    return {"action": "switched" if ok else "mismatch", "to": target, "snap": snap}
+    """Returns {action: none|suggest|switched|mismatch|skipped|pending_readback, ...} (skipped includes why=scan_invalid)."""
+    app = build_flow(cfg=cfg, run=run, push=push, d=d, now=now, dry_run=dry_run, sleep=sleep, out=out)
+    return app.invoke({})["result"]
 
 
 def main(argv=None) -> int:
@@ -502,7 +755,7 @@ def main(argv=None) -> int:
     except (OSError, ValueError, KeyError) as e:
         print(f"cannot read ssh config ({SSH_JSON}): {e}", file=sys.stderr)
         return 2
-    sys.path.insert(0, str(HERE.parent.parent / "src"))
+    _fg()                                                   # puts the repo's src on sys.path
     from gideon.dev.svchealth import executor_push
     res = run_once(cfg=cfg, run=run, push=functools.partial(executor_push, category="wifi.channel"), d=state_dir(), now=time.time(), dry_run=a.dry_run)
     print(json.dumps(res, ensure_ascii=False, default=str)[:400])

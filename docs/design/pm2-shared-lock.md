@@ -9,6 +9,10 @@ every action that mutates the pm2 process table takes the same lock on both side
 - Scope: start / restart / startOrReload / delete / save / resurrect / kill / update run under the lock; jlist / ls / describe don't.
 
 ## Gideon side
+- Swapping the pm2 daemon (following a Node upgrade to the new node) is under this lock too: `pm2swap.run_swap` (graph
+  `pm2-swap`, docs in `procguard.md`) uses `mutate_lock(wait_s=lock_wait_s)`; not acquired = no swap this tick (`busy`), lock
+  file unopenable = nothing done; an observe-only tick (nothing to swap) ⛔ takes no lock. Gideon acts only after dev-harness is
+  dormant (`devharnesscut`); while it is awake Gideon only records "would swap".
 - Only one mutation point: `deploy._restart_pm2` (delete / start / save; autosync code swaps, `deploy restart-idle`, dispatch self-heal deploy and `deploy apply` all use it); the whole batch runs under the lock.
 - `pm2 jlist` is read before deleting. Same-named processes must all be in the registered `namespace` (default `default`) and run the same script; then same-named instances are deleted with an escaped, anchored regex, or started directly if none exist. Unreadable process table or a same-name conflict → stop and report. If delete reports failure, start continues only after readback confirms every target is gone. So service IDs shaped like `all`, numbers, namespaces or config files are always treated literally.
 - After start, namespace, the instance count reported by PM2, and online status + new PID of every instance are verified before saving the process table and writing the version stamp. A code swap leaves a pending-swap marker before restarting and clears it on success, so a process left offline is checked again next round.

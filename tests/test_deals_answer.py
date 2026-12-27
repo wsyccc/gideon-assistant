@@ -149,7 +149,7 @@ class Agent:
         n = int(re.search(r"〔(\d+)〕美卡论坛 · " + re.escape(T1_TITLE), prompt).group(1))
         ns = int(re.search(r"〔(\d+)〕知识星球美卡101 · CSR stubhub", prompt).group(1))
         d = self.make(n, ns)
-        return (d if check(d) is None else None), "假模型"
+        return (d if check(d) is None else None), "fake model"
 
 
 # ---------------------------------------------------------------- source table
@@ -306,7 +306,7 @@ def test_bad_or_failing_model_degrades_honestly(tmp_path):
     # Fails if: on invalid model output / exceptions the DM poses as summarised ("most workable now" / DP sections) / doesn't
     # say not summarised / job hangs without a DM / record says summarised
     for agent, why in ((Agent(lambda n, s: {**good(n, s), "refs": [42]}), "整理没过核对"),
-                       (Agent(exc=RuntimeError("runner 炸了")), "整理出错了")):
+                       (Agent(exc=RuntimeError("runner blew up")), "整理出错了")):
         st, job = _job(tmp_path / why)
         push = Push()
         assert _run(st, job, Net(dict(NET_PAGES)), push, agent=agent) == 0
@@ -341,9 +341,11 @@ class Runner:
         if isinstance(f, list):
             f = f[min(sum(c == chain for _t, c in self.calls) - 1, len(f) - 1)]
         if f == "invalid":  # the runner judges the output isn't JSON with all keys
-            return AgentResult(ok=False, attempts=[Attempt(name, "invalid_output", "缺键")])
+            return AgentResult(ok=False, attempts=[Attempt(name, "invalid_output", "missing keys")])
+        if f in ("failed", "unavailable"):       # this tier is dead (a codex SIGILL records failed; not deployed / broken binary records unavailable)
+            return AgentResult(ok=False, attempts=[Attempt(name, f, "fake dead")])
         if f is None:
-            return AgentResult(ok=False, attempts=[Attempt(name, "rate_limited", "假的限流")])
+            return AgentResult(ok=False, attempts=[Attempt(name, "rate_limited", "fake rate limit")])
         n = int(re.search(r"〔(\d+)〕美卡论坛 · " + re.escape(T1_TITLE), task.prompt).group(1))
         ns = int(re.search(r"〔(\d+)〕知识星球美卡101 · CSR stubhub", task.prompt).group(1))
         return AgentResult(ok=True, backend=name, data=f(n, ns), attempts=[Attempt(name, "ok")])
@@ -357,36 +359,47 @@ def _agent(rn, left_s):
     return J.make_agent(NOW + timedelta(seconds=left_s), run_agent_fn=rn, clock=lambda: NOW, log=lambda m: None)
 
 
-def test_runner_codex_then_claude_each_tier_checked(tmp_path):
-    # Fails if (analysis goes Codex -> Claude): Qwen is in the chain / codex isn't first / both tiers handed to the runner at
-    # once
-    # (the runner only checks JSON keys, so a Codex summary with invented sources would be accepted and Claude never tried) /
-    # not using the strong-model tier (review) / tools enabled for the model /
-    # Codex using the full deadline leaves Claude no time / a successful summary doesn't reach the DM / after rejection it
-    # switches tiers without revising (or revises forever)
-    # / no per-call cap (the runner gives every account the full timeout when rotating) / unlimited Claude account rotation
-    left = J.MODEL_LATER_S + J.MODEL_ATTEMPT_MAX_S - 30  # Codex tier has less than the cap left, Claude tier more
+def test_runner_full_fallback_chain_each_tier_checked(tmp_path):
+    # Fails if (until MONTH_END: local Qwen with thinking -> Codex high -> Claude opus high -> agy gemini high; agy goes first again after):
+    # the chain lacks Qwen / agy or the order is wrong / tiers handed to the runner at once (it only checks JSON keys, so a summary with invented sources is accepted) /
+    # Qwen without thinking / cloud tiers not on the strong-model tier (review) / tools enabled / an earlier tier using the full deadline leaves later ones no time /
+    # a dead tier (SIGILL / limit) retried in the same tier / switching tiers without revising (or revising forever) / no per-call cap /
+    # unlimited Claude account rotation / a successful summary not reaching the DM
+    left = 3 * J.MODEL_LATER_S + J.MODEL_ATTEMPT_MAX_S - 30          # Qwen tier has less than the cap left, later tiers more
     st, job = _job(tmp_path)
-    rn, push = Runner(codex=_bad, claude=good), Push()
+    rn, push = Runner(qwen=_bad, codex="unavailable", claude=_bad, agy=good), Push()
     assert _run(st, job, Net(dict(NET_PAGES)), push, agent=_agent(rn, left)) == 0
-    assert [c for _t, c in rn.calls] == [("codex",)] * J.MODEL_TIER_TRIES + [("claude",)]
-    for t, _c in rn.calls:
-        assert (t.tier, t.tools, t.expect, t.required_keys, t.priority) == ("review", "none", "json", A.KEYS, "background")
-        assert t.max_claude_attempts <= 2
-    assert [t.timeout_sec for t, _c in rn.calls] == [left - J.MODEL_LATER_S] * J.MODEL_TIER_TRIES + [J.MODEL_ATTEMPT_MAX_S]
+    assert [c for _t, c in rn.calls] == ([("qwen",)] * J.MODEL_TIER_TRIES + [("codex",)] + [("claude",)] * J.MODEL_TIER_TRIES
+                                         + [("agy",)])
+    for t, c in rn.calls:
+        assert (t.tools, t.expect, t.required_keys, t.priority) == ("none", "json", A.KEYS, "background")
+        assert (t.tier, t.think) == (("default", "high") if c == ("qwen",) else ("review", "")) and t.max_claude_attempts <= 2
+        assert t.web is (c == ("agy",))          # without web the whole agy tier is skipped; Codex / Claude stay offline
+        assert t.consults == 0                   # no cloud consult tool for the Qwen tier
+    assert [t.timeout_sec for t, _c in rn.calls] == [J.MODEL_ATTEMPT_MAX_S - 30] * J.MODEL_TIER_TRIES + [J.MODEL_ATTEMPT_MAX_S] * 4
     body = push.sent[0][1]
     assert body.startswith("结论:现在最可行:") and A.OK_HEAD in body and st.load(job)["analysis"] is True
 
 
+def test_runner_1211_replay_codex_and_claude_down_still_answers(tmp_path):
+    # Fails if (seen: codex failed twice with SIGILL + claude rate_limited -> the DM only held the raw post list):
+    # the first two tiers (Qwen / Codex) dying sends unsynthesized leads; a dead Codex is retried in the same tier (wasted wait); the agy tier is not wired
+    st, job = _job(tmp_path)
+    rn, push = Runner(qwen="unavailable", codex="failed", agy=good), Push()
+    _run(st, job, Net(dict(NET_PAGES)), push, agent=_agent(rn, 840))
+    assert [c for _t, c in rn.calls] == [("qwen",), ("codex",), ("claude",), ("agy",)]
+    assert push.sent[0][1].startswith("结论:现在最可行:") and st.load(job)["analysis"] is True
+
+
 @pytest.mark.parametrize("left_s, chains, why", [
-    (J.MODEL_LATER_S + J.MODEL_TRY_MIN_S - 1, [("claude",)], None),  # Codex tier lacks time: only Claude is called
-    (J.MODEL_TRY_MIN_S - 1, [], A.WHY_LATE)])  # neither has time: no tier called, DM says no time was left
+    (J.MODEL_LATER_S + J.MODEL_TRY_MIN_S - 1, [("agy",)], None),        # earlier tiers lack time: until month end only the last tier (agy)
+    (J.MODEL_TRY_MIN_S - 1, [], A.WHY_LATE)])                          # neither has time: no tier called, DM says no time was left
 def test_runner_never_runs_past_job_deadline(tmp_path, left_s, chains, why):
     # Fails if: the model is called when too little remains before the job deadline (RUNNING_MAX_S from claim; past it
     # begin_push refuses and Elsa starts another) / timeout exceeds the remaining time /
     # a failed call is reported as "failed checks"
     st, job = _job(tmp_path)
-    rn, push = Runner(codex=good, claude=good), Push()
+    rn, push = Runner(codex=good, claude=good, agy=good), Push()
     _run(st, job, Net(dict(NET_PAGES)), push, agent=_agent(rn, left_s))
     assert [c for _t, c in rn.calls] == chains and all(t.timeout_sec <= left_s for t, _c in rn.calls)
     body = push.sent[0][1]
@@ -411,7 +424,7 @@ def test_runner_prompt_scrubbed_for_cloud():
     # Fails if: passwords or API keys pasted in posts / group text reach the Codex / Claude prompt verbatim
     rn = Runner()
     agent = _agent(lambda task, chain: rn.calls.append((task, chain)) or AgentResult(ok=True, backend=chain[0], data={"x": 1}), 840)
-    assert agent("材料:token=hunter2secret 和 sk-" "abcdefghijklmnop1234", lambda d: None) == ({"x": 1}, "codex synthesized")
+    assert agent("材料:token=hunter2secret 和 sk-" "abcdefghijklmnop1234", lambda d: None) == ({"x": 1}, "qwen 整理")
     p = rn.calls[0][0].prompt
     assert "hunter2secret" not in p and "sk-" "abcdefghijklmnop1234" not in p and "<打码>" in p
 
@@ -442,16 +455,16 @@ def test_runner_rejected_answer_retried_with_the_reason(tmp_path):
     # rejection note / a same-tier fix isn't accepted and the next tier is called / an unavailable runner tier
     # is retried on the same tier (pointless waiting)
     st, job = _job(tmp_path)
-    rn, push = Runner(codex=[_bad, good], claude=good), Push()
+    rn, push = Runner(codex=[_bad, good], claude=good), Push()            # Qwen not given = rate limited, straight to the next tier
     _run(st, job, Net(dict(NET_PAGES)), push, agent=_agent(rn, 840))
-    assert [c for _t, c in rn.calls] == [("codex",), ("codex",)] and push.sent[0][1].startswith("结论:现在最可行:")
-    first, second = rn.calls[0][0].prompt, rn.calls[1][0].prompt
+    assert [c for _t, c in rn.calls] == [("qwen",), ("codex",), ("codex",)] and push.sent[0][1].startswith("结论:现在最可行:")
+    first, second = rn.calls[1][0].prompt, rn.calls[2][0].prompt
     assert "打回" not in first and "上一次整理被代码核对打回:refs 引了不存在的〔42〕" in second
     assert second.index("打回") < second.index(J.RETRY_AT) and "<<<材料完>>>" in second and second.index("<<<材料完>>>") < second.index("打回")
     assert J._with_retry_note("没有 JSON 要求的提示词", "x").endswith("别再犯】\n")
-    rn = Runner(claude=good)
+    rn = Runner(agy=good)
     _run(*_job(tmp_path / "b"), Net(dict(NET_PAGES)), Push(), agent=_agent(rn, 840))
-    assert [c for _t, c in rn.calls] == [("codex",), ("claude",)]
+    assert [c for _t, c in rn.calls] == [("qwen",), ("codex",), ("claude",), ("agy",)]
 
 
 def test_prompt_states_every_rule_the_code_checks():
@@ -471,7 +484,7 @@ def test_r1_runner_missing_keys_retried_same_tier(tmp_path):
     st, job = _job(tmp_path)
     rn, push = Runner(codex=["invalid", good]), Push()
     _run(st, job, Net(dict(NET_PAGES)), push, agent=_agent(rn, 840))
-    assert [c for _t, c in rn.calls] == [("codex",), ("codex",)] and "要一个 JSON 对象" in rn.calls[1][0].prompt
+    assert [c for _t, c in rn.calls] == [("qwen",), ("codex",), ("codex",)] and "要一个 JSON 对象" in rn.calls[2][0].prompt
     assert push.sent[0][1].startswith("结论:现在最可行:")
     st, job = _job(tmp_path / "b")
     push = Push()
@@ -541,7 +554,7 @@ def test_r2_exit_gate_rejects_are_retried_not_just_degraded(tmp_path):
         return {**good(n, s), "conclusion": "用码 deadbeef12 买 $150 以内的票"}
     rn, push = Runner(codex=[hexy, good]), Push()
     _run(st, job, Net(dict(NET_PAGES)), push, agent=_agent(rn, 840))
-    assert len(rn.calls) == 2 and "说人话判据" in rn.calls[1][0].prompt and push.sent[0][1].startswith("结论:现在最可行:")
+    assert len(rn.calls) == 3 and "说人话判据" in rn.calls[2][0].prompt and push.sent[0][1].startswith("结论:现在最可行:")
 
 
 def test_r2_claude_failed_status_retried_with_shape_note_and_reason_is_down(tmp_path):
@@ -552,19 +565,20 @@ def test_r2_claude_failed_status_retried_with_shape_note_and_reason_is_down(tmp_
 
     def rn(task, chain):
         calls.append((task, chain))
-        if chain == ("codex",):
-            return AgentResult(ok=False, attempts=[Attempt("codex", "rate_limited", "x")])
-        if len(calls) == 2:
+        if chain != ("claude",):
+            return AgentResult(ok=False, attempts=[Attempt(chain[0], "rate_limited", "x")])
+        if len(calls) == 3:
             return AgentResult(ok=False, attempts=[Attempt("claude", "failed", "account=a 不是 JSON")])
         return Runner(claude=good)(task, chain)
     push = Push()
     _run(st, job, Net(dict(NET_PAGES)), push, agent=_agent(rn, 840))
-    assert [c for _t, c in calls] == [("codex",), ("claude",), ("claude",)] and "要一个 JSON 对象" in calls[2][0].prompt
+    assert [c for _t, c in calls] == [("qwen",), ("codex",), ("claude",), ("claude",)]
+    assert "要一个 JSON 对象" in calls[3][0].prompt
     assert push.sent[0][1].startswith("结论:现在最可行:")
     st, job = _job(tmp_path / "b")
     push = Push()
     _run(st, job, Net(dict(NET_PAGES)), push,
-         agent=_agent(lambda t, chain: AgentResult(ok=False, attempts=[Attempt(chain[0], "failed", "挂了")]), 840))
+         agent=_agent(lambda t, chain: AgentResult(ok=False, attempts=[Attempt(chain[0], "failed", "dead")]), 840))
     assert f"({A.WHY_DOWN})" in push.sent[0][1]
 
 
@@ -579,12 +593,12 @@ def test_r2_retry_note_cannot_break_the_data_fence():
 
 
 def test_r2_claude_skipped_when_prompt_too_big_for_one_argument():
-    # Fails if: a prompt larger than one command-line argument is still handed to Claude (E2BIG) / Codex (stdin) is not
+    # Fails if: a prompt larger than one command-line argument is still handed to Claude (E2BIG) / Qwen / Codex / agy (stdin) are not
     # called either
     calls = []
     agent = _agent(lambda t, chain: calls.append(chain) or AgentResult(ok=False, attempts=[Attempt(chain[0], "timeout", "x")]), 840)
     data, info = agent("字" * (A.PROMPT_MAX_BYTES // 3 + 10), lambda d: None)
-    assert data is None and calls == [("codex",)] and "too large for a single command-line argument" in info
+    assert data is None and calls == [("qwen",), ("codex",), ("agy",)] and "超过命令行单参数" in info
 
 
 def test_r2_cuts_never_split_numbers_and_reply_dp_amounts_skip_title():
@@ -936,7 +950,7 @@ def test_round2_star_store_group_and_empty_page(tmp_path, monkeypatch):
 def test_round2_fallback_table_never_cached_as_complete(tmp_path, monkeypatch):
     # Fails if: with the source table unreadable, a job using the three fallback sources is recorded complete (reused for 6
     # hours even after the config is fixed)
-    monkeypatch.setattr(J.S, "load", lambda *a, **k: (_ for _ in ()).throw(S.SourceError("坏了")))
+    monkeypatch.setattr(J.S, "load", lambda *a, **k: (_ for _ in ()).throw(S.SourceError("broken")))
     st, job = _job(tmp_path)
     # no forum tags (404 isn't a failure) and no web results: the full table would record done (nothing found, cached 6
     # hours); never with the fallback table

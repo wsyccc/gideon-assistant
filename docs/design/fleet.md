@@ -31,6 +31,10 @@ ssh-ing in by hand first. `bin/gideon-dev fleet probe` turns that into "probe on
   `mixed:…` / `error:…` / `none` (no hooks registered) / empty (codex not installed). Anything but `trusted`/`none`/empty →
   `render()` appends a "Codex does not trust this repo's hooks" fix pointer — that is how "deploy check finds untrusted
   machines"; the motivation is that `codex exec` silently skips untrusted hooks without error or block (observed on server / rusty).
+- **`codex_session_hooks`** (schema 3): the previous item only looks at the default `~/.codex`; dispatched sessions have their own CODEX_HOME and trust follows the
+  directory. This one calls `codex-hooks oneline --session`: builds a one-off session dir the way dispatch does, trusts and reads back, deletes it after probing; value `trusted` /
+  `mixed:…` / `missing:PreToolUse` / `error:…` / empty (codex not installed, or that machine still runs old code). Anything but `trusted`/empty → `render()` reports
+  "dispatch will not start codex". Each session probe question takes 10s, so the total ssh subprocess timeout is widened to the worst case `SSH_TIMEOUT + 105`. When an old snapshot lacks only this key, `load_snapshot` fills an empty string (`ADDED_KEYS`), ⛔ never dropping the whole unreachable mac entry.
 
 ## The machines can't always ssh to each other — merge per machine, never overwrite everything
 
@@ -45,7 +49,7 @@ a machine runs it in passing, and the snapshot fills itself in.
 
 ```json
 {
-  "schema": 2,
+  "schema": 3,
   "machines": {
     "<machine id>": {
       "last_probe_attempt": "2026-10-19T12:00:00Z" | null,
@@ -54,7 +58,8 @@ a machine runs it in passing, and the snapshot fills itself in.
       "probed_from": "machine that ran the last successful probe" | null,
       "capabilities": {"python": "...", "psql": bool, "adb": bool, "claude": bool, "codex": bool,
                        "venv_ok": bool, "venv_detail": "bin/gideon-venv check output verbatim", "initdb": bool,
-                       "codex_hooks": "trusted / untrusted / modified / mixed:… / error:… / none / \"\""} | null,
+                       "codex_hooks": "trusted / untrusted / modified / mixed:… / error:… / none / \"\"",
+                       "codex_session_hooks": "trusted / mixed:… / missing:… / error:… / \"\""} | null,
       "error": "reason the latest probe failed; empty string on success"
     }
   }

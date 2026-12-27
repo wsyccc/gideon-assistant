@@ -1,6 +1,6 @@
 # One-message selling: photos + one sentence in the Elsa DM -> finalized in chat -> handed to Muse only on approval
 
-> Feature card `idle-chat-sell`; code `src/gideon/idle/sell.py`, wired in `services/feishu_bot/bot.py::_idle_sell`;
+> Feature card `idle-chat-sell`; code `src/gideon/idle/sell*.py` (graph: `idle-sell-graph.md`), wired in `services/feishu_bot/bot.py::_idle_sell`;
 > the publishing second half reuses `idle-publish.md`. Replaces the earlier "put photos on the NAS" approach.
 
 ## Flow
@@ -8,10 +8,11 @@
 1. **Receive photos**: the owner sends photos in the Elsa **DM**. Images only -> inbox
    (`<state>/feishu/sell_inbox.json`, 30 min, a reaction only); images + a selling sentence (or photos first, words later) -> start an item.
 2. **Recognize the request**: the owner's words and context go to the Feishu-side model first, which picks an action (start, hold photos, revise, publish…). Without photos it asks for them.
-3. **Register**: `parse_price` extracts a CAD price from the words (`800 加币 / $800 / 卖 800`; RMB / USD -> refused, asks for CAD); `parse_floor`
+   Entry guardrails and the system bot: `idle-chat-sell-entry.md`.
+3. **Register**: `parse_price` extracts a CAD price from the words (`800 加币 / $800 / 卖 800`; RMB / USD -> refused, asks for CAD; an original purchase price doesn't count); `parse_floor`
    extracts "底价 N" (floor; unset if not given). The item is registered directly as `chatting` in `gideon.idle_item` (migration 0023); photos are downloaded from Feishu as originals and stored
    **locally on the server** at `<state>/idle-photos/<item id>/01.jpg…` (never via the NAS).
-4. **Write copy**: `idle-sell-compose` writes short selling points, use cases and value from photos and words; placeholders like "Brand and model are unknown." trigger a rewrite.
+4. **Write copy**: `idle-sell-compose` writes short selling points, use cases and value from photos and words; placeholder wording or a privacy-gate rejection triggers a rewrite (`idle-sell-write-graph.md`, on copy that can't be written).
    "我觉得 20" (I think 20), "20 左右" (about 20), "20?" are intended prices; the words go into `chat.price_note`. With no price, or when asked to check the market, the server's `idle-run` records a reference price and basis in `chat.price_research`, keeping any intended price.
 5. **Full preview** (`preview_text`, assembled by code, sent as one Elsa DM with photos attached in order): version, destination, title, price, category, condition,
    pickup line, full description, photo count, floor (owner only), and why it can't be published yet.
@@ -23,7 +24,7 @@
    Read-back: text / `a` elements (URLs split out by Feishu) in the same line are rejoined before comparing (`readback_blocks`). Replying to an unread copy of the current version -> "这条预览没读回,我重发一版" (not read back, resending),
    resending under a key derived from that message (`resend_unread`); old versions are still called old previews.
    Publishing must reply to the latest preview. Replays and photo-deletion questions never trigger publishing. After privacy and content checks, `chat.approved = {version, fp}` is recorded.
-8. **Publish** (`idle-publish.md` state machine): `publish.start` compares the fingerprint again (mismatch -> manual, never published); photo push reads local photos; a Muse review
+8. **Publish** (`idle-publish.md` state machine): `publish.start` compares the fingerprint again (mismatch -> parked for a fix, never published); photo push reads local photos; a Muse review
    that isn't OK (changes / unclear) -> `reviewing -> chatting`, the new version contains Muse's clean changes plus its words (`back_to_chat`), and the same round's
    `sell.tick` sends the new preview; publishing only after the owner approves again. Muse reviews once (`chat.muse_reviewed`); after re-approval photos are pushed and it publishes directly.
 9. **Done**: the link + title / price / photo count (`PHOTOS:`, `check_listing`) are read back and compared with the final draft; a listing card with the link goes out via Elsa DM.
@@ -64,7 +65,7 @@
 
 ## Agent fallback
 
-- Copywriting fails -> item stays chatting with todo=compose, no preview, can't be approved; `idle-run` rewrites next round.
+- Copywriting fails -> item stays chatting with todo=compose, can't be approved; after 3 failures in a row Alex is told (same section as above).
 - Revision fails -> version unchanged, reply "这次没改成,可以再说一次" (didn't change it, try again).
 - Research comparison omits private info and the floor; without a credible reference the intended price is kept.
 

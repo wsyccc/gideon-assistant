@@ -2,6 +2,7 @@
 
 > Mirrors the dev harness's `lib/landedcheck.py`, `lib/prepushlock.py`, `lib/pushhold.py` (design decision: copy the dev harness's battle-tested
 > hard gates in full). Logic only in `src/gideon/dev/pushgate.py` (the module docstring explains each rule); tests `tests/test_pushgate.py`.
+> The full suite runs in parallel per machine: when the caller passes no pytest args `parallel_args` decides, friday `-n min(12, cores − 6)`, mac `cores − 2`, others serial (`dispatch-friday.md`).
 
 ## Commands
 
@@ -23,6 +24,10 @@ bin/gideon-dev prepush                                                   # calle
   not-landed; an empty list is unknown. The last line is a self-contained summary (`| tail -1` works, but don't let a pipe swallow rc).
 - **Dispatch verification** (`Dispatcher.tree_problems`) uses the same `check_landed(where, ["HEAD"])`: unknown -> git failure (not repairable, the
   session isn't asked to push again), not-landed -> "not on origin" (with the count of unpushed commits). The dispatch prompt says only landed counts.
+
+## (1.5) backlog done checks the commit is in main
+
+Continued in `docs/design/done-landed.md`: on `backlog done`, the commit ids in evidence and the worktree HEAD must both be in origin/main (the same `check_landed`).
 
 ## (2) pre-push serial lock: sessions don't run full suites in parallel
 

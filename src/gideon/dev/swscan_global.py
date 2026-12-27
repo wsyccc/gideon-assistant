@@ -7,10 +7,13 @@ pushed to the owner for a decision, never upgraded. For 0.x, codex 0.163->0.165 
 config/swscan.toml [global] says who may auto-upgrade (auto_hosts) and who is scan-only (scan_only_hosts; friday
 only hosts models). [[global.tool]] has one entry per tool: probe / latest-version source / upgrade steps / rollback
 steps / self-check. No upgrade steps = report only.
-pm2 / node are permanently report-only and upgraded by dev-harness: the pm2 daemon is shared by both sides and
-dev-harness owns the full daemon-swap flow (pm2-node-migrate upgrade + lock ~/.pm2/dev-harness-mutate.lock). This
+While dev-harness is awake, pm2 / node are report-only and upgraded by dev-harness: the pm2 daemon is shared by both sides and
+dev-harness owns the full daemon-swap flow (pm2-node-migrate upgrade + lock ~/.pm2/dev-harness-mutate.lock); while it is awake this
 module never runs any pm2 / node upgrade command, nor pm2 save. The rule lives in code (`DEV_HARNESS_OWNED` /
 `dev_harness_owned`; an upgrade entry in config is ignored), action = handoff, listed in fleet's dev-harness handoff.
+When dev-harness is dormant (`devharnesscut.dormant_reason`: dormancy marker / swscan.toml `[devharness] dormant` / retire_after expired) nobody else upgrades them:
+node / pm2 then follow the same rule as other tools (same major auto, major pushed to Alex), upgrade steps in `[[global.tool]]` (one entry per host set, `hosts`);
+steps with `pm2_mutate = true` (they swap the pm2 daemon) run entirely inside `pm2lock.mutate_lock`; no lock = no action this tick.
 All commands are injected (run(argv, timeout)->(rc, out), timeout rc=124); tests never spawn processes."""
 from __future__ import annotations
 
@@ -19,9 +22,11 @@ import json
 import time
 import re
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
+from .. import devharnesscut
 from .logship import state_root
 from .swscan import vkey
 
@@ -94,8 +99,16 @@ HANDOFF_DETAIL = "the pm2 daemon is shared; dev-harness upgrades it (their upgra
 
 
 def dev_harness_owned(tool: dict) -> bool:
-    """Matched by name (even if config omits it); `owner = "dev-harness"` can add more tools."""
+    """Matched by name (even if config omits it); `owner = "dev-harness"` can add more tools. This only says "dev-harness's by rule"; whether it still is
+    when dev-harness is dormant is the caller's `dormant` check (plan_global / apply_one / brew planning all ask devharnesscut first)."""
     return tool.get("name") in DEV_HARNESS_OWNED or tool.get("owner") == "dev-harness"
+
+
+def tool_for(g: dict, name: str, host: str) -> dict | None:
+    """One tool may have per-host entries (pm2 is a systemd user unit on server, launchd on rusty, so daemon-swap steps differ): take the one whose hosts include
+    this host, else the one without hosts."""
+    cands = [t for t in g.get("tool", []) if t.get("name") == name]
+    return next((t for t in cands if host in t.get("hosts", [])), None) or next((t for t in cands if not t.get("hosts")), None)
 
 
 def plan_global(host: str, cfg: dict, run=sh_run) -> list[dict]:
@@ -105,9 +118,12 @@ def plan_global(host: str, cfg: dict, run=sh_run) -> list[dict]:
     g = cfg.get("global", {})
     scan_only = host in g.get("scan_only_hosts", [])
     auto_ok = host in g.get("auto_hosts", []) and not scan_only
+    dormant = devharnesscut.is_dormant(cfg, real=True)   # dev-harness dormant: pm2 / node no longer handed to it, normal rule below (rehearsal switch doesn't count: not real dormancy)
     out = []
     for tool in g.get("tool", []):
         if tool.get("hosts") and host not in tool["hosts"]:
+            continue
+        if tool is not tool_for(g, tool["name"], host):   # a host-specific entry replaces the generic one without hosts (else scanned and reported twice)
             continue
         c = check_tool(tool, run)
         base = {"name": c["name"], "cur": c["cur"], "host": host}
@@ -117,7 +133,7 @@ def plan_global(host: str, cfg: dict, run=sh_run) -> list[dict]:
             continue
         if c["auto_to"] and tool.get("latest_only") and c["auto_to"] != c["latest"]:
             c["auto_to"] = ""   # the upgrade command only goes to latest (codex update); latest crosses a major -> no auto, ask only
-        if dev_harness_owned(tool):
+        if dev_harness_owned(tool) and not dormant:
             out += [{**base, "action": "handoff", "to": to, "level": classify(c["cur"], to), "detail": HANDOFF_DETAIL}
                     for to in (c["auto_to"], c["ask_to"]) if to]
             continue
@@ -140,15 +156,75 @@ def _steps(tool: dict, key: str, to: str, prev: str, run, tmo: int = 900) -> tup
     return True, ""
 
 
-def apply_one(it: dict, tool: dict, g: dict, run=sh_run) -> dict:
-    """status: fixed / rolled_back / failed / unknown. Read back version + self-check; on failure roll back (no rollback steps = report failure only)."""
+# daemon not running = rc 3: calling jlist then would spawn an empty daemon, bypassing pm2-alex; stderr dropped: run merges both streams and a warning after the JSON breaks parsing
+PM2_JLIST = 'kill -0 "$(cat "${PM2_HOME:-$HOME/.pm2}/pm2.pid" 2>/dev/null)" 2>/dev/null || exit 3; pm2 jlist 2>/dev/null'
+PM2_DUMP = 'cat "${PM2_HOME:-$HOME/.pm2}/dump.pm2"'
+
+
+def _pm2_apps(run) -> list[dict] | None:
+    """Summary of services pm2 manages (modules excluded: not in the dump, the daemon starts them). Daemon not running = []; unreadable = None (≠ empty)."""
+    from .pm2swap import parse_jlist, summarize_apps
+    rc, out = run(["bash", "-c", PM2_JLIST], 60)
+    if rc == 3:
+        return []
+    jl = parse_jlist(out) if rc == 0 else None
+    return None if jl is None else summarize_apps([a for a in jl if not (a.get("pm2_env") or {}).get("pmx_module")])
+
+
+def _pm2_save(run) -> tuple[str, dict[str, int]]:
+    """A daemon swap relies on resurrecting the dump: save the process table first and read it back. Returns (why it failed or "", services online now {name: instances}).
+    An empty table stops it too: a restart would restore the old dump and may start deleted services.
+    No --force (an empty table would overwrite the dump); without it pm2 skips an empty table yet returns 0, so read the dump to check."""
+    from .pm2swap import akey, dump_keys, online_counts
+    apps = _pm2_apps(run)
+    if not apps:
+        return ("pm2 jlist cannot read the process table" if apps is None else "pm2 daemon not running or process table empty; needs a human"), {}
+    rc, out = run(["pm2", "save"], 60)
+    if rc != 0:
+        return f"pm2 save rc={rc}: {out.strip()[-150:]}", {}
+    rc, out = run(["bash", "-c", PM2_DUMP], 30)
+    try:
+        saved = sorted(dump_keys(json.loads(out))) if rc == 0 else None
+    except (ValueError, TypeError):
+        saved = None
+    if saved != sorted(akey(a) for a in apps):
+        return "dump does not match the process table after pm2 save (not really saved)", {}
+    return "", online_counts(apps)
+
+
+def _pm2_back(want: dict[str, int], run, tries: int = 6) -> tuple[str, bool]:
+    """Read back after the daemon swap: previously online services must be present twice in a row with unchanged pid and restart count (a crash-looping one may look online once).
+    Returns (what did not come back or "", could not read back to judge)."""
+    from .pm2swap import missing, stable
+    prev, bad = None, ""
+    for i in range(tries if want else 0):
+        if i:
+            run(["sleep", "10"], 30)
+        apps = _pm2_apps(run)
+        lost = [] if apps is None else missing(want, apps)
+        if lost:
+            bad = f"services not back after restart: {','.join(lost)}"
+        elif apps is not None and prev is not None:
+            if stable(prev, apps, want):
+                return "", False
+            bad = "a service keeps restarting after the restart"
+        prev = None if lost else apps
+    return bad[:160], bool(want) and not bad
+
+
+def apply_one(it: dict, tool: dict, g: dict, run=sh_run, *, dormant: bool = False, lock=None, still_dormant=None) -> dict:
+    """status: fixed / rolled_back / failed / unknown. Read back version + self-check; on failure roll back (no rollback steps = report failure only).
+    dormant = dev-harness dormant (caller decides); tool.pm2_mutate = this swaps the pm2 daemon: all inside the pm2 mutate lock, no lock = before_effect failure, retry next round;
+    while waiting others may have touched pm2 / dev-harness may have woken: after locking re-read the version and re-check dormancy (still_dormant); mismatch = before_effect failure, never overwrite from a stale plan."""
     prev, to = it["cur"], it["to"]
     res = {"key": f"{it['host']}|global|{it['name']}|{prev}->{to}", "name": it["name"], "from": prev, "to": to,
            "host": it["host"], "level": it["level"]}
-    if dev_harness_owned(tool):   # backstop: plan never marks it auto; no path may run a pm2 / node upgrade command
+    if dev_harness_owned(tool) and not dormant:   # backstop: plan never marks it auto while dev-harness is awake; no path may then run a pm2 / node upgrade command
         return {**res, "status": "failed", "before_effect": True, "detail": HANDOFF_DETAIL}
     if probe(tool, run) != prev:
-        return {**res, "status": "failed", "detail": "installed version does not match the scan; not touching it"}
+        return {**res, "status": "failed", "before_effect": True, "detail": "installed version does not match the scan; not touching it"}   # unreadable lands here too: retry next round
+    if dev_harness_owned(tool) and still_dormant is not None and not still_dormant():   # cached dormancy of this round is stale (dev-harness awake again): touch neither node nor pm2
+        return {**res, "status": "failed", "before_effect": True, "detail": "dev-harness is awake again; nothing done (node / pm2 go back to dev-harness)"}
 
     def body() -> tuple[bool, str]:
         ok, d = _steps(tool, "upgrade", to, prev, run)
@@ -163,20 +239,68 @@ def apply_one(it: dict, tool: dict, g: dict, run=sh_run) -> dict:
                 return False, f"self-check {' '.join(sc)[:60]} rc={rc}: {out.strip()[-120:]}"
         return _steps(tool, "post", to, prev, run)
 
-    ok, detail = body()
-    if ok:
-        return {**res, "status": "fixed", "detail": f"{it['name']} {prev} -> {to}"}
-    if tool.get("rollback"):
-        rok, rd = _steps(tool, "rollback", to, prev, run)
-        back = probe(tool, run)
-        if rok and back == prev:
-            return {**res, "status": "rolled_back", "detail": f"{detail}; rolled back to {prev}"}
-        return {**res, "status": "unknown", "after": back, "detail": f"{detail}; rollback also failed ({rd or 'read back ' + back}); needs a human"}
-    return {**res, "status": "failed", "detail": f"{detail}; no rollback steps for this tool; needs a human"}
+    def attempt() -> dict:
+        want: dict[str, int] = {}
+        if tool.get("pm2_save"):
+            why, want = _pm2_save(run)
+            if why:   # neither software nor daemon touched: no rollback (it would restart the daemon and restore a stale dump)
+                return {**res, "status": "failed", "before_effect": True, "detail": f"{why}; nothing done"}
+        ok, detail = body()
+        if ok:
+            lost, blind = _pm2_back(want, run)
+            if blind:   # cannot judge ≠ services lost: no rollback (it would restart the whole set again)
+                return {**res, "status": "unknown", "after": probe(tool, run), "detail": f"{it['name']} {prev} -> {to} installed and restarted, but the process table cannot be read back; not rolled back; needs a human"}
+            if lost:
+                ok, detail = False, lost
+        if ok:
+            return {**res, "status": "fixed", "detail": f"{it['name']} {prev} → {to}"}
+        if tool.get("rollback"):
+            rok, rd = _steps(tool, "rollback", to, prev, run)
+            back = probe(tool, run)
+            lost, blind = _pm2_back(want, run)
+            if blind:
+                lost = "cannot read back the process table"
+            if rok and back == prev and not lost:
+                return {**res, "status": "rolled_back", "detail": f"{detail}; rolled back to {prev}"}
+            return {**res, "status": "unknown", "after": back, "detail": f"{detail}; rollback also failed ({rd or lost or 'read back ' + back}); needs a human"}
+        return {**res, "status": "failed", "detail": f"{detail}; no rollback steps for this tool; needs a human"}
+
+    if not tool.get("pm2_mutate"):
+        return attempt()
+    from . import pm2lock
+    try:
+        with (lock or pm2lock.mutate_lock)(why=f"swscan {it['name']} {prev}->{to}") as got:
+            if not got:
+                return {**res, "status": "failed", "before_effect": True, "detail": f"{pm2lock.BUSY_TEXT}; nothing done this tick, retry next round"}
+            if still_dormant is not None and not still_dormant():
+                return {**res, "status": "failed", "before_effect": True, "detail": "dev-harness woke up while waiting for the lock; nothing done (pm2 goes back to dev-harness)"}
+            if probe(tool, run) != prev:
+                return {**res, "status": "failed", "before_effect": True, "detail": "installed version changed while waiting for the lock, does not match the scan; nothing done"}
+            return attempt()
+    except pm2lock.LockError as e:
+        return {**res, "status": "failed", "before_effect": True, "detail": f"cannot open the pm2 mutate lock; nothing done: {e}"[:200]}
+
+
+def default_swap(host: str) -> dict:
+    """After a node upgrade, move the pm2 daemon onto the new node (pm2swap graph; only records "would swap" while procguard's mode doesn't act).
+    The swap logs to stderr (never pollute the stdout of `swscan --json --global`)."""
+    from . import procguard
+    return procguard.swap_after_node(host, out=lambda *a: print(*a, file=sys.stderr))
+
+
+def swap_result(host: str, swap_apply) -> dict:
+    """pm2swap result → one global upgrade result (swapped→fixed / recovered→rolled_back / failed→unknown / others (untouched / observation / waiting for lock)→skipped, not pushed)."""
+    try:
+        res = swap_apply(host)
+    except Exception as e:   # daemon swap blew up: side effects may have happened → unknown (no rerun)
+        res = {"status": "failed", "detail": f"{type(e).__name__}: {e}", "from": "", "to": ""}
+    st = {"swapped": "fixed", "recovered": "rolled_back", "failed": "unknown"}.get(res.get("status"), "skipped")
+    return {"key": f"{host}|global|pm2-daemon|{res.get('from', '')}->{res.get('to', '')}", "name": "pm2-daemon", "status": st,
+            "from": res.get("from", ""), "to": res.get("to", ""), "host": host, "detail": f"pm2 daemon Node swap: {res.get('status')} {res.get('detail', '')}"[:240]}
 
 
 def run_global(host: str, cfg: dict, *, run=sh_run, path: Path | None = None, apply: bool = False,
-               brew_plan=None, brew_apply=None) -> dict:
+               brew_plan=None, brew_apply=None, swap_apply=None) -> dict:
     """Plan one round; act only with apply=True (only auto items, only when host is in auto_hosts). A (host, tool,
     from->to) that was tried and failed is not retried.
     Returns {plan, results, asked}: asked = all items currently awaiting notice (major / scan-only / in use / brew error).
@@ -184,6 +308,8 @@ def run_global(host: str, cfg: dict, *, run=sh_run, path: Path | None = None, ap
     remote recorded it first and then ssh dropped / the push failed, the reminder would be lost forever."""
     g = cfg.get("global", {})
     path = path or state_file()
+    if swap_apply is None and run is sh_run:   # only a real run (not a test-injected run) wires in moving the pm2 daemon to the new node
+        swap_apply = default_swap
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = open(path.with_suffix(".lock"), "w")   # scheduled vs manual run: the later one only scans; two processes must never both decide "not tried" and upgrade twice
     owner = True
@@ -192,12 +318,13 @@ def run_global(host: str, cfg: dict, *, run=sh_run, path: Path | None = None, ap
     except OSError:
         owner = apply = False   # no lock: read-only, does not even write the state file (would overwrite the holder's `started`)
     try:
-        return _run_global_locked(host, cfg, g, path, run, apply, brew_plan, brew_apply, owner)
+        return _run_global_locked(host, cfg, g, path, run, apply, brew_plan, brew_apply, owner, swap_apply)
     finally:
         lock.close()
 
 
-def _run_global_locked(host: str, cfg: dict, g: dict, path: Path, run, apply: bool, brew_plan, brew_apply, owner: bool = True) -> dict:
+def _run_global_locked(host: str, cfg: dict, g: dict, path: Path, run, apply: bool, brew_plan, brew_apply, owner: bool = True,
+                       swap_apply=None) -> dict:
     st = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     tried = st.get("tried", {})
     tainted: dict[str, str] = st.get("tainted", {})   # {dependency: version installed then}: a failed upgrade may have touched them
@@ -213,7 +340,7 @@ def _run_global_locked(host: str, cfg: dict, g: dict, path: Path, run, apply: bo
     recent: list[dict] = [r for r in st.get("recent", []) if time.time() - r.get("ts", 0) < RECENT_DAYS * 86400]
     from . import swscan_brew as BR
     items = plan_global(host, cfg, run) + (brew_plan or BR.plan_brew)(host, cfg, run)   # stage 8: brew packages follow the same rule
-    tools = {t["name"]: t for t in g.get("tool", [])}
+    dormant = devharnesscut.is_dormant(cfg, real=True)
     results, asks = [], []
 
     def save() -> None:
@@ -239,6 +366,7 @@ def _run_global_locked(host: str, cfg: dict, g: dict, path: Path, run, apply: bo
     # upgrade would retry them by proxy, and side effects with an unclear result are never re-run
     brew_items = {it["name"]: it for it in items if it.get("eco") == "brew"}
     brew_bad: set[str] = set()
+    swap_bad = False   # pm2 daemon Node swap failed / just recovered: no pm2 software upgrade this round
     held_now: set[str] = set()   # host|ns|name held this round because of an unclear result
     for it in items:
         hk = f"{host}|{'brew' if it.get('eco') == 'brew' else 'global'}|{it['name']}"
@@ -298,6 +426,9 @@ def _run_global_locked(host: str, cfg: dict, g: dict, path: Path, run, apply: bo
             if old:
                 results.append({"key": key, "name": it["name"], "status": "skipped", "detail": f"already tried automatically ({tried[old]}); left for a human"})
                 continue
+            if swap_bad and ns == "global" and it["name"] == "pm2":
+                results.append({"key": key, "name": it["name"], "status": "skipped", "detail": "pm2 daemon swap failed / was just recovered / only recorded during observation this round: not upgrading pm2 (it would restart the daemon again), left to a human"})
+                continue
             dep_bad = sorted(({it["name"]} | set(it.get("deps", []))) & brew_bad) if ns == "brew" else []
             if dep_bad:
                 results.append({"key": key, "name": it["name"], "status": "skipped",
@@ -316,7 +447,8 @@ def _run_global_locked(host: str, cfg: dict, g: dict, path: Path, run, apply: bo
             save()
             try:
                 r = ((brew_apply or BR.apply_brew)({**it, "dep_to": {d: brew_items[d]["to"] for d in stale_deps}}, cfg, run)
-                     if ns == "brew" else apply_one(it, tools[it["name"]], g, run))
+                     if ns == "brew" else apply_one(it, tool_for(g, it["name"], host), g, run, dormant=dormant,
+                                          still_dormant=lambda: devharnesscut.is_dormant(cfg, real=True)))
             except Exception as e:   # side effects may have happened -> unknown, no retry
                 r = {"key": key, "name": it["name"], "status": "unknown", "detail": f"{type(e).__name__}: {e}"[:200]}
             if r.get("status") == "unknown":
@@ -341,7 +473,13 @@ def _run_global_locked(host: str, cfg: dict, g: dict, path: Path, run, apply: bo
                     tainted.pop(d, None)
                     taint_by.pop(d, None)
             keep(r)
-            save()
+            save()      # persist the node result first: the daemon swap takes minutes; an interruption must not turn the read-back node upgrade into "unknown"
+            if r.get("status") == "fixed" and it["name"] == "node" and ns == "global" and swap_apply:
+                sr = swap_result(host, swap_apply)    # node upgraded → move the pm2 daemon over in the same round (restore from the archive on failure); result goes into the same summary
+                keep(sr)
+                if sr["status"] != "fixed":
+                    swap_bad = True                  # daemon not swapped / recovered once / only recorded "would swap" (observation): no pm2 software upgrade may touch it this round
+                save()
     save()
     return {"plan": items, "results": results + recent, "asked": asks}
 

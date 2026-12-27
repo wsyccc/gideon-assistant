@@ -66,6 +66,29 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual({a['kind'] for a in run(s,b)['alerts']}, {'new_non_loopback_listener'})
         self.assertIn(18765, CFG['local_inbound_service_ports'])
 
+    def test_model_panel_api_lan_listener_is_registered_baseline(self):
+        # Red if: config.json drops the model panel entry 10.0.1.6:18766 (after release it pushes "new external listener"); rebinding to 0.0.0.0 must still report
+        s,b = fixture();s['listeners'] = [{'protocol':'tcp','address':'10.0.1.6','port':18766}]
+        self.assertEqual(run(s,b)['alerts'], [])
+        s['listeners'] = [{'protocol':'tcp','address':'0.0.0.0','port':18766}]
+        self.assertEqual({a['kind'] for a in run(s,b)['alerts']}, {'new_non_loopback_listener'})
+        self.assertIn(18766, CFG['local_inbound_service_ports'])
+
+    def test_pool_notify_tailnet_listener_is_registered_baseline(self):
+        # Red if: config.json drops pool-notify 10.100.0.1:8780 from expected_listeners (registration required,
+        # no more "new external listener" reports), or the registration is loosened to the whole port / other addresses; same port rebound to 0.0.0.0 and another new port nearby (8766) are still reported
+        s,b = fixture();s['listeners'] = [{'protocol':'tcp','address':'10.100.0.1','port':8780}]
+        self.assertEqual(run(s,b)['alerts'], [])
+        s['listeners'] = [{'protocol':'tcp','address':'0.0.0.0','port':8780},
+                          {'protocol':'tcp','address':'10.100.0.1','port':8766},
+                          {'protocol':'udp','address':'10.100.0.1','port':8780}]
+        flagged = [a['details'] for a in run(s,b)['alerts'] if a['kind'] == 'new_non_loopback_listener']
+        self.assertEqual(sorted((x['protocol'], x['address'], x['port']) for x in flagged),
+                         [('tcp','0.0.0.0',8780), ('tcp','10.100.0.1',8766), ('udp','10.100.0.1',8780)])
+        entry = [x for x in CFG['expected_listeners'] if x['port'] == 8780]
+        self.assertEqual(len(entry), 1);self.assertIn('pool-notify', entry[0]['note'])
+        self.assertIn(8780, CFG['local_inbound_service_ports'])
+
     def test_failed_ssh_and_unrecognized_success(self):
         s,b = fixture();s['journal']['ssh']['records'] = [
           {'message':'Failed password for invalid user blocktest from 203.0.113.20 port '+str(4000+i)+' ssh2'} for i in range(10)]

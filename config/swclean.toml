@@ -1,0 +1,29 @@
+# Cleanup of old shared-software versions / package caches on four machines (takes over those groups of dev-harness's artifact-prune).
+# Doc: docs/design/swclean.md; rules in src/gideon/node/swclean.py. Only the switch, day counts and per-host groups live here.
+# Groups: claude-versions codex-releases node-versions node-gyp npm-cache npx-cache yarn-cache pkg-caches (pip / brew downloads)
+# playwright-browsers (old Playwright browser versions).
+armed = true                  # false = the scheduled job only lists too
+min_age_days = 2              # versions / headers installed less than this long ago are left alone
+cache_days = 30               # npx / yarn / pip / brew caches are deleted only after this long untouched
+npm_cache_min_gb = 2.0        # npm's _cacache is wiped whole only above this (index and content are one set, no per-file delete)
+offline_alert_days = 14       # an optional host is reported only after being unreachable this long
+report_min_freed_mb = 500     # send an ops-topic summary only when a round frees more than this
+
+[[host]]
+id = "friday"
+groups = ["claude-versions", "codex-releases", "node-versions", "node-gyp", "npm-cache", "npx-cache", "yarn-cache", "pkg-caches", "playwright-browsers"]
+
+[[host]]
+id = "rusty"
+groups = ["claude-versions", "codex-releases", "node-versions", "node-gyp", "npm-cache", "npx-cache", "yarn-cache", "pkg-caches", "playwright-browsers"]
+
+[[host]]
+id = "server"
+groups = ["claude-versions", "codex-releases", "node-versions", "node-gyp", "npm-cache", "npx-cache", "yarn-cache", "pkg-caches", "playwright-browsers"]
+
+# The MacBook is Alex's interactive machine: personal projects elsewhere are invisible, so node versions / yarn / npx are kept (dev-harness kept them too).
+[[host]]
+id = "mac"
+ssh = "macbook"
+optional = true
+groups = ["claude-versions", "codex-releases", "node-gyp", "npm-cache", "pkg-caches", "playwright-browsers"]

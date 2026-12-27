@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from ..core.executor import BeforeEffectError
-from .musechat import PICKER_ID, Phone, Screen, _box, _center, _screen, norm, parse
+from .musechat import PICKER_ID, Phone, Screen, _box, _center, _lane, _screen, norm, parse
 
 ALBUM_RE = re.compile(r"Gideon-[A-Za-z0-9][A-Za-z0-9_-]{0,60}")   # only send albums Gideon pushed itself; never reach the owner's private photos
 ALBUM_ROOT = "/storage/emulated/0/Pictures"
@@ -24,7 +24,15 @@ PHOTO_MAX = 10           # a Marketplace listing has at most 10 photos
 # so its position is inferred from the "add attachment" button: the "照片" item center = button top-left + (224, -364). After tapping, the picker must be read back as open.
 MENU_PHOTOS_DX, MENU_PHOTOS_DY = 224, -364
 PICK_WAIT = 6            # max seconds to read back after tapping "照片" / "添加"
-GRID_SCROLLS = 25        # max screens to scroll in the picker looking for one image
+GRID_SCROLLS = 75        # max scrolls in the picker looking for one image (one scroll back moves only about one row)
+SLOW_MS = 1500           # slow drag: no fling, actual movement slightly less than the finger's (seen on device: 240px moved 206–230px)
+# The picker is a bottom sheet: one swipe back across the whole grid that passes the top drags it shut (seen on device: gone when picking the 8th of 10) → one slow drag ≈ one row
+PICK_BACK_PX = 360
+STRIP_SHOWS = 3          # attachments fully visible at once in the strip above the input box (seen on device: from the 4th on they scroll off screen and leave the dump)
+STRIP_DRAGS = 30         # max drags when counting attachments (about 9 measured for 10)
+STRIP_PX = 6             # position alignment tolerance
+STRIP_THUMB_DY = 80      # when flinging the strip, finger lands this far below the button centre (on the thumbnail)
+UNCOVER_TRIES = 12       # when the "照片" menu point is covered by something clickable (quick reply / last sent image), max times to scroll the chat back to clear it
 
 
 @dataclass
@@ -262,8 +270,8 @@ def _select(phone: Phone, sleep, plan: list[datetime]) -> Picker:
             lo, hi = _lane_y(pk)
             if hit and hit[0].box[3] > hi:            # on screen but covered at the bottom: scroll down a little
                 phone.swipe(540, (lo + hi) // 2, 540, lo + 100)
-            elif hit or want > max(whens):            # on screen but cut at the top / newer than everything on screen: scroll back
-                phone.swipe(540, lo + 100, 540, hi - 100)
+            elif hit or want > max(whens):            # on screen but cut at the top / newer than everything on screen: scroll back (short slow drag)
+                phone.drag(540, lo + 100, 540, min(hi - 100, lo + 100 + PICK_BACK_PX), SLOW_MS)
             elif want < min(whens):
                 phone.swipe(540, hi - 100, 540, lo + 100)
             else:
@@ -275,26 +283,108 @@ def _select(phone: Phone, sleep, plan: list[datetime]) -> Picker:
     return pk
 
 
+def _full_buttons(s: Screen) -> list[tuple[int, int]]:
+    """Centres of fully visible "remove attachment" buttons, left -> right. A half-scrolled cell has a clipped box and wrong centre, told apart by box width."""
+    if not s.remove_boxes:
+        return []
+    w = max(b[2] - b[0] for b in s.remove_boxes)
+    return sorted(xy for xy, b in zip(s.attachments, s.remove_boxes) if b[2] - b[0] >= w - STRIP_PX)
+
+
+def _off(d: int, pitch: int) -> bool:
+    """d is not an integer multiple of the cell pitch."""
+    return STRIP_PX < d % pitch < pitch - STRIP_PX
+
+
+def count_attachments(phone: Phone, s: Screen, sleep) -> tuple[int | None, Screen]:
+    """How many attachments above the input box -> (count, last screen); can't count -> (None, last screen).
+    The strip scrolls horizontally, off-screen cells aren't in the dump, cells look alike and a fully scrolled view is identical for 4 and 10 → only drag slowly and accumulate
+    how far the buttons move: each step moves less than one cell, so "movement mod pitch" is the real movement; two drags with no movement = the end (one may be a lost gesture);
+    (rightmost cell on the last screen + accumulated shift − leftmost cell at start) / pitch + 1 = count. Counting must start at the left end (measured there right after attaching;
+    elsewhere see recount); starting elsewhere only undercounts."""
+    if len(s.attachments) < STRIP_SHOWS:                      # not filling one screen = all visible
+        return len(s.attachments), s
+    xy = _full_buttons(s)
+    if len(xy) < 2:
+        return None, s
+    xs = [x for x, _ in xy]
+    overflow = s.previews > len(xy)                           # a half-visible cell = doesn't all fit, some drag must be able to move it
+    first, pitch, travel, still = xs[0], xs[1] - xs[0], 0, 0
+    if pitch <= 4 * STRIP_PX or any(_off(x - xs[0], pitch) for x in xs):
+        return None, s
+    dist, cx, y = pitch * 5 // 6, (xs[0] + xs[-1]) // 2, xy[0][1] + pitch // 4   # y: on the thumbnail below the button
+    for _ in range(STRIP_DRAGS):
+        phone.drag(cx + dist // 2, y, cx - dist // 2, y, SLOW_MS)
+        sleep(1)
+        s = _screen(phone, sleep)
+        now = [x for x, _ in _full_buttons(s)]
+        if not s.chat or not now or any(_off(x - now[0], pitch) for x in now):
+            return None, s
+        moved = (xs[0] - now[0]) % pitch
+        if not _off(moved, pitch):
+            still += 1
+            if still < 2:
+                continue
+            if overflow and not travel:                       # a scrollable strip never moved: every gesture lost / started at this end
+                return None, s
+            span = now[-1] + travel - first
+            return (None if _off(span, pitch) else round(span / pitch) + 1), s
+        if moved > dist + STRIP_PX:                           # moved further than the finger = bounce / fling, unreliable
+            return None, s
+        travel, xs, still = travel + moved, now, 0
+    return None, s
+
+
+def _rewind(phone: Phone, s: Screen, sleep) -> Screen:
+    """Fling the attachment strip back to the far left: done only when the visible buttons stay put for two screens (flings carry far; 10 images reach the end in one, seen on device)."""
+    if not s.attachments:
+        return s
+    y, last, still = s.attachments[0][1] + STRIP_THUMB_DY, s.remove_boxes, 0
+    for _ in range(STRIP_DRAGS):
+        phone.swipe(150, y, 950, y)
+        sleep(1.5)
+        s = _screen(phone, sleep)
+        still = still + 1 if s.remove_boxes == last else 0
+        last = s.remove_boxes
+        if still == 2 or not s.chat:
+            break
+    return s
+
+
+def recount(phone: Phone, s: Screen, sleep) -> tuple[int | None, Screen]:
+    """Count fully once more before tapping send. After counting, the strip rests at the end, images may have been added / removed while typing, and the keyboard may reset it → wherever it rests,
+    flick back to the far left first, then count from the start (starting midway only undercounts, and an undercount that equals the expected number would let extra images through)."""
+    return count_attachments(phone, _rewind(phone, s, sleep), sleep)
+
+
 def _remove_attachments(phone: Phone, sleep) -> bool:
     """Best effort to remove attachments above the input box (cleanup when nothing was sent, so the next message doesn't carry the images) -> whether the chat page reads back with no attachments.
     An unreadable chat page never counts as cleared; unconfirmed removals are reported by the caller as "may still be there" (the next muse.chat's leftover-attachment gate will block)."""
-    for _ in range(PHOTO_MAX + 2):
+    for _ in range(PHOTO_MAX * 2):
         s = _screen(phone, sleep)
         if s.chat and not s.attachments:
             return True
         if s.attachments:
-            phone.tap(*s.attachments[0])
+            phone.tap(*(_full_buttons(s) or s.attachments)[0])
         sleep(1)
     s = _screen(phone, sleep)
     return s.chat and not s.attachments
+
+
+def _try_remove(phone: Phone, sleep) -> bool:
+    """Cleanup removal: the phone also erroring while removing (call, disconnect) -> treat as not removed, ⛔ never mask the original error."""
+    try:
+        return _remove_attachments(phone, sleep)
+    except Exception:
+        return False
 
 
 def _left(removed: bool) -> str:
     return "已移掉" if removed else "附件没确认移掉,输入框上方可能还留着图(下次发话会先被拦下)"
 
 
-def attach_album(phone: Phone, s: Screen, album: str, n: int | None, sleep) -> Screen:
-    """Chat page -> put album images (tapped in filename order) into the input box as attachments (not sent), reading back exactly N attachments above the box.
+def attach_album(phone: Phone, s: Screen, album: str, n: int | None, sleep) -> tuple[Screen, int]:
+    """Chat page -> put album images (tapped in filename order) into the input box as attachments (not sent), counting exactly N attachments above the box -> (screen then, N).
     Any wrong step: clean up (close picker / remove attachments), then raise BeforeEffectError — send hasn't been tapped, nothing went out."""
     plan = album_plan(phone, album)
     if n is not None and len(plan) != n:
@@ -304,8 +394,13 @@ def attach_album(phone: Phone, s: Screen, album: str, n: int | None, sleep) -> S
         raise BeforeEffectError("聊天页没找到「添加附件」按钮,图没发")
     if s.attachments or norm(s.input_text):
         raise BeforeEffectError("输入框里已有没发的附件 / 草稿,图没发")
+    s = _uncover(phone, s, sleep)             # the chat was scrolled -> re-read button coordinates, draft and attachments from this screen
+    if not s.chat or not s.attach_box:
+        raise BeforeEffectError("聊天页没找到「添加附件」按钮,图没发")
+    if s.attachments or norm(s.input_text):
+        raise BeforeEffectError("输入框里已有没发的附件 / 草稿,图没发")
     x1, y1, x2, y2 = s.attach_box
-    menu_xy = (x1 + MENU_PHOTOS_DX, y1 + MENU_PHOTOS_DY)
+    menu_xy = _menu_xy(s.attach_box)
     _blind_ok(s, menu_xy)
     phone.tap((x1 + x2) // 2, (y1 + y2) // 2)
     sleep(2)
@@ -336,12 +431,45 @@ def attach_album(phone: Phone, s: Screen, album: str, n: int | None, sleep) -> S
     for _ in range(PICK_WAIT):
         sleep(1)
         s = parse(phone.dump())
-        if s.chat and s.input_xy and len(s.attachments) == len(plan):
-            return s
+        if s.chat and s.input_xy and len(s.attachments) >= min(len(plan), STRIP_SHOWS):
+            break
+    got = None
+    if s.chat and s.input_xy:
+        try:
+            got, s = count_attachments(phone, s, sleep)
+        except Exception as e:                                # phone error while dragging: images already attached, remove them first
+            raise BeforeEffectError(f"数附件时出错({type(e).__name__}:{e}),{_left(_try_remove(phone, sleep))},没发") \
+                from None
+        if got == len(plan) and s.input_xy:
+            return s, got
     if s.picker:
         _cancel_picker(phone, _picker(phone, sleep), sleep)
     gone = _remove_attachments(phone, sleep)
-    raise BeforeEffectError(f"点「添加」后输入框上方读回 {len(s.attachments)} 个附件,不是 {len(plan)} 个,{_left(gone)},没发")
+    seen = "数不清有几个附件(附件条读不稳)" if got is None else f"数到 {got} 个附件,不是 {len(plan)} 个"
+    raise BeforeEffectError(f"点「添加」后输入框上方{seen},{_left(gone)},没发")
+
+
+def _covered(s: Screen, xy: tuple[int, int]) -> bool:
+    return any(b[0] <= xy[0] <= b[2] and b[1] <= xy[1] <= b[3] for b in s.clickables)
+
+
+def _menu_xy(attach_box: tuple[int, int, int, int]) -> tuple[int, int]:
+    return attach_box[0] + MENU_PHOTOS_DX, attach_box[1] + MENU_PHOTOS_DY
+
+
+def _uncover(phone: Phone, s: Screen, sleep) -> Screen:
+    """The "照片" menu point covers something clickable (quick replies at the end of Muse's message, seen on device) → scroll the chat back a bit to clear it; swipe only, no taps.
+    ⛔ no swiping while Muse awaits "Allow" (would drag the approval sheet), none while generating; if it can't be cleared, _blind_ok refuses."""
+    for _ in range(UNCOVER_TRIES):
+        if s.approvals or s.streaming or not s.attach_box or not _covered(s, _menu_xy(s.attach_box)):
+            break
+        lo, hi = _lane(s)
+        phone.swipe(540, lo + 20, 540, min(hi, lo + 320))
+        sleep(1.5)
+        s = _screen(phone, sleep)
+        if not s.chat:
+            raise BeforeEffectError("滚开聊天页后读不到它,图没发")
+    return s
 
 
 def _blind_ok(s: Screen, xy: tuple[int, int]) -> None:
@@ -349,7 +477,7 @@ def _blind_ok(s: Screen, xy: tuple[int, int]) -> None:
     or that spot covers something tappable."""
     if s.approvals:
         raise BeforeEffectError("Muse 正在等「允许」,不附图(⛔ 不碰它的审批),没发")
-    if any(b[0] <= xy[0] <= b[2] and b[1] <= xy[1] <= b[3] for b in s.clickables):
+    if _covered(s, xy):
         raise BeforeEffectError("「照片」菜单项的位置在聊天页上压着可点的控件,盲点有风险,图没发")
 
 

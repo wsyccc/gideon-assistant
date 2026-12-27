@@ -50,9 +50,9 @@ def test_pin_off_by_default_for_old_push_signatures(tmp_path):
 
 def test_reply_target_only_for_single_real_conversation():
     # Fails if: feed / notifications / hashed web-path conversation ids / two conversations in one unit get pinned -> reply to the wrong conversation
-    m = {"kind": "消息", "key": "conv:conv.01M3SYH8EBDD76BBW2KA4NJNQ4:api:abc", "reply_to": {"teacher": "Ms. T"}}
-    assert W.reply_target([m]) == {"conv_id": "conv.01M3SYH8EBDD76BBW2KA4NJNQ4", "teacher": "Ms. T"}
+    m = {"kind": "消息", "key": "conv:conv.01EXAMPLECONVERSATION00003:api:abc", "reply_to": {"teacher": "Ms. T"}}
+    assert W.reply_target([m]) == {"conv_id": "conv.01EXAMPLECONVERSATION00003", "teacher": "Ms. T"}
     assert W.reply_target([{"kind": "消息", "key": "conv:1a2b3c4d5e:xyz"}]) is None
     assert W.reply_target([{"kind": "动态", "key": "item:1"}]) is None
-    assert W.reply_target([m, {"kind": "消息", "key": "conv:conv.01M7KQP9BV8SACMW9AADBTQ753:api:x"}]) is None
+    assert W.reply_target([m, {"kind": "消息", "key": "conv:conv.01EXAMPLECONVERSATION00006:api:x"}]) is None
     assert W.reply_target([]) is None

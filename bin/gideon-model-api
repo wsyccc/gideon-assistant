@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# gideon-model-api — read / write API of the model panel for HA: serve starts it, token provisions the key. Runs via the repo .venv.
+# Doc: docs/design/model-panel-api.md.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$ROOT/bin/gideon-python" -m gideon.modelapi "$@"

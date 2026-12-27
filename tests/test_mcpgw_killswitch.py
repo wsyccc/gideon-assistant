@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from gideon import config as C
-from gideon.mcpgw import daily, killswitch as KS
+from gideon.mcpgw import alertflow as AF, daily, killswitch as KS
 from gideon.mcpgw import server as S
 from gideon.mcpgw import tools as T
 from gideon.mcpgw.state import State
@@ -239,19 +239,19 @@ def test_alert_fallback_push_only_when_card_definitely_not_sent(monkeypatch):
         def f(*a, **k):
             raise e
         return f
-    rejected = FeishuError("POST 失败:code=230001")
+    rejected = FeishuError("POST failed: code=230001")
     rejected.api = True
-    proxy502 = FeishuError("POST /im/v1/messages 失败:code=-1 HTTP 502")      # The connector does not tag non-Feishu business codes as api
-    proxyjson = FeishuError("POST /im/v1/messages 失败:code=502 Bad Gateway")
+    proxy502 = FeishuError("POST /im/v1/messages  failed: code=-1 HTTP 502")      # The connector does not tag non-Feishu business codes as api
+    proxyjson = FeishuError("POST /im/v1/messages  failed: code=502 Bad Gateway")
 
     def sent_ok(card, key, **k):
         return "om"
     bark, text = KS.ALERT_BARK_CATEGORY, KS.ALERT_FALLBACK_CATEGORY
     cases = [  # (alex_target, send_card, fallback category (None = no fallback))
         (raising(KeyError("netsec.risk")), sent_ok, bark),                     # Config read fails: Feishu itself unusable -> Bark only
-        (lambda: (_FS(FeishuError("网络错误:URLError")), None), sent_ok, bark),  # Token exchange fails: nothing sent yet, Feishu unusable -> Bark
+        (lambda: (_FS(FeishuError("network error: URLError")), None), sent_ok, bark),  # Token exchange fails: nothing sent yet, Feishu unusable -> Bark
         (lambda: (_FS(), None), raising(rejected), text),                       # Feishu explicitly rejects this card (Feishu is reachable) -> Feishu text
-        (lambda: (_FS(), None), raising(FeishuError("网络错误:TimeoutError")), None),
+        (lambda: (_FS(), None), raising(FeishuError("network error: TimeoutError")), None),
         (lambda: (_FS(), None), raising(json.JSONDecodeError("bad", "", 0)), None),
         (lambda: (_FS(), None), raising(proxy502), None),                       # Reverse proxy non-JSON error (code=-1): Feishu may have accepted it
         (lambda: (_FS(), None), raising(proxyjson), None),                      # Reverse proxy returns JSON {"code": 502}
@@ -289,7 +289,7 @@ def test_serve_drains_queued_alerts_on_stop(monkeypatch, tmp_path):
     gw = SimpleNamespace(alert=alerter, drain=lambda timeout: S.Gateway.drain(SimpleNamespace(_busy=0, alert=alerter), timeout))
     monkeypatch.setattr(cli, "build_gateway", lambda st=None, pw_file=None: (gw, {"server": {"bind": "127.0.0.1", "port": 1}}))
     monkeypatch.setattr(S, "make_http_server", lambda *a: Srv())
-    monkeypatch.setattr(cli, "State", lambda: SimpleNamespace(killed=lambda: False))
+    monkeypatch.setattr(cli, "State", lambda: SimpleNamespace(killed=lambda: False, migrate_profiles=lambda: False))
     with pytest.raises(KeyboardInterrupt):
         cli.main(["serve"])
     assert sent == ["[MCP 入口] t"]
@@ -495,7 +495,7 @@ def test_alert_switched_to_push_replays_via_push_only(monkeypatch, tmp_path):
     #          Before switching to push, record via=push; replay then uses push only (same request_id, executor treats it as a replay)
     from gideon.connectors.feishu import FeishuError
     from gideon.mcpgw import cli
-    rejected = FeishuError("POST 失败:code=230001")
+    rejected = FeishuError("POST failed: code=230001")
     rejected.api = True
     cards, pushes = [], []
     monkeypatch.setattr(KS, "alex_target", lambda: (_FS(), None))
@@ -539,12 +539,12 @@ def test_card_maybe_sent_never_switches_to_push_and_stops_after_dedupe_window(mo
     monkeypatch.setattr(KS, "alex_target", lambda: (_FS(), None))
 
     def timeout(card, key, **k):
-        raise FeishuError("网络错误:TimeoutError")
+        raise FeishuError("network error: TimeoutError")
     monkeypatch.setattr(KS, "send_card", timeout)
     with pytest.raises(FeishuError):
         cli._alert_send("t", "b", "r1", state=dict(st), mark=mark, push=push, now=clock)
     assert st["card_at"] == clock.t
-    rejected = FeishuError("POST 失败:code=230001")
+    rejected = FeishuError("POST failed: code=230001")
     rejected.api = True
 
     def rej(card, key, **k):
@@ -558,7 +558,7 @@ def test_card_maybe_sent_never_switches_to_push_and_stops_after_dedupe_window(mo
     assert pushes == []
     monkeypatch.setattr(KS, "alex_target", lambda: (_FS(), None))
     monkeypatch.setattr(KS, "send_card", lambda card, key, **k: cards.append(key) or "om")
-    clock.t += cli.CARD_DEDUPE_S + 1
+    clock.t += AF.CARD_DEDUPE_S + 1
     cli._alert_send("t", "b", "r1", state=dict(st), mark=mark, push=push, now=clock)   # Past the window: no resend, and not counted as a failure
     assert cards == [] and pushes == []
 
@@ -650,7 +650,7 @@ def test_serve_takes_over_alert_journal_before_opening_the_port(monkeypatch):
     alert = SimpleNamespace(replay=lambda: order.append("replay"), flush=lambda t: True)
     gw = SimpleNamespace(alert=alert, drain=lambda t: True)
     monkeypatch.setattr(cli, "build_gateway", lambda st=None, pw_file=None: (gw, {"server": {"bind": "127.0.0.1", "port": 1}}))
-    monkeypatch.setattr(cli, "State", lambda: SimpleNamespace(killed=lambda: False))
+    monkeypatch.setattr(cli, "State", lambda: SimpleNamespace(killed=lambda: False, migrate_profiles=lambda: False))
 
     class Srv:
         def serve_forever(self):

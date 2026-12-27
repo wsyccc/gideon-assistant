@@ -242,7 +242,52 @@ def test_readback_mismatch_is_unknown(world, tmp_path):
     # Red if: SMTP accepting the mail counts as success without checking Sent
     world.sent_lands = False
     o = run(ex(tmp_path), {"to": TEACHER, "body": BODY})
-    assert o.status == "unknown" and "Sent 里没读到" in o.receipt.verify["error"] and len(world.sent) == 1
+    assert o.status == "unknown" and "Sent 里没读到" in o.receipt.error and len(world.sent) == 1
+
+
+def _waiting_ex(tmp_path, clock, notes):
+    """An executor that can wait (like server: readback tick + checkpoint; an in-memory checkpoint stands in for the NAS PG)."""
+    from contextlib import contextmanager
+
+    from gideon.adapters import flowgraph as FG
+    saver = FG.memory_checkpointer()
+
+    @contextmanager
+    def cp(flow):
+        yield saver
+    reg = C.load(ROOT / "config")
+    return lambda: Executor(reg, Store(tmp_path / "g.db"), lock_dir=tmp_path / "l", now=lambda: clock[0],
+                            allow_disabled=True, allow_any_host=True, checkpointer=cp, can_wait=True,
+                            notify=lambda cap, rec, outcome: notes.append((rec.request_id, outcome)) or "ok")
+
+
+@pytest.mark.parametrize("fault", ["password", "sent_lag"])
+def test_readback_error_waits_then_succeeds_without_resending(world, tmp_path, monkeypatch, fault):
+    # Red if: mail handed to SMTP, but fetching gmail.app_password for readback fails (psql rc=-2) / Sent not landed yet
+    # → reports "outcome unknown" on the spot; or sends again while waiting for the readback
+    from datetime import timedelta
+
+    from gideon.core import writeflow as WF
+    clock, notes = [NOW], []
+    mk = _waiting_ex(tmp_path, clock, notes)
+    calls = {"n": 0}
+
+    def pw():
+        calls["n"] += 1
+        if fault == "password" and calls["n"] == 2:        # 1st call is for sending, 2nd (readback) drops
+            raise G.BeforeEffectError("cannot read secret gmail.app_password: psql rc=-2")
+        return PW
+    monkeypatch.setattr(G, "load_password", pw)
+    world.sent_lands = fault != "sent_lag"
+    o = run(mk(), {"to": TEACHER, "body": BODY})
+    assert o.status == "unknown" and o.pending and "don't resend" in o.message and len(world.sent) == 1
+    if fault == "sent_lag":                                 # a minute later Gmail lands it in Sent
+        world.boxes[G.SENT][300] = bytes(world.sent[0][2])
+    clock[0] = NOW + timedelta(minutes=1)
+    WF.tick(mk())
+    rec = mk().store.get("rid-1")
+    assert rec.status == "succeeded" and rec.verify["to_ok"] is True and len(world.sent) == 1
+    assert notes == [("rid-1", "succeeded")]
 
 
 def test_imap_always_readonly(world, tmp_path):
@@ -362,7 +407,7 @@ def test_sent_substring_hit_does_not_block_send_or_fake_readback(world, tmp_path
     world.sent_lands = False
     o = run(ex(tmp_path), {"to": TEACHER, "body": BODY})
     assert len(world.sent) == 1 and not o.receipt.result.get("already_sent")
-    assert o.status == "unknown" and "Sent 里没读到" in o.receipt.verify["error"]
+    assert o.status == "unknown" and "Sent 里没读到" in o.receipt.error
 
 
 def test_find_msgid_returns_only_exact_matches(world):

@@ -10,7 +10,7 @@ which stopped when the lid closed, so overnight work never happened. The server 
 
 ## Usage
 
-> The dispatch commands below (`tick` / `run` etc.) **run only on the server** (`dispatch.server_gate`); elsewhere rc 2. The main session only enqueues (`backlog add --auto` / `backlog auto <id>`), orders with `backlog prioritize <id> --text P0`, and checks `dispatch status`.
+> The dispatcher is now friday (`dispatch-friday.md`); read "server" below as the dispatch machine. The dispatch commands (`tick` / `run` etc.) **run only on the dispatch machine** (`dispatch.server_gate`); elsewhere rc 2. The main session only enqueues (`backlog add --auto` / `backlog auto <id>`), orders with `backlog prioritize <id> --text P0`, and checks `dispatch status`.
 
 ```bash
 bin/gideon-dev dispatch tick --max 5               # for the scheduler (server cron): start the queue in the background if due
@@ -24,7 +24,7 @@ bin/gideon-dev dispatch run <id> --auth managed    # dispatch by name with manag
 | --- | --- | --- |
 | Scheduled start | `dispatch-queue` in `config/services.toml` (server, cron every 10 min) runs `bin/gideon-dev dispatch tick --max 5` | `dispatch.tick` |
 | Cross-host single flight | besides the local flock, a session-level advisory lock in the NAS gideon DB (key `dblock.KEY`) | `dblock.DbLock` |
-| Managed accounts | server sessions use Claude setup-tokens from the NAS source of truth (same source / cooldown / order as runner tier 3) | `SessionAuth`, `MANAGED_AUTH_HOSTS` |
+| Managed accounts | server sessions use the Claude token from a pool flow ticket (credential files are delivered by friday) | `SessionAuth`, `MANAGED_AUTH_HOSTS` |
 | Memory guard | before each item, MemAvailable in `/proc/meminfo` < `MIN_FREE_MB` (800) -> postpone | `dispatch.Dispatcher._preflight` |
 | Handover / maintenance | `dispatch drain`: stop after the current item, tick doesn't restart; `--off` lifts it | `dispatch.drained` |
 | Reload after pull | autosync sees this pull touched dispatch deps -> drain only; after the current item, the next tick lifts it and resumes | `dispatch.request_reload` / `deploy.reload_stale` |
@@ -67,10 +67,10 @@ and judged a finished item unverified, until someone ran `dispatch drain` manual
 
 - Fixed config dir `<state dir>/agents/claude-home/dispatch`: session JSONL lives under it, so `--resume` finds the same session after an account switch;
   the token goes only through env `CLAUDE_CODE_OAUTH_TOKEN`, never argv / logs (events record only the account name).
-- Before the first round / each continuation, `pick()` chooses the first account not cooling down (`GIDEON_CLAUDE_ACCOUNTS` order, same as runner).
+- `SessionAuth` lets the account pool choose; one ticket per session, settled only at wrap-up: see `dispatch-claude-ticket.md`.
 - Session hits a rate limit: relay cools down the **current account** until the reset time in the session JSONL; another account available sooner -> switch and resume immediately (not a repeat hit); all cooling -> sleep until the earliest reset (chunks <= 60 s, zero requests).
-- Auth failure: force one re-fetch from the source of truth; if the token changed use it, otherwise cool down 6 h and switch; no account works -> block for a human.
-- All accounts cooling before an item -> sleep until the earliest reset (no spinning, no wasted sessions); tick won't start the queue if all are cooling.
+- Auth failure: only report `flow_report auth_failed` to the pool (the pool cools down and switches; ⛔ no local token re-fetch or self-cooldown); no account works -> block for a human.
+- Before starting an item the queue waits until `Wait.until`, and tick postpones launching. `claude_wait_reasons` in `engine_choice` and `wait_reasons` in `accounts_cooling` record the reason per account.
 - Other hosts default to `--auth login`: the account logged in under `config_dir`, as before.
 
 ## Handover

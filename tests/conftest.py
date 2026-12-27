@@ -1,47 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Shared fixtures for the full test suite: pinned local identity + outbound seal.
-
-Outbound seal: tests may never really connect outside (ssh to home machines, HTTP to iCloud / Bark / HA). If a test of a
-household harness slips through, the cost is a really changed calendar or a real push to the family.
-- sockets may only connect to local loopback;
-- subprocesses may not run ssh / scp / rsync / curl / claude / codex / agy / psql / pm2; the only exception: psql to a
-  unix socket in a temp dir (the throwaway PG started by tests/pgtmp.py).
-The backlog is pinned to file mode (GIDEON_BACKLOG_STORE=file): tests never touch the real backlog DB; DB tests use the `pg_cluster` / `pgdb` fixtures.
-pm2: PM2_HOME is pinned under tmp_path; the pm2 CLI auto-starts a God Daemon when none is there, and it outlives the
-cleaned-up tmp (hundreds once piled up on server and ate all memory); tests needing pm2 use the stand-ins `deploy._pm2_jlist` / `_restart_pm2`.
-Verification that needs real connections is "live acceptance", done by hand outside tests and recorded in progress.md.
-"""
+"""Fixtures specific to tests/. The outbound seal and the shared temporary environment are installed by the repo-root conftest.py."""
 from __future__ import annotations
-
-import os
-import socket
-import subprocess
-import tempfile
 
 import pytest
 
-BLOCKED_CMDS = {"ssh", "scp", "rsync", "curl", "wget", "claude", "codex", "agy", "psql", "pm2"}   # agy: runner's read-only consult backend
-# The list from `git rev-parse --local-env-vars`: variables that select "which repo to operate on"; always cleared in tests.
-GIT_LOCAL_ENV = (
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
-    "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
-    "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE",
-    "GIT_COMMON_DIR",
-)
+from tests.agyfake import agy_io  # re-export: agy pool write-channel fixture
+from tests.poolflowfake import fakepool, fp  # re-export: pool flow stand-in fixtures, discovered by pytest via conftest
 
-
-class OutboundBlocked(RuntimeError):
-    pass
-
-
-def _tmp_socket_psql(argv) -> bool:
-    """psql whose -h points to a really existing dir under the system temp dir (= a throwaway PG's unix socket) -> allowed; nothing else."""
-    toks = [str(t) for t in argv]
-    if "-h" not in toks or toks.index("-h") + 1 >= len(toks):
-        return False
-    h = os.path.realpath(toks[toks.index("-h") + 1])
-    roots = {os.path.realpath(tempfile.gettempdir()), os.path.realpath("/tmp")}
-    return os.path.isdir(h) and any(h.startswith(r + os.sep) for r in roots)
+__all__ = ["agy_io", "fakepool", "fp"]
 
 
 @pytest.fixture(scope="session")
@@ -75,8 +41,11 @@ def pg_cluster():
 
 @pytest.fixture
 def pgdb(pg_cluster):
-    """A new DB per test (schema gideon owned by gideon_admin); returns (cluster, DB name)."""
-    return pg_cluster, pg_cluster.new_db()
+    """A new DB per test (schema gideon owned by gideon_admin); returns (cluster, DB name); the DB is dropped after the test
+    (otherwise every PG test leaves a ~9MB / ~300 file DB, one run writes several GB and a flood of file events)."""
+    name = pg_cluster.new_db()
+    yield pg_cluster, name
+    pg_cluster.drop_db(name)
 
 
 #: Fake CalDAV password: calendar write tests get it from the "secret table" via `fake_caldav_pw` and assert it never enters argv.
@@ -93,64 +62,24 @@ def fake_caldav_pw(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _gideon_test_env(monkeypatch, tmp_path):
-    monkeypatch.setenv("GIDEON_HOST_ID", "mac")
+def _pool_classify_replay(monkeypatch):
+    """Failure / rate-limit judging is done by the pool's `classify_text` / `classify_output`; tests replay real replies (tests/poolreplay.py), no pool connection.
+    Tests of "pool unreachable" monkeypatch `poolclient.call` to raise PoolUnreachable themselves."""
+    from gideon.agents import poolclient as _PC
+    from tests import poolreplay as _PR
+    monkeypatch.setattr(_PC, "call", _PR.make_fake(_PC.call))
+    _PC._MEMO.clear()
+    _PC._SETTLED.clear()
+    _PC._USABLE_MEMO.clear()
+    from gideon.agents import poolpick as _PPK
+    _PPK._ORDER_MEMO.clear()
+    monkeypatch.setattr(_PC, "_down_until", 0.0)
+    monkeypatch.setattr(_PC, "_down_n", 0)
+
+
+@pytest.fixture(autouse=True)
+def _gideon_test_env(monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")   # default to a headless sub-session; main-session privilege tests switch to cli themselves
-    monkeypatch.delenv("GIDEON_DISPATCH_SESSION", raising=False)
-    # the plain-language output gate is off by default (old tests' bodies aren't in the three-part form); tests of it monkeypatch.delenv("GIDEON_PLAIN") themselves
-    monkeypatch.setenv("GIDEON_PLAIN", "off")
-    monkeypatch.setenv("GIDEON_BACKLOG_STORE", "file")      # tests never touch the real backlog DB
-    monkeypatch.setenv("GIDEON_STATE_DIR", str(tmp_path / "gideon-state"))
-    monkeypatch.setenv("PM2_HOME", str(tmp_path / "pm2-home"))   # pm2lock's lock file must not be created in the real ~/.pm2
-    # model-account pool seal (model_accounts docs/integration/gideon.md): remove calibration / ledger dir env vars, pin the
-    # host root and state files into tmp_path (set locally, they'd apply real correction factors and make tests vary by machine)
-    for k in ("MODEL_ACCOUNTS_CALIBRATION_DIR", "MODEL_ACCOUNTS_LEDGER_DIR", "MODEL_ACCOUNTS_CLAUDE_STATE",
-              "MODEL_ACCOUNTS_TASKCOST_STATE", "MODEL_ACCOUNTS_KEY_STATE", "MODEL_ACCOUNTS_AGY_STATE",
-              "MODEL_ACCOUNTS_CREDS_CACHE", "MODEL_ACCOUNTS_CODEX_API_HOME", "GIDEON_MODEL_ORDERS_FILE",
-              "GIDEON_CLAUDE_ACCOUNTS", "GIDEON_CODEX_ACCOUNTS"):
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("GIDEON_MODEL_ACCOUNTS_ENV", str(tmp_path / "no-model-accounts.env"))
-    monkeypatch.setenv("AGENTKIT_HOST_ROOT", str(tmp_path / "model-accounts-host"))
-    monkeypatch.setenv("CODEX_AUTO_STATE_DIR", str(tmp_path / "codex-auto-state"))
-    monkeypatch.setenv("ACCOUNT_ORDER", "claude_all claude")
-    monkeypatch.setenv("MODEL_ACCOUNTS_AGY_BIN", str(tmp_path / "no-agy"))
-    monkeypatch.setenv("GIDEON_MISTAKEBOOK_PATH", str(tmp_path / "mistakebook" / "samples.jsonl"))
-    monkeypatch.setenv("GIDEON_MISTAKEBOOK_OFF", "1")
-    # the pool's subscription probe returns fake readings by default (the full suite is sealed; tests of reserve lines / rate limits / D1 live probes inject probe_fn)
-    from model_accounts import claudepool as _CP
-    monkeypatch.setattr(
-        _CP, "_probe",
-        lambda name, token, *, model="", cache=None, now=0.0: {
-            "usable": True, "reply_probe": True, "session_pct": 10.0, "week_pct": 20.0,
-            "week_models": {}, "resets": {}, "reason": "test-ok",
-        },
-    )
-    # When git runs hooks it injects repo-scoped variables (pushing from a worktree -> pre-push carries GIT_DIR pointing at the
-    # real repo); leaking into tests, every `git -C <tmp>` would operate on the real repo instead (seen for real: a real-git
-    # test inside pre-push pushed 7 junk commits to origin main and changed the repo config — origin was a sandbox bare repo then; with the real repo it'd be an incident).
-    for k in GIT_LOCAL_ENV:
-        monkeypatch.delenv(k, raising=False)
-
-    real_connect = socket.socket.connect
-
-    def guarded_connect(self, address):
-        host = address[0] if isinstance(address, tuple) else address
-        if isinstance(host, str) and host not in ("127.0.0.1", "::1", "localhost") and self.family != socket.AF_UNIX:
-            raise OutboundBlocked(f"outbound connections are forbidden in tests: {address}")
-        return real_connect(self, address)
-    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
-
-    real_popen_init = subprocess.Popen.__init__
-
-    def guarded_popen(self, args, *a, **kw):
-        argv0 = args if isinstance(args, str) else (args[0] if args else "")
-        name = os.path.basename(str(argv0).split()[0]) if argv0 else ""
-        if name in BLOCKED_CMDS and not (name == "psql" and not isinstance(args, str) and _tmp_socket_psql(args)):
-            why = "would start an unreapable God Daemon in the temp PM2_HOME; use the stand-in deploy._pm2_jlist" if name == "pm2" else "would connect to a real machine"
-            raise OutboundBlocked(f"running {name} is forbidden in tests ({why})")
-        return real_popen_init(self, args, *a, **kw)
-    monkeypatch.setattr(subprocess.Popen, "__init__", guarded_popen)
-
     # The commit-hygiene claims ledger: tests must never write to the real repo's ledger — fake sessions' claims would block
     # the owner / other sessions on their next commit. Session env vars are cleared too, so results don't depend on where tests run.
     from pathlib import Path
@@ -179,10 +108,12 @@ def _gideon_test_env(monkeypatch, tmp_path):
     # Pinned to None (= undecidable, no guard); low-memory tests inject mem_probe; tests of available_mb itself use the real function captured at import.
     from gideon.dev import dispatch as _DSP
     monkeypatch.setattr(_DSP, "available_mb", lambda: None)
-    # Subscription account retirement takes effect by date (agents/retire.py); tests' fake clocks (NOW mostly after 2027-01) are decoupled from real retirement dates -> empty table by default;
-    # retirement tests monkeypatch.setattr(retire, "RETIRED", retire.SCHEDULE) themselves
-    from gideon.agents import retire as _RT
-    monkeypatch.setattr(_RT, "RETIRED", {})
+    # Subscription account retirement is decided by the pool (`poolclient.usable_names`, pinned to "undecidable" by the root conftest); retirement tests monkeypatch it themselves
+    # A dispatched Codex session asks codex `hooks/list` (starts an app-server child) to trust hooks and read back before starting; tests use a simulator
+    # that judges trust from CODEX_HOME's config.toml (tests/codexhooksim.py). Failure-path tests set CodexSession.hook_query themselves.
+    from gideon.dev import codexdev as _CXD
+    from tests import codexhooksim as _CHS
+    monkeypatch.setattr(_CXD, "default_hook_query", _CHS.query)
     real_claim = _CL.claim
     real_root = _C.REPO_ROOT.resolve()
 

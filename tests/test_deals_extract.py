@@ -67,14 +67,15 @@ def good_offer(**kw) -> dict:
 
 
 def good(**kw) -> dict:
-    d = {"offers": [good_offer()], "lookups": [OFFICIAL], "query": "Chase Sapphire Preferred 100k bonus terms"}
+    d = {"offers": [good_offer()], "lookups": [OFFICIAL], "queries": [], "query": "Chase Sapphire Preferred 100k bonus terms"}
     d.update(kw)
     return d
 
 
 PAGE = {"url": OFFICIAL, "title": "Sapphire Preferred", "kind": "page", "fetched_at": NOW.isoformat(),
         "text": "Earn 100,000 bonus points after you spend $4,000 on purchases in the first 3 months from account opening. Offer ends 12/31/2026."}
-FILL = {"fills": [{"i": 0, "field": "steps.time_limit", "value": "开户后前 3 个月内消费 $4,000", "src": [4]}]}
+FILL = {"judged": [{"n": 4, "same": True, "why": "同一张卡的官方页"}],
+        "fills": [{"i": 0, "field": "steps.time_limit", "value": "开户后前 3 个月内消费 $4,000", "src": [4]}]}
 
 
 class Runner:
@@ -235,12 +236,76 @@ def test_check_fills_only_missing_fields_and_new_materials():
     assert gaps[0] == ["steps.time_limit"]
     new = X.page_materials([PAGE], 4)
     assert X.check_fills(FILL, offers, gaps, new) is None
-    bad = {"fills": [{"i": 0, "field": "reward", "value": "100k 点", "src": [4]}]}
+    J4 = [{"n": 4, "same": True, "why": "同一张卡"}]
+    bad = {"judged": J4, "fills": [{"i": 0, "field": "reward", "value": "100k 点", "src": [4]}]}
     assert "不是 i=0 缺的字段" in X.check_fills(bad, offers, gaps, new)
-    bad = {"fills": [{"i": 0, "field": "steps.time_limit", "value": "3 个月", "src": [1]}]}
-    assert "src 要引这次给的材料编号" in X.check_fills(bad, offers, gaps, new)
-    bad = {"fills": [{"i": 0, "field": "steps.time_limit", "value": "3 个月内消费 $5,000", "src": [4]}]}
+    bad = {"judged": J4, "fills": [{"i": 0, "field": "steps.time_limit", "value": "3 个月", "src": [1]}]}
+    assert "判为同一件事" in X.check_fills(bad, offers, gaps, new)
+    bad = {"judged": J4, "fills": [{"i": 0, "field": "steps.time_limit", "value": "3 个月内消费 $5,000", "src": [4]}]}
     assert "金额「$5,000」" in X.check_fills(bad, offers, gaps, new)
+
+
+def test_check_fills_requires_same_event_judgement_for_every_new_material():
+    # Red if: passes without judging piece by piece "is it the same thing" (a search for "SB" hitting a wikihow abbreviation page, "Rove" hitting a furniture store, still cited to fill fields) / cites a piece judged same=false /
+    # one piece not judged / one piece judged twice
+    offers = [X.normalize(good_offer())]
+    gaps = {0: X.missing(offers[0])}
+    new = X.page_materials([PAGE, {**PAGE, "url": "https://wikihow.example/sb", "title": "SB 缩写词典"}], 4)
+    fill = {"i": 0, "field": "steps.time_limit", "value": "开户后前 3 个月内消费 $4,000", "src": [4]}
+    ok = {"judged": [{"n": 4, "same": True, "why": "同一张卡"}, {"n": 5, "same": False, "why": "缩写词典"}], "fills": [fill]}
+    assert X.check_fills(ok, offers, gaps, new) is None
+    assert "judged 要是列表" in X.check_fills({"fills": [fill]}, offers, gaps, new)
+    assert "judged 少了〔5〕" in X.check_fills({"judged": ok["judged"][:1], "fills": [fill]}, offers, gaps, new)
+    dup = {"judged": [ok["judged"][0], ok["judged"][0], ok["judged"][1]], "fills": [fill]}
+    assert "没判过的新材料编号" in X.check_fills(dup, offers, gaps, new)
+    cites_bad = {"judged": ok["judged"], "fills": [{**fill, "src": [5]}]}
+    assert "判为同一件事" in X.check_fills(cites_bad, offers, gaps, new)
+
+
+def _conflict(**kw):
+    return {"offer": 0, "field": "reward", "point": "两人说的奖励不一样",
+            "claims": [{"n": 1, "says": "100k 点"}, {"n": 3, "says": "12/31 截止"}], **kw}
+
+
+def test_conflicts_check_requires_verbatim_claims_and_distinct_values():
+    # Red if: an invented "quote" not in the material makes a conflict / two identical claims count as a conflict / field not checkable / offer index out of range / point missing
+    m, offers = mats(), [good_offer()]
+    by_n = {x["n"]: x for x in m}
+    assert X.conflicts_problem([_conflict()], offers, by_n) is None
+    assert "里没有" in X.conflicts_problem([_conflict(claims=[{"n": 1, "says": "100k 点"}, {"n": 2, "says": "999 万点"}])], offers, by_n)
+    assert "两个说法一样" in X.conflicts_problem([_conflict(claims=[{"n": 1, "says": "100k 点"}, {"n": 1, "says": "100k  点"}])], offers, by_n)
+    assert "field 只能是" in X.conflicts_problem([_conflict(field="node")], offers, by_n)
+    assert "offer 要是" in X.conflicts_problem([_conflict(offer=3)], offers, by_n)
+    assert "point" in X.conflicts_problem([_conflict(point="")], offers, by_n)
+    assert "至少要两个说法" in X.conflicts_problem([_conflict(claims=[{"n": 1, "says": "100k 点"}])], offers, by_n)
+    d = good(conflicts=[_conflict()])
+    assert X.check(d, m, CAT, {}) is None
+    d = good(conflicts=[_conflict(point="")])
+    assert "point" in X.check(d, m, CAT, {})
+
+
+def test_unresolved_conflict_clears_field_and_writes_caveat_resolved_one_takes_verdict():
+    # Red if: an unresolved conflict still stores one side's claim as true / caveats lack the point and each side's words / a verdict does not overwrite field and source /
+    # a verdict cites a same=false piece / doubtful words not in caveats
+    offers = [X.normalize(good_offer())]
+    cs = X.clean_conflicts([_conflict()])
+    out, recs = X.settle_conflicts(offers, cs, set(), ["sb:Scotiabank 还是 Swagbucks"])
+    assert out[0]["reward"] == "" and out[0]["reward_cad"] is None and "reward" not in out[0]["src"]
+    cav = out[0]["steps"]["caveats"]
+    assert "待核实" in cav and "两人说的奖励不一样" in cav and "100k 点" in cav and "12/31 截止" in cav and "存疑" in cav and "Scotiabank" in cav
+    assert recs[0]["resolved"] is False and offers[0]["reward"] == good_offer()["reward"]          # input not modified
+    new = X.page_materials([PAGE], 4)
+    verdict = {"judged": [{"n": 4, "same": True, "why": "官方页"}], "fills": [],
+               "verdicts": [{"c": 0, "value": "消费 $4,000", "src": [4]}]}
+    assert X.check_fills(verdict, offers, {}, new, conflicts=cs) is None
+    out2, done = X.apply_verdicts(offers, cs, verdict["verdicts"])
+    assert done == {0} and out2[0]["reward"] == "消费 $4,000" and out2[0]["src"]["reward"] == [4]
+    out3, recs3 = X.settle_conflicts(out2, cs, done, [])
+    assert out3[0]["reward"] == "消费 $4,000" and recs3[0]["resolved"] is True and "待核实" not in out3[0]["steps"].get("caveats", "")
+    bad = {**verdict, "judged": [{"n": 4, "same": False, "why": "不相干"}]}
+    assert "判为同一件事" in X.check_fills(bad, offers, {}, new, conflicts=cs)
+    assert "c 要是矛盾表里的编号" in X.check_fills({**verdict, "verdicts": [{"c": 5, "value": "x", "src": [4]}]}, offers, {}, new, conflicts=cs)
+    assert "金额「$5,000」" in X.check_fills({**verdict, "verdicts": [{"c": 0, "value": "$5,000", "src": [4]}]}, offers, {}, new, conflicts=cs)
 
 
 # ---------------------------------------------------------------- to KB.put
@@ -266,11 +331,11 @@ def test_to_put_field_sources_and_not_found():
 # ---------------------------------------------------------------- model chain
 
 def test_agent_codex_then_claude_default_tier_no_qwen_tools_none():
-    # Fails if: Qwen tried first (chain is Codex -> Claude) / codex.default tier not used / tools enabled / no fallback to Claude when Codex fails
-    ag, r = agent("unavailable", good())
+    # Fails if: Qwen tried first (chain is Codex -> agy -> Claude) / codex.default tier not used / tools enabled / no fallback to the next tier when Codex fails
+    ag, r = agent("unavailable", "unavailable", good())
     data, note = ag(X.prompt(mats(), CAT, {}, TODAY), lambda d: X.check(d, mats(), CAT, {}), X.KEYS)
     assert data == good() and note.startswith("claude")
-    assert [c[0] for c in r.calls] == [("codex",), ("claude",)]
+    assert [c[0] for c in r.calls] == [("codex",), ("agy",), ("claude",)]
     assert all(t.tier == "default" and t.tools == "none" and t.priority == "background" for _c, t in r.calls)
 
 
@@ -282,17 +347,17 @@ def test_agent_retries_same_tier_with_reason_then_next_tier():
     data, note = ag(X.prompt(mats(), CAT, {}, TODAY), lambda d: X.check(d, mats(), CAT, {}), X.KEYS)
     assert data == good() and "第 2 次" in note and "之前:codex:不合格" in note
     assert "被代码核对打回" in r.calls[1][1].prompt and "$4,000" in r.calls[1][1].prompt
-    ag, r = agent(bad, bad, bad, bad)
+    ag, r = agent(*[bad] * (3 * X.TIER_TRIES))
     data, note = ag(X.prompt(mats(), CAT, {}, TODAY), lambda d: X.check(d, mats(), CAT, {}), X.KEYS)
-    assert data is None and len(r.calls) == 2 * X.TIER_TRIES and "不合格" in note
+    assert data is None and len(r.calls) == 3 * X.TIER_TRIES and "不合格" in note
 
 
 def test_agent_skips_claude_when_prompt_too_big(monkeypatch):
     # Fails if: claude still invoked past the single-argument size limit (E2BIG; fallback cannot start and burns quota)
     monkeypatch.setattr(X, "PROMPT_MAX_BYTES", 100)
-    ag, r = agent("timeout")
+    ag, r = agent("timeout", "timeout")              # codex / agy both time out (agy's own single-argument limit is judged in agy.py)
     data, note = ag("x" * 200, lambda d: None, X.KEYS)
-    assert data is None and len(r.calls) == 1 and "超过命令行单参数" in note
+    assert data is None and len(r.calls) == 2 and "超过命令行单参数" in note
 
 
 def test_agent_scrubs_prompt_for_cloud():
@@ -343,7 +408,7 @@ def test_extract_enrich_failure_still_ok_and_agent_failure_not_ok():
         raise OSError("down")
     rec = X.extract(mats(), agent=ag, cat=CAT, known={}, today=TODAY, enrich=boom, log=lambda m: None)
     assert rec["ok"] and rec["offers"][0]["steps"].get("time_limit") is None and rec["pages"] == []
-    ag, _ = agent("unavailable", "unavailable")
+    ag, _ = agent("unavailable", "unavailable", "unavailable")      # all three tiers (codex -> agy -> claude) fail
     rec = X.extract(mats(), agent=ag, cat=CAT, known={}, today=TODAY)
     assert not rec["ok"] and rec["why"]
 
@@ -654,10 +719,10 @@ def test_process_failure_counts_tries_then_gives_up_and_skips_non_offers(dbs):
     # Fails if: done recorded without a successful extraction / unbounded retries / non-offer threads re-extracted forever
     kb, store = dbs
     row = add_thread(store)
-    ag, _ = agent("unavailable", "unavailable")
+    ag, _ = agent("unavailable", "unavailable", "unavailable")
     got = IG.process(row, kb=kb, store=store, agent=ag, enrich=None, now=NOW, max_tries=2, log=lambda m: None)
     assert got["status"] == "failed" and got["tries"] == 1 and not kb.offers()
-    ag, _ = agent("unavailable", "unavailable")
+    ag, _ = agent("unavailable", "unavailable", "unavailable")
     got = IG.process(got, kb=kb, store=store, agent=ag, enrich=None, now=NOW, max_tries=2, log=lambda m: None)
     assert got["status"] == "gave_up" and store.todo(5, 2) == []
     ag, _ = agent(good(offers=[], lookups=[], query=""))
@@ -841,7 +906,7 @@ def test_cli_collect_and_run_and_show(dbs, tmp_path, monkeypatch):
     rogers = {"offers": [{"node": "telecom/rogers", "same_as": "", "merchant": "Rogers", "title": "Rogers 携号转网月费减 $20",
                           "content": "携号转网每月减 $20/mo", "conditions": "", "reward": "", "reward_cad": None, "start_day": "",
                           "end_day": "", "regions": ["CA"], "says_ended": False, "steps": {"apply": "携号转网到 Rogers"},
-                          "src": {"merchant": [1], "title": [1], "content": [1], "steps.apply": [1]}}], "lookups": [], "query": ""}
+                          "src": {"merchant": [1], "title": [1], "content": [1], "steps.apply": [1]}}], "lookups": [], "queries": [], "query": ""}
     ag, _ = agent(rogers)
     pages = []
 
@@ -884,7 +949,7 @@ def test_deals_kb_ingest_service_registered_on_server_after_watch():
     ing, watch = sv["deals-kb-ingest"], sv["deals-watch"]
     assert ing.host == "server" and ing.owner == "gideon-deals" and ing.kind == "cron"
     assert ing.command.endswith("services/deals_kb/ingest.py run")
-    assert ing.schedule.split()[0] != watch.schedule.split()[0]
+    assert ing.follows == "deals-watch" and ing.follow_min > 0          # offset follows deals-watch a few minutes later
 
 
 def test_load_config_real_and_validation(tmp_path):
@@ -1067,24 +1132,24 @@ def test_all_offers_rejected_marks_failed_not_done(dbs, monkeypatch):
 
 # ---------------------------------------------------------------- WeChat group conversation block (iPad backup route)
 
-CHAT = {"group": "郑老师VIP群", "first_id": 5, "last_id": 7, "msgs": [
+CHAT = {"group": "示例VIP群", "first_id": 5, "last_id": 7, "msgs": [
     {"n": 5, "svr": "905", "at": "2026-11-25T18:00:00+00:00", "who": "群友A", "mine": False, "text": "CT 礼卡 8 折", "own": "CT 礼卡 8 折",
-     "url": "wechat:郑老师VIP群:905"},
+     "url": "wechat:示例VIP群:905"},
     {"n": 6, "svr": "", "at": "2026-11-25T18:05:00+00:00", "who": "群友B", "mine": False, "text": "  ", "own": "", "url": ""},
     {"n": 7, "svr": "907", "at": "2026-11-25T18:10:00+00:00", "who": "本号", "mine": True,
-     "text": "还能用", "own": "还能用", "url": "wechat:郑老师VIP群:907",
-     "q": {"who": "群友A", "text": "CT 礼卡 8 折", "svr": "905", "at": "2026-11-25T18:00:00+00:00", "url": "wechat:郑老师VIP群:905"}}]}
+     "text": "还能用", "own": "还能用", "url": "wechat:示例VIP群:907",
+     "q": {"who": "群友A", "text": "CT 礼卡 8 折", "svr": "905", "at": "2026-11-25T18:00:00+00:00", "url": "wechat:示例VIP群:905"}}]}
 
 
 def test_chat_materials_one_per_message_with_wechat_source():
     # Fails if: WeChat block yields no material (ingest gave_up) / empty messages take ids / provenance not wechat:<group>:<msg id> / labels lack speaker alias / local time
     mats = X.chat_materials(CHAT)
-    assert [m["n"] for m in mats] == [1, 2] and [m["url"] for m in mats] == ["wechat:郑老师VIP群:905", "wechat:郑老师VIP群:907"]
+    assert [m["n"] for m in mats] == [1, 2] and [m["url"] for m in mats] == ["wechat:示例VIP群:905", "wechat:示例VIP群:907"]
     from gideon.timeutil import home_tz
     local = datetime(2026, 11, 25, 18, 0, tzinfo=timezone.utc).astimezone(home_tz()).strftime("%m-%d %H:%M")
-    assert mats[0]["label"] == f"微信群「郑老师VIP群」群友A({local})" and mats[1]["own"] == "还能用"
+    assert mats[0]["label"] == f"微信群「示例VIP群」群友A({local})" and mats[1]["own"] == "还能用"
     assert mats[1]["label"].endswith("(回复〔1〕)")                 # the quoted message is in this block: point to it, do not copy it again
-    rows = {"meta": {"chat": CHAT}, "url": "wechat:郑老师VIP群:907", "kind": "wechat"}
+    rows = {"meta": {"chat": CHAT}, "url": "wechat:示例VIP群:907", "kind": "wechat"}
     assert [m["text"] for m in IG.materials_of(rows)] == [m["text"] for m in mats]
     with pytest.raises(X.ExtractError):
         X.chat_materials({"group": "g", "msgs": [{"n": 1, "text": " "}]})
@@ -1098,8 +1163,8 @@ def test_chat_materials_keep_newest_within_budget():
     assert mats[-1]["url"] == "wechat:g:9" and "wechat:g:1" not in {m["url"] for m in mats}
     assert sum(len(m["text"]) for m in mats) <= X.MATERIAL_MAX
     # labels/provenance count toward the budget: 120 short messages + long message ids must not exceed the limit
-    many = {"group": "郑老师VIP群", "msgs": [{"n": i, "at": "2026-11-25T18:00:00+00:00", "who": "群友A", "text": "y" * 60,
-                                              "url": f"wechat:郑老师VIP群:{10 ** 18 + i}"} for i in range(120)]}
+    many = {"group": "示例VIP群", "msgs": [{"n": i, "at": "2026-11-25T18:00:00+00:00", "who": "群友A", "text": "y" * 60,
+                                              "url": f"wechat:示例VIP群:{10 ** 18 + i}"} for i in range(120)]}
     assert sum(len(m["text"]) + len(m["label"]) + len(m["url"]) for m in X.chat_materials(many)) <= X.MATERIAL_MAX
 
 
@@ -1131,3 +1196,86 @@ def test_chat_materials_reply_target_trimmed_keeps_quote():
     mats = X.chat_materials({"group": "g", "msgs": msgs})
     assert "wechat:g:3" in {m["url"] for m in mats} and any(m["text"] == "老规则 摘要" for m in mats)
     assert sum(len(m["text"]) + len(m["label"]) + len(m["url"]) for m in mats) <= X.MATERIAL_MAX
+
+
+def test_judged_same_is_per_offer_page_for_a_cannot_fill_b():
+    # Red if: a page judged the same thing as A can fill B's fields / settle B's conflicts (mixing events and countries); with several offers, same without i passes
+    a = X.normalize(good_offer(steps={"apply": "官网申请", "link": OFFICIAL, "requirement": "开卡 3 个月内消费 $4,000",
+                                        "payout": "账单日后两周到账", "caveats": "5/24 超了的别申"}))
+    b = X.normalize(good_offer(merchant="Amex", title="Amex Gold 开卡奖励"))
+    offers, gaps = [a, b], {0: ["steps.time_limit"], 1: ["steps.time_limit"]}
+    new = X.page_materials([PAGE], 4)
+    fill = {"i": 1, "field": "steps.time_limit", "value": "3 个月", "src": [4]}
+    only_a = {"judged": [{"n": 4, "same": True, "why": "A 的官方页", "i": [0]}], "fills": [fill]}
+    assert "判为同一件事" in X.check_fills(only_a, offers, gaps, new)
+    no_i = {"judged": [{"n": 4, "same": True, "why": "同一张卡"}], "fills": [fill]}
+    assert "要写 i" in X.check_fills(no_i, offers, gaps, new)
+    both = {"judged": [{"n": 4, "same": True, "why": "两条都是", "i": [0, 1]}], "fills": [fill]}
+    assert X.check_fills(both, offers, gaps, new) is None
+    # with a single offer i may be omitted
+    assert X.check_fills({"judged": [{"n": 4, "same": True, "why": "同一张卡"}], "fills": []}, [a], {0: ["steps.time_limit"]}, new) is None
+    # conflict verdicts are checked by that offer's i too
+    cs = X.clean_conflicts([_conflict(offer=1)])
+    v = {"judged": [{"n": 4, "same": True, "why": "A 的官方页", "i": [0]}], "fills": [],
+         "verdicts": [{"c": 0, "value": "消费 $4,000", "src": [4]}]}
+    assert "判为同一件事" in X.check_fills(v, offers, {}, new, conflicts=cs)
+
+
+def test_conflict_cannot_blank_required_title_or_merchant():
+    # Red if: the model reports title / merchant as a conflicting field, settling clears a required field and KB.put rejects the whole entry
+    assert "title" not in X.CONFLICT_FIELDS and "merchant" not in X.CONFLICT_FIELDS
+    assert "field 只能是" in X.conflicts_problem([_conflict(field="title")], [X.normalize(good_offer())],
+                                                    {1: {"n": 1, "text": "100k 点"}, 3: {"n": 3, "text": "12/31 截止"}})
+
+
+def test_verdict_date_before_start_and_reward_cad_and_caveat_truncation():
+    # Red if: end_day earlier than start_day after a verdict still passes / old reward_cad and source remain after a reward verdict / a new warning is swallowed by 1200 chars of old notes
+    o = X.normalize(good_offer(start_day="2026-12-20", end_day="2027-01-31", reward="C$200", reward_cad=200))
+    new = X.page_materials([{**PAGE, "text": "Offer ends 12/01/2026. Earn C$300 bonus."}], 4)
+    cs = X.clean_conflicts([_conflict(field="end_day")])
+    j = [{"n": 4, "same": True, "why": "官方页"}]
+    bad = {"judged": j, "fills": [], "verdicts": [{"c": 0, "value": "2026-12-01", "src": [4]}]}
+    assert "晚于 end_day" in X.check_fills(bad, [o], {}, new, conflicts=cs)
+    cs2 = X.clean_conflicts([_conflict(field="reward")])
+    out, done = X.apply_verdicts([o], cs2, [{"c": 0, "value": "C$300", "src": [4]}])
+    assert out[0]["reward"] == "C$300" and out[0]["reward_cad"] is None and "reward_cad" not in out[0]["src"] and done == {0}
+    long_old = X.normalize(good_offer())
+    long_old["steps"]["caveats"] = "旧" * 1200
+    res, _ = X.settle_conflicts([long_old], X.clean_conflicts([_conflict()]), set(), [])
+    assert res[0]["steps"]["caveats"].startswith("⚠待核实") and len(res[0]["steps"]["caveats"]) <= X.STEP_CAP
+
+
+def test_quoted_images_are_marked_unread_too():
+    # Red if: an image quoted from outside the block still has q.text "〔图片〕" and the prompt does not show it was unread
+    chat = {"group": "g", "msgs": [{"n": 1, "who": "阿甲", "at": NOW.isoformat(), "text": "看这个", "svr": "9",
+                                      "q": {"who": "阿乙", "text": "〔图片〕", "svr": "5", "at": NOW.isoformat()}}]}
+    mats = X.chat_materials(chat)
+    assert all(X.IMAGE_MARK not in m["text"] for m in mats) and any(X.IMAGE_UNREAD in m["text"] for m in mats)
+
+
+def test_fills_and_verdicts_together_cannot_invert_the_date_span():
+    # Red if: fills add end_day and verdicts change start_day, each passing against the old other end, together start_day is after end_day and KB.put rejects the entry
+    o = X.normalize(good_offer(start_day="2026-12-01", end_day=""))
+    o["src"].pop("end_day", None)
+    new = X.page_materials([{**PAGE, "text": "Starts 12/20/2026. Offer ends 12/10/2026."}], 4)
+    cs = X.clean_conflicts([_conflict(field="start_day")])
+    gaps = {0: ["end_day"]}
+    data = {"judged": [{"n": 4, "same": True, "why": "官方页"}],
+            "fills": [{"i": 0, "field": "end_day", "value": "2026-12-10", "src": [4]}],
+            "verdicts": [{"c": 0, "value": "2026-12-20", "src": [4]}]}
+    assert "合起来" in X.check_fills(data, [o], gaps, new, conflicts=cs)
+    ok = {**data, "verdicts": []}
+    assert X.check_fills(ok, [o], gaps, new) is None
+
+
+def test_caveats_is_not_a_conflict_field():
+    # Red if: the model reports caveats as a conflicting field and clearing it also deletes the to-be-verified warning just written
+    assert "steps.caveats" not in X.CONFLICT_FIELDS
+
+
+def test_same_field_conflict_may_only_be_reported_once():
+    # Red if: two conflicts on the same field of one offer: an unsettled one clears the other's verified value; with both settled the later overwrites the earlier
+    a, b = _conflict(), _conflict(point="又一个矛盾")
+    by_n = {1: {"n": 1, "text": "100k 点"}, 3: {"n": 3, "text": "12/31 截止"}}
+    assert X.conflicts_problem([a], [X.normalize(good_offer())], by_n) is None
+    assert "只许报一次" in X.conflicts_problem([a, b], [X.normalize(good_offer())], by_n)

@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """swscan stage 5: after successful upgrades, notify dev-harness via its handoff entry point `bin/upgrade-handoff`,
-plus one heartbeat per sweep. Gideon only reports: whether the software matters to dev-harness is its call
-("unrelated" also counts as done). Never import dev-harness code; only call its CLI.
+plus one heartbeat per sweep. Once dev-harness is dormant / retired (`devharnesscut.dormant_reason`) the whole step is
+skipped: no entry call (nobody takes it / it only answers dormant), no "entry broken" push. Gideon only reports: whether
+the software matters to dev-harness is its call ("unrelated" also counts as done). Never import dev-harness code; only call its CLI.
 Retry contract (per the dev-harness handoff spec): rc0 = done; rc1 = not done, keep in pending and resend unchanged
 next run; rc2 = bad arguments, drop and record; rc4 / anything else (255, 127...) = entry point broken, keep pending
 and push one alert (once per batch). Commands are injected; tests spawn no processes."""
@@ -14,6 +15,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from .. import devharnesscut
 from .logship import state_root
 
 SEVERE = ("critical", "high")
@@ -116,6 +118,15 @@ def run_handoffs(hosts: dict[str, dict], cfg: dict, *, now: float | None = None,
     binp = os.path.expanduser(hc["bin"])
     path = path or state_file()
     now = time.time() if now is None else now
+    why = devharnesscut.dormant_reason(cfg, now=now)
+    if why:   # dev-harness dormant / retired after 12-31: nobody takes the entry (or it only answers dormant), so don't call it or report it broken
+        try:   # read only: pending entries stay in the state file and are not resent (entry gone); the count goes in the result for the summary
+            dropped = len(json.loads(path.read_text(encoding="utf-8")).get("pending", {})) if path.exists() else 0
+        except (OSError, ValueError, AttributeError):
+            dropped = 0
+        return {"sent": 0, "done": [], "retry": [], "invalid": [], "broken": [], "heartbeat": "",
+                "upgraded": len(entries_from_fixes(hosts)), "pending_left": dropped,
+                "owned": owned_by_dev_harness(hosts), "retired": True, "why": why}
     st = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     pending: dict[str, dict] = st.get("pending", {})
     invalid: dict[str, str] = st.get("invalid", {})

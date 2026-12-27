@@ -48,6 +48,7 @@ judge(name="calendar.events", situation="...", evidence="...", today=d) -> dict
 - **`school-calendar-watch` reminder generation**: additionally scan with `possibly_closure_event`; hits go to `judge()`
   and the verdict is appended to the Bark body (`message()` / `request_id_for()` gain optional params; omitted = old
   behaviour). Push even when `worthy` is empty but `fallback` is not.
+- Queries of the read-only tier are not judged (`family-readonly.md`).
 
 ## Why not "swallow every exception"
 

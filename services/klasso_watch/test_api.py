@@ -250,7 +250,7 @@ def test_api_alert_same_day_merged_with_search_alert(tmp_path):
 
 # Replay of an API-jitter incident: seen.json holds only one earlier API message for this conversation; at 12:00 the API was not captured and the right pane only yielded "Messages",
 # which used to push an empty "Klasso message (no body)" to the family and alert immediately; from 12:15 the API recovered with the same message id
-CID_1122 = "conv.01M7KQP9BV8SACMW9AADBTQ753"
+CID_1122 = "conv.01EXAMPLECONVERSATION00006"
 T_1122 = "person.00000000-0000-4000-8000-000000000002"
 DAY_1122, AT_1200 = date(2026, 11, 22), datetime(2026, 11, 22, 19, 0, tzinfo=timezone.utc)
 
@@ -927,3 +927,79 @@ def test_new_conversation_message_spools_whole_conversation_for_convo_cal(tmp_pa
     assert got[-1] == (CID, ["msg.OLD", "msg.NEW"])
     run([conv("D", [OLD, NEW])])                               # deliver every round even without new messages (retries a failed delivery; convo-cal doesn't rewrite unchanged content)
     assert len(got) == 3
+
+
+# ---------------------------------------------------------------- shared handled ledger
+
+LONG = gmsg("msg.LONG", "Dear K2 Families, we are excited to share some wonderful news about our grade two teacher today.",
+            "2026-10-31T01:00:00.100")
+
+
+def _run_with_ledger(e, convs, lg):
+    d = {"feed": "Post Feed\n", "notifications": "Notifications\n", "convs": convs, "conv_sigs": [c["sig"] for c in convs], "feed_images": []}
+    return W.run(fetch=lambda known: d, summarize=e.summarize, push=e.push, state_path=e.state, today=TODAY,
+                 sleep=lambda s: None, download=e.download, alert_push=e.alert, now=lambda: NOW, ledger=lg)
+
+
+def test_pushed_message_snippet_recorded_for_gmail(tmp_path):
+    # Red if: pushed messages are not recorded in the ledger → Gmail's Klasso notification mail can only be matched by time window (missed ones were pushed again)
+    from gideon.msgentry import ledger as L
+    lg = lambda: L.open_ledger(tmp_path / "ledger.json", now=NOW.timestamp())
+    e = Env(tmp_path)
+    _run_with_ledger(e, [conv("A", None)], lg)
+    _run_with_ledger(e, [conv("B", [OLD])], lg)
+    _run_with_ledger(e, [conv("C", [OLD, LONG])], lg)
+    assert len(e.pushed) == 1
+    with lg() as led:
+        text = '"Ms. Teacher: Dear K2 Families, we are excited to share some wonderful news about our grade two teacher today."'
+        assert led.snip_hit(text, by="klasso", refs=[CID])                     # recorded under this conversation (Gmail checks the conversation the mail links to)
+        assert not led.snip_hit(text, by="klasso", refs=["conv.OTHERCONV0001"])
+
+
+def test_snippet_not_recorded_when_push_incomplete_and_images_never_covered(tmp_path):
+    # Red if: snippets recorded on unknown / partial push (Gmail swallows that notification mail as pushed); an item with an image is "covered" by the text-only mail fallback (image lost)
+    from gideon.msgentry import ledger as L
+    lg = lambda: L.open_ledger(tmp_path / "ledger.json", now=NOW.timestamp())
+    e = Env(tmp_path)
+    e.push = lambda t, b, rid, images=(): e.pushed.append((t, b)) or "unknown"
+    _run_with_ledger(e, [conv("A", None)], lg)
+    _run_with_ledger(e, [conv("B", [OLD])], lg)
+    _run_with_ledger(e, [conv("C", [OLD, LONG])], lg)
+    with lg() as led:
+        assert led.snip_hit("Dear K2 Families, we are excited to share some wonderful news about our grade two teacher today.",
+                            by="klasso") is None
+        led.add_body("Dear K2 Families, we are excited to share some wonderful news about our grade two teacher today.", by="gmail-fallback", ref=CID)
+    item = {"kind": "消息", "key": f"conv:{CID}:api:x", "snip_texts": ["Dear K2 Families, we are excited to share some wonderful news "
+                                                                     "about our grade two teacher today."]}
+    assert W.snip_ref(item) == CID and W.snip_covered(item, lg)
+    assert not W.snip_covered({**item, "images": ["https://x/1.jpg"]}, lg)
+
+
+def test_message_already_pushed_by_gmail_fallback_not_pushed_again(tmp_path):
+    # Red if: Gmail already pushed the same item via the notification mail and klasso-watch pushes it again after reading (two copies); and what it pushed must not serve as Gmail evidence (goes to unpushed)
+    from gideon.msgentry import ledger as L
+    lg = lambda: L.open_ledger(tmp_path / "ledger.json", now=NOW.timestamp())
+    e = Env(tmp_path)
+    _run_with_ledger(e, [conv("A", None)], lg)
+    _run_with_ledger(e, [conv("B", [OLD])], lg)
+    with lg() as led:
+        led.add_body("Klasso: Ms. Teacher: Dear K2 Families, we are excited to share some wonderful news about our grade two teacher "
+                     "today. https://app.klasso.example/messaging_app_redirect/c/conv.TESTCONV0001/", by="gmail-fallback", ref=CID)
+    _run_with_ledger(e, [conv("C", [OLD, LONG])], lg)
+    assert e.pushed == []
+    st = json.loads(e.state.read_text())
+    assert any(k.startswith(f"sent:{CID}|") and "2026-10-31T01:00" in k for k in st["unpushed"])
+    _run_with_ledger(e, [conv("D", [OLD, LONG])], lg)                    # recorded as seen: not pushed next round either
+    assert e.pushed == []
+
+
+def test_preview_only_message_not_recorded_nor_covered():
+    # Red if: the API gave only a preview (full text unread) yet it is recorded as full text → Gmail's full mail hits the preview and skips; or the preview is "covered" by the fallback body and not pushed
+    item = {"kind": "消息", "key": f"conv:{CID}:api:x", "snip_texts": [], "snip_preview": True, "text": "Dear K2 Families, we are excited"}
+    assert W.snip_texts(item) == []
+    from gideon.msgentry import ledger as L
+    lg = L.memory_ledger(now=NOW.timestamp())
+    with lg() as led:
+        led.add_body("Dear K2 Families, we are excited to share some wonderful news about our grade two teacher today.",
+                     by="gmail-fallback", ref=CID)
+    assert not W.snip_covered({**item, "snip_texts": ["Dear K2 Families, we are excited to share some wonderful news"]}, lg)

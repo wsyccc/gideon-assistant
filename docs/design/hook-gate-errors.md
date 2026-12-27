@@ -36,7 +36,7 @@ the hole was an earlier gate's exception short-circuiting the write gates.
 3. **Errors while judging -> block** (`hooks._domain_gates`): ConfigError -> `hooks.REGISTRY_BROKEN_WHY` ("registry unreadable", with the fix:
    check `bin/gideon-dev gen` output; domain dev sessions only change their own entries); other exceptions (malformed service registrations
    crashing the "own territory" check, card read errors) -> `hooks.GATE_CRASH_WHY` ("undecidable", ⛔ not described as a broken registry, ⛔ not
-   treated as "not blocked"); both prefixed `Gideon 协调闸:` (coordination gate; counted as domain-coord in the deny ledger). Any exception in interactive
+   treated as "not blocked"); both prefixed `Gideon coordination gate:` (counted as domain-coord in the deny ledger). Any exception in interactive
    main-session ssh bookkeeping is only logged to errors.log, and `gideon run` in the same command is still judged. With an unreadable expert
    registry, sessions declaring an `agent_type` can't be identified (the reading gate can't apply), so touching `gideon run` / ssh
    (`DG.touches_domain`) is blocked too; top-level `--agent gideon-dev` and sessions without agent_type are unaffected. Any exception reading
@@ -44,6 +44,24 @@ the hole was an earlier gate's exception short-circuiting the write gates.
 4. **A crash in the forbidden-command / shell discipline gates skips only them**: `bash_violation` is wrapped; unexpected exceptions are logged to
    errors.log and return an empty string, and the caller continues to the write gates. The "hook crash fails open" principle stands, narrowed from
    "the whole command" to "the crashing gate"; a crash in the write gates themselves still fails open at the entry point.
+
+## A dispatch worktree stuck on a rebase conflict
+
+`hookrecovery` loads before the write-gate modules. When an in-repo import raises `SyntaxError`, the block text shows file, line and how to recover.
+Pre-hooks still allow a single `git status`, `git diff`, `git rebase --abort` / `--continue`, `backlog block` or `relay block`, so the state can be
+inspected, the rebase aborted or continued, or the blocker recorded. Other pre-write operations and compound shell commands stay blocked. agy uses a
+native JSON decision. `git restore --ours` / `--theirs` may take one side of the failing file back in this worktree; once it parses, edit and stage
+through the normal write gates. `relay block` persists through a lightweight state module and `backlog block` needs neither the hooks nor the relay
+engine. After recovery the next hook call loads the write gates again.
+
+Dispatch on the server counts finished rounds. After three resumes in a row without tool progress, or three rounds leaving the same Python rebase
+conflict, relay writes blocked and stops resuming. Progress is judged by the tool results new to each round; reply updates and UUID changes alone
+don't count. Git conflicts are judged by the worktree's rebase state, unmerged Python files and the actual diff; progress restarts the count.
+After checking the branch belongs to this item, dispatch self-heal runs `git rebase --abort` in the separate worktree, and redispatches only once the
+original branch, original commit and absence of the conflict are read back. Automatic abort is only triggered by relay's stop: it needs the session
+lock, the item still open, the same stop point, no replayed commits or ignored files that would be overwritten, and a worktree and index matching
+Git's `AUTO_MERGE`. One attempt per original commit and upstream. With existing resolutions, a failed recovery or the same conflict again, the
+worktree and park are kept for the main session.
 
 ## Limits
 

@@ -176,36 +176,56 @@ host = "Alex@10.0.1.136"
 [[fleet]]
 id = "mac"
 # Via Tailscale (reachable away from home too); server's dedicated key is restricted on the Mac to from=server, no forwarding.
-ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", "~/.ssh/id_ed25519_gideon", "alex@10.100.58.59"]
+ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", "~/.ssh/id_ed25519_gideon", "alex@10.100.0.2"]
 repo = "~/Personal/Gideon"
 optional = true
 
-# Stage 5: after successful upgrades, notify via dev-harness's handoff entry point (relevance / DMs / dispatch are
-# its business), plus one heartbeat per sweep. The entry point lives on server (fleet only runs there).
-# Never import dev-harness code; only call this CLI (spec: docs/design/upgrade-handoff.md in the acme_auto repo).
+# Part 5: after a successful upgrade, notify through dev-harness's handoff entry (deciding relevance / DM / dispatch is theirs); one heartbeat after each patrol round.
+# The entry is local to server (fleet runs only there); ⛔ no import of dev-harness code, only this CLI (doc: docs/design/upgrade-handoff.md in the dev_harness repo).
+# retire_after: dev-harness stops on 12-31; from that day (UTC) don't call the entry and don't push "entry broken".
 [handoff]
-bin = "~/acme_auto/bin/upgrade-handoff"
+bin = "~/dev_harness/bin/upgrade-handoff"
+retire_after = "2026-12-31"
 
-# Stage 6: global software (node / codex / claude / gh / pm2). Design docs/design/swscan-global.md; code swscan_global.py.
-# Policy: a newer version within the same major (incl. 0.x, e.g. 0.163 -> 0.165) auto-upgrades; a major change
-# (claude 2 -> 3) is only pushed to the owner for approval.
-# Only auto_hosts get changed; scan_only_hosts (friday: model host only) are scanned, new versions reported for dev-harness.
-# {to}/{prev} in steps = target / pre-upgrade version; one argv per step; no upgrade = report only;
-# no rollback = on failure report without rolling back.
-# pm2 / node are permanently report-only and upgraded by dev-harness: the pm2 daemon is shared, and dev-harness owns
-# the daemon swap (pm2-node-migrate upgrade, lock ~/.pm2/dev-harness-mutate.lock). Gideon never upgrades pm2 / node
-# or runs pm2 save. Code recognizes them by name (swscan_global.DEV_HARNESS_OWNED), so an upgrade written here would
-# not run; a new version gets action = handoff and is only listed in the fleet summary.
+# Part 6: global software (node / codex / claude / gh / pm2). Doc: docs/design/swscan.md part 6; code swscan_global.py.
+# Rule: new versions within the same major (incl. 0.x, 0.163→0.165) upgrade automatically; a major change (claude 2→3) only asks Alex.
+# Only auto_hosts act; scan_only_hosts (friday: model host only) are scanned, not upgraded; new versions are reported for dev-harness to handle.
+# {to}/{prev} in steps are the target / previous version; one argv per step; no upgrade = report only; no rollback = report a failure without rolling back.
+# pm2 / node: while dev-harness is awake, report only and let dev-harness upgrade: the pm2 daemon is shared and dev-harness swaps it with pm2-node-migrate upgrade
+# (lock ~/.pm2/devharness-mutate.lock); while it is awake Gideon ⛔ does not upgrade pm2 / node or pm2 save. The code goes by name (swscan_global.DEV_HARNESS_OWNED),
+# so an upgrade written here does not run while awake; a new version found gets action = handoff and is only listed in the fleet summary.
+# Once dev-harness is dormant (devharnesscut.dormant_reason: dev-harness's deploy/dormancy.json dormant:true / [devharness] dormant = true below /
+# retire_after passed) nobody else upgrades: node / pm2 follow the same rule as other software (same major automatic, major asks Alex); steps in the entries below (per machine).
+[devharness]
+dormant = false   # manual switch: when dev-harness's dormancy marker can't be read (no dev-harness on the machine, repo elsewhere) set true, commit and push main to apply everywhere
+marker_files = ["~/dev_harness/deploy/dormancy.json", "~/Work/Auto/dev_harness/deploy/dormancy.json"]   # dev-harness's own dormancy marker (brain-sync pulls it to each machine)
 [global]
 auto_hosts = ["server", "rusty"]
 scan_only_hosts = ["friday"]
 
+# node: report only while dev-harness is awake (owner = "dev-harness"); once dormant Gideon upgrades within the major: nvm installs into a new prefix → same pm2 version into it
+# → repoint the node / npm / npx / pm2 symlinks in ~/.local/bin that point into nvm → nvm default follows. This flow itself does not swap the pm2 daemon or touch the process table;
+# after success (fixed), in the same round swscan_global calls procguard.swap_after_node → pm2swap graph (save → time-limited swap under lock → read back one by one → restore from the save on failure),
+# report only at first: while procguard's mode is not acting it only records "would swap" and the daemon keeps the old node.
+# Rollback = symlinks and nvm default back to the previous version (old prefix kept). Read-back = the probe re-reads node --version.
 [[global.tool]]
 name = "node"
-owner = "dev-harness"   # report only; dev-harness upgrades it (see the note above [global])
+owner = "dev-harness"
 probe = ["node", "--version"]
 regex = 'v(\d+\.\d+\.\d+)'
 latest = ["npm", "view", "node", "versions", "--json"]
+upgrade = [
+  ["bash", "-c", '. "$HOME/.nvm/nvm.sh" && nvm install {to} --no-progress'],
+  ["bash", "-c", 'P="$HOME/.nvm/versions/node/v{to}"; V=$(pm2 --version 2>/dev/null | tail -n 1); [ -n "$V" ] && [ -x "$P/bin/npm" ] && PATH="$P/bin:$PATH" npm install -g --prefix "$P" "pm2@$V"'],
+  ["bash", "-c", 'P="$HOME/.nvm/versions/node/v{to}"; for b in node npm npx pm2; do L="$HOME/.local/bin/$b"; [ -L "$L" ] || continue; case "$(readlink -f "$L")" in */.nvm/versions/node/*) [ -e "$P/bin/$b" ] && ln -sfn "$P/bin/$b" "$L";; esac; done; true'],
+    # nvm default follows too (dev-harness's node-pin stops 12-31, nobody else aligns the symlinks with default): change default only if it is a concrete version (leave aliases like lts/*)
+  ["bash", "-c", 'A="$HOME/.nvm/alias/default"; if grep -Eq "^v?[0-9]+\\.[0-9]+\\.[0-9]+$" "$A" 2>/dev/null; then . "$HOME/.nvm/nvm.sh" && nvm alias default {to}; fi; true'],
+]
+rollback = [
+  ["bash", "-c", 'P="$HOME/.nvm/versions/node/v{prev}"; for b in node npm npx pm2; do L="$HOME/.local/bin/$b"; [ -L "$L" ] || continue; case "$(readlink -f "$L")" in */.nvm/versions/node/*) [ -e "$P/bin/$b" ] && ln -sfn "$P/bin/$b" "$L";; esac; done; true'],
+  ["bash", "-c", 'A="$HOME/.nvm/alias/default"; if grep -Eq "^v?[0-9]+\\.[0-9]+\\.[0-9]+$" "$A" 2>/dev/null; then . "$HOME/.nvm/nvm.sh" && nvm alias default {prev}; fi; true'],
+]
+selfcheck = [["node", "-e", "process.exit(0)"], ["npm", "--version"], ["pm2", "--version"]]
 
 [[global.tool]]
 name = "codex"
@@ -232,9 +252,52 @@ probe = ["gh", "--version"]
 regex = 'gh version (\d+\.\d+\.\d+)'
 latest = ["gh", "api", "repos/cli/cli/releases/latest", "--jq", ".tag_name"]
 
+# pm2: report only while dev-harness is awake; once dormant Gideon upgrades within the major. Per machine: the daemon swap differs.
+# Steps: pm2_save = save the process list first and read back the previously online services after (swscan_global._pm2_save: jlist unreadable / empty = nothing done, no rollback) → install in every npm prefix with pm2 (each nvm version + ~/.local) → swap the daemon
+# (server = systemd user unit pm2-alex, rusty = pm2 update; it dumps and resurrects itself). pm2_mutate: the whole part holds the pm2 change lock (pm2lock); not obtained = nothing this tick.
+# Read-back = pm2 --version; self-check = pm2 ping returns pong and no "in-memory PM2 is out-dated" (the daemon really moved). Rollback = reinstall the previous version + swap the daemon again.
 [[global.tool]]
 name = "pm2"
-owner = "dev-harness"   # report only; dev-harness upgrades it (see the note above [global])
+hosts = ["server"]
+owner = "dev-harness"
+optional = true
+pm2_mutate = true
+pm2_save = true
+probe = ["pm2", "--version"]
+regex = '^(\d+\.\d+\.\d+)'
+latest = ["npm", "view", "pm2", "versions", "--json"]
+upgrade = [
+  ["bash", "-c", 'for P in "$HOME"/.nvm/versions/node/*/ "$HOME/.local"; do [ -d "$P/lib/node_modules/pm2" ] || continue; PATH="$P/bin:$PATH" npm install -g --prefix "$P" pm2@{to} || exit 1; done'],
+  ["bash", "-c", 'XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user restart pm2-alex.service'],
+]
+rollback = [
+  ["bash", "-c", 'for P in "$HOME"/.nvm/versions/node/*/ "$HOME/.local"; do [ -d "$P/lib/node_modules/pm2" ] || continue; PATH="$P/bin:$PATH" npm install -g --prefix "$P" pm2@{prev} || exit 1; done'],
+  ["bash", "-c", 'XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user restart pm2-alex.service'],
+]
+selfcheck = [["bash", "-c", 'o=$(pm2 ping 2>&1); echo "$o" | grep -q pong && ! echo "$o" | grep -qi out-dated']]
+
+[[global.tool]]
+name = "pm2"
+hosts = ["rusty"]
+owner = "dev-harness"
+optional = true
+pm2_mutate = true
+probe = ["pm2", "--version"]
+regex = '^(\d+\.\d+\.\d+)'
+latest = ["npm", "view", "pm2", "versions", "--json"]
+upgrade = [
+  ["bash", "-c", 'for P in "$HOME"/.nvm/versions/node/*/ "$HOME/.local"; do [ -d "$P/lib/node_modules/pm2" ] || continue; PATH="$P/bin:$PATH" npm install -g --prefix "$P" pm2@{to} || exit 1; done'],
+  ["pm2", "update"],
+]
+rollback = [
+  ["bash", "-c", 'for P in "$HOME"/.nvm/versions/node/*/ "$HOME/.local"; do [ -d "$P/lib/node_modules/pm2" ] || continue; PATH="$P/bin:$PATH" npm install -g --prefix "$P" pm2@{prev} || exit 1; done'],
+  ["pm2", "update"],
+]
+selfcheck = [["bash", "-c", 'o=$(pm2 ping 2>&1); echo "$o" | grep -q pong && ! echo "$o" | grep -qi out-dated']]
+
+[[global.tool]]
+name = "pm2"
+owner = "dev-harness"
 optional = true
 probe = ["pm2", "--version"]
 regex = '^(\d+\.\d+\.\d+)'

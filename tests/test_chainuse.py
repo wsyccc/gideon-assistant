@@ -110,6 +110,7 @@ reason = "the system bot reads logs, screenshots and code; only the cloud invest
 chain = "{chain}"
 approved = "{approved}"
 """
+# Chinese by design: `approved` records quote the owner in Chinese (「原话」 = own words, 「只用在」 = used only for), and the checker parses them.
 DEMOTED = 'ORDER = ("codex", "claude", "qwen")\n'
 OK = dict(id="c1", file="services/foo/bar.py", chain="codex,claude,qwen",
           approved="Alex 2026-11-12 原话「这种事情可以再找 codex 复查」,只用在 bar.py 的复查")
@@ -120,6 +121,9 @@ def test_demoted_order_detected():
     assert CU.demoted_orders(DEMOTED) == [("codex", "claude", "qwen")]
     assert CU.demoted_orders('X = ["claude", "qwen"]\n') == [("claude", "qwen")]
     assert not CU.demoted_in_text('A = ("qwen", "codex", "claude")\nB = ("codex", "claude")\nC = ("codex", "qwen", "x")\n')
+    # chains containing agy are recognized too (removing agy from BACKENDS fails this); a four-tier main chain led by qwen is not a demotion
+    assert CU.demoted_orders('L = ("codex", "agy", "claude", "qwen")\n') == [("codex", "agy", "claude", "qwen")]
+    assert not CU.demoted_in_text('M = ("qwen", "codex", "agy", "claude")\nR = ("codex", "agy", "claude")\n')
 
 
 def test_unregistered_demoted_order_is_red(tmp_path):

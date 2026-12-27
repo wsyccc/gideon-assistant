@@ -43,7 +43,8 @@ domain = "schoolportal.example"
 name = "Board Clerk, EXS"
 
 [child.course]
-domains = ["exampledance.example", "exampledance.example", "examplemusic.example"]
+# exampledance.example = EDC's current domain (bl-60417c65)
+domains = ["exampledance.example", "exampledancecentre.example", "exampledance-ca.example", "examplemusic.example"]
 addresses = ["teacher.jamie@example.org"]   # a course teacher's address
 
 # Course providers mass-mail through third-party scheduling platforms (the sender address belongs to the platform):
@@ -52,6 +53,16 @@ addresses = ["teacher.jamie@example.org"]   # a course teacher's address
 [[child.course.platform]]
 domain = "classportal.example"
 name = "The Example Dance Centre"
+
+# ---- Where to look for course providers' closure / holiday notices (bl-60417c65, capability gmail.course_notices, docs/design/course-notices.md)
+# key = course key in config/course_find.toml; aliases = names a question may use for the provider; domains = its own domains (sender domain
+# equal or a subdomain); platform = mass mail via a scheduling platform: platform domain + sender display name must both match (as [[child.course.platform]]).
+[[course_mail]]
+key = "ballet"
+org = "The Example Dance Centre"
+aliases = ["EDC", "Example Dance"]
+domains = ["exampledance.example", "exampledancecentre.example", "exampledance-ca.example"]
+platform = [{ domain = "classportal.example", name = "The Example Dance Centre" }]
 
 # Ticketing / parking platforms Alex orders from himself: even for an event with the child, and even if the model
 # says child-related, these go to Alex only (the model's child_group is ignored); calendar judgment is unchanged.
@@ -82,8 +93,8 @@ baseline_days = 3        # When UIDVALIDITY changes, backfill this many recent d
 # Order: mute -> child lists -> agent judgment.
 [mute]
 addresses = []
-domains = ["bclaconnect.ca"]
-names = ["BCLA"]
+domains = ["association.example"]
+names = ["Example Association"]
 
 # ---- PayPower prepaid-card routine transactions: "debit $1,000" / "credit $500" are Alex's normal payment / top-up,
 # not pushed. Any other PayPower mail (other amounts such as a $1.95 fee, other directions, unrecognized formats) is
@@ -119,3 +130,37 @@ text = "周二没收到 ExampleBroker 的定投成交确认邮件,请去 Example
 [invest]
 domains = ["broker.example"]
 keywords = ["filled", "executed", "bought", "sold", "purchase", "order", "recurring", "trade", "buy", "sell", "成交", "买入", "卖出", "定投"]
+
+# ---- Schedule-change mail: compare with the family calendar (thinking on) and send Alex a confirm card (bl-531f1589; the calendar is the single truth) ----
+# A schedule-type hit (sender / subject / body has a schedule entity word + a change word) → the thinking-tier model extracts date changes → diff against the iCloud family calendar →
+# confirm card (cancel / add / move) to Alex by Elsa DM, written via the executor and read back after confirming; no disturbance if not a schedule or already consistent.
+[schedule_diff]
+enabled = true
+initial_days = 90
+window_days = 365
+ttl_days = 7
+entity_keywords = [
+  "school", "teacher", "lesson", "lessons", "class", "classes", "recital", "rehearsal",
+  "piano", "ballet", "dance", "music", "swim", "swimming", "skating", "art", "camp",
+  "daycare", "preschool", "after school", "afterschool", "coach", "academy", "studio",
+  "clinic", "doctor", "dentist", "dental", "medical", "orthodont", "optometr", "pediatr",
+  "physio", "therapy", "vet", "hospital", "appointment", "checkup", "check-up",
+  "学校", "老师", "课", "钢琴", "芭蕾", "舞蹈", "音乐", "游泳", "画画", "托管", "夏令营", "演出", "音乐会",
+  "医生", "牙医", "诊所", "医院", "体检", "预约", "复诊",
+]
+change_keywords = [
+  "break", "holiday", "no class", "no classes", "no lesson", "no lessons", "no school",
+  "closed", "closure", "cancel", "cancelled", "canceled", "reschedule", "rescheduled",
+  "postpone", "postponed", "moved to", "move to", "moved", "instead of", "changed to",
+  "will start at", "starts at", "new time", "time change",
+  "schedule change", "schedule", "resume", "resumes", "first lesson", "last lesson",
+  "back to class", "back to school", "makeup", "make-up", "early dismissal", "half day",
+  "pro-d", "pro d", "recital", "concert", "field trip", "appointment", "checkup", "check-up",
+  "放假", "寒假", "春假", "暑假", "停课", "不上课", "取消", "改期", "改时间", "调课", "改为", "改成",
+  "提前到", "推迟", "复课", "开课", "补课", "提前放学", "半天", "预约", "复诊", "演出", "音乐会",
+]
+ignore_domains = [
+  "amazon.ca", "amazon.com", "uber.com", "doordash.com", "instacart.com",
+  "costco.ca", "costco.com", "examplebroker.com", "paypower.ca", "paypal.com",
+  "interac.ca", "canadapost.ca", "ups.com", "fedex.com", "dhl.com",
+]

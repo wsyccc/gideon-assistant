@@ -20,7 +20,7 @@ NOW = 1_796_000_000.0            # around 2026-11
 
 
 def course(eid=EID, **kw):
-    o = {"CourseId": "00575554", "EventId": eid, "EventName": "HIP HOP - PRESCHOOLERS", "SpotsLeft": 0, "IsFull": True,
+    o = {"CourseId": "00100002", "EventId": eid, "EventName": "HIP HOP - PRESCHOOLERS", "SpotsLeft": 0, "IsFull": True,
          "Spots": "FULL - Waitlist Available", "IsRegistrationClosed": False, "RegistrationEndDateUtc": "2027-03-01T08:00:00Z",
          "EndDateWithOffset": "2027-03-09T16:45:00-08:00", "Location": "Southside Community Hall",
          "EventTimeDescription": "Tue 04:00 PM - 04:45 PM", "EventDates": "12-Jan-2027 - 09-Mar-2027"}
@@ -39,8 +39,8 @@ def test_event_id_of_accepts_link_guid_and_known_number():
     assert P.event_id_of(P.url_of(EID.upper())) == EID
     assert P.event_id_of(f"https://{P.PM_HOST}/Customers/BookMe4LandingPages/CoursesLandingPage?courseId={EID}&a=1") == EID
     assert P.event_id_of(EID.upper()) == EID
-    assert P.event_id_of("00575554", {"00575554": EID}) == EID
-    for bad, known in ((f"https://evil.example.com/x?courseId={EID}", None), ("00575554", {}),
+    assert P.event_id_of("00100002", {"00100002": EID}) == EID
+    for bad, known in ((f"https://evil.example.com/x?courseId={EID}", None), ("00100002", {}),
                        (f"https://{P.PM_HOST}/x?q=1", None), ("hip hop", None), ("http://" + P.PM_HOST + "/x?courseId=" + EID, None)):
         with pytest.raises(P.SpotError) as e:
             P.event_id_of(bad, known)
@@ -50,7 +50,7 @@ def test_event_id_of_accepts_link_guid_and_known_number():
 def test_parse_reads_the_matching_course_only():
     # Regression: picks the other course when the page has two / unreadable page does not error (treated as no spots, never alerts)
     info = P.parse(page(course(OTHER, SpotsLeft=7, IsFull=False), course()), EID)
-    assert (info["no"], info["spots_left"], info["full"], info["closed"]) == ("00575554", 0, True, False)
+    assert (info["no"], info["spots_left"], info["full"], info["closed"]) == ("00100002", 0, True, False)
     assert info["name"] == "HIP HOP - PRESCHOOLERS" and info["time"].startswith("Tue")
     with pytest.raises(P.SpotError) as e:
         P.parse(page(course(OTHER)), EID)

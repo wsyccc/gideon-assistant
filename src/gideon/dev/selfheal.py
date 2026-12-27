@@ -25,6 +25,7 @@ from typing import Callable
 
 REVIEW, TRANSIENT, DEPLOY, HUMAN = "review", "transient", "deploy", "human"
 SESSION, AWAIT_LIVE = "session", "await_live"       # bl-aefcd7cb
+WAIT = "waiting"                                    # waiting on another item / another repo, not the owner's business
 #: A domain dev session landed changes it doesn't own (dispatch verification failure kind, criterion landcheck): no text classification, hand straight to the main session + block
 FOREIGN = "foreign_landed"
 #: Self-heal path categories (every push point in the declaration gate config/selfheal_declarations.toml must pick one)
@@ -61,6 +62,12 @@ _LIVE = re.compile(r"等实测[:\uff1a]|真插枪|真实(?:事件|使用|场景)
                    r"|下次.{0,12}(?:时|的时候).{0,8}(?:看|留意|对照|确认)|只差.{0,10}(?:真实|实测|实机)")
 _LIVE_ASK = (re.compile(r"等实测[:\uff1a]\s*([^\u3002;\uff1b\n]+)"),
              re.compile(r"(下次.{0,12}(?:时|的时候).{0,8}(?:看|留意|对照|确认)[^,\uff0c\u3002;\uff1b(\uff08\n\u2014]*)"))
+#: Waiting for another item / repo to finish first (such text used to be pushed as "unrecognized → needs the owner"):
+#: "依赖 / 等 / 先" before an item id, "之后 / done 后" after it, "前置没清完", waiting on some repo. Owner named / hard human action / awaiting-live are judged separately, not here
+_WAITING = re.compile(r"(?:依赖|等待?|排在|需先|要先|先等)\s*[^,\uff0c;\uff1b\u3002\n]{0,12}?bl-[0-9a-f]{8}"
+                      r"|bl-[0-9a-f]{8}[^,\uff0c;\uff1b\u3002\n]{0,12}?(?:之后|做完后|完成后|落地后|done\s*后)"
+                      r"|前置(?:事项|条件)?\s*(?:没|未|还没|尚未)\s*(?:清|做|完|好)"
+                      r"|(?:等|待|依赖)[^,\uff0c;\uff1b\u3002\n]{0,16}?(?:号池仓|本地模型仓|公开仓|别的仓|另一个仓|外部仓|model_accounts|local_llm|agent-dev-harness|dev-harness\s*(?:那边|的仓))")
 _NUM = re.compile(r"/\S*|[0-9a-f]{8}-[0-9a-f-]{27}|\S*\d\S*")      # paths / uuids / words with digits change every retry and are excluded from the fault identity
 _BLOCKERS = re.compile(r"还有\s*(\d+)\s*条未修")
 
@@ -117,6 +124,15 @@ def classify(text: str, problem_kinds: tuple[str, ...] = ()) -> list[Cause]:
     hit(TRANSIENT, _TRANSIENT)
     hit(HUMAN, _HUMAN)
     return out or [Cause(HUMAN, "unclassified")]
+
+
+def waiting_on(text: str) -> str:
+    """The blocker is waiting for another item / repo to finish first (→ the matched span, empty = no). Text that also names the owner / a hard human action (login / authorization / decision…) /
+    awaiting-live does not count (those still need a look). Pure code, ⛔ no model guessing."""
+    m = _WAITING.search(text or "")
+    if not m or _HUMAN_STRONG.search(text or "") or _ALEX_ASK.search(text or "") or _LIVE.search(text or ""):
+        return ""
+    return m.group(0)[:60]
 
 
 def process_gates(text: str) -> list[str]:
@@ -357,30 +373,39 @@ def backoff_minutes(beats: int) -> int:
     return BACKOFF_MIN[min(max(beats, 1), len(BACKOFF_MIN)) - 1]
 
 
+#: how park text shows a Cloudflare block page: the fixed marker relay writes + a few sentences of the page itself. ⛔ This is not account-fault judgement (account / rate limit / auth criteria live in the pool,
+#: `quota.is_cloudflare` / `classify_text.cloudflare`): it reads blocker text dispatch assembled itself and must be synchronous, offline and independent of pool reachability (mistaking it for a human
+#: action while the pool is down would push the owner), so this copy stays, used only by self-heal to judge "is the blocker a block page" and strip boilerplate.
+_CF_PAGE = (r"attention\s+required!?\s*\|\s*cloudflare|just\s+a\s+moment\.\.\.|sorry,\s+you\s+have\s+been\s+blocked"
+            r"|cloudflare\s+ray\s+id")
+
+
 def is_cloudflare_block(text: str) -> bool:
     """The blocker is a Cloudflare 403 block page (marker written by relay after backoff / raw text) → True."""
     from . import quota as Q
-    return Q.is_cloudflare(text)
+    t = text or ""
+    return bool(re.search(re.escape(Q.CF_BLOCK_TAG) + "|" + _CF_PAGE, t, re.I)
+                or (re.search(r"cf-ray|cf[-_]chl", t, re.I) and re.search(r"\b403\b", t)))     # a bare cf-ray / cf-chl counts only with 403 (401 with cf-ray is still an auth failure)
 
 
 #: Clauses of the blocker text containing Cloudflare (split on ; / ； / newline): removed before judging "are there other real blockers" (words like captcha in the block page HTML aren't human actions)
 #: Boilerplate from the block page itself (⛔ not deleted by whole clause: a real ask like "同时需要 Alex 授权" (also needs Alex's authorization) in the same clause must stay)
-_CF_PAGE_NOISE = (r"<[^>]*>|\bfailed\s+to\s+authenticate\.?|\bapi\s+error:?\s*403\b"
+_CF_PAGE_NOISE = (r"<[^>]*>|cf-ray:?\s*[0-9a-f]+(?:-\w+)?|cf[-_]chl\S*|\bfailed\s+to\s+authenticate\.?|\bapi\s+error:?\s*403\b"
                   r"|(?:please\s+)?(?:complete|solve|pass)\s+(?:the\s+)?(?:captcha|security\s+check|challenge)"
                   r"|(?:please\s+)?enable\s+(?:javascript|cookies)(?:\s+and\s+(?:javascript|cookies))?")
 
 
 def _cf_noise() -> re.Pattern:
-    """What to strip from block-page clauses: the same criterion as quota.CLOUDFLARE_RE + block-page boilerplate."""
+    """What to strip from block-page clauses: the same block-page criterion as `is_cloudflare_block` + block-page boilerplate."""
     from . import quota as Q
-    return re.compile(Q.CLOUDFLARE_RE.pattern + "|" + _CF_PAGE_NOISE + r"|cloudflare", re.I)
+    return re.compile(re.escape(Q.CF_BLOCK_TAG) + "|" + _CF_PAGE + "|" + _CF_PAGE_NOISE + r"|cloudflare", re.I)
 
 
 def _relay_note() -> re.Pattern:
     """Fixed reason written by relay: the parenthesis is removed only for exactly the `Q.CF_BLOCK_WHY` sentence; if it contains anything else (a human ask) the whole segment stays."""
     from . import quota as Q
     why = "|".join(re.escape(w) for w in (Q.CF_BLOCK_WHY, _LEGACY_CF_WHY))
-    return re.compile(re.escape(Q.CF_BLOCK_TAG) + r"(?:[:\uff1a]退避重试\s*\d+\s*次仍被拦(?:[(\uff08](?:" + why + r")[)\uff09])?)?")
+    return re.compile(re.escape(Q.CF_BLOCK_TAG) + r"(?:[:\uff1a]\s*(?:still blocked after \d+ backoff retries|退避重试\s*\d+\s*次仍被拦)(?:\s*[(\uff08](?:" + why + r")[)\uff09])?)?")
 
 
 #: Parenthetical sentence written by an older relay version (followed by block-page text); still present in old park records
@@ -630,6 +655,9 @@ def decide(item: str, text: str, ledger: Ledger, *, problem_kinds: tuple[str, ..
         mins = backoff_minutes(rec["beats"])
         at = (ledger.clock() + timedelta(minutes=mins)).isoformat(timespec="seconds")
         return Decision("retry_later", TRANSIENT, f"瞬时故障,{mins} 分钟后退避重试", retry_at=at, fid=fid)
+    if set(kinds) <= {HUMAN} and (dep := waiting_on(text)):
+        # waiting on another item / repo: not the owner's business → note for the main session, ⛔ no push; reopen after the prerequisite is done to redispatch
+        return Decision("handoff", WAIT, f"在等前置先做完({dep}),不是要 Alex 做的事", fid=fault_id(item, WAIT, "waiting"))
     fid = fault_id(item, HUMAN, text)
     if probed and kinds == [HUMAN]:
         return Decision("redispatch", HUMAN, "要 Alex 做的那件事已经满足(探测通过),自动接着派", fid=fid)

@@ -71,7 +71,7 @@ capabilities without an implementation may leave references empty. Deletions are
 - `docs/dev/dev-discipline.md`: required reading, closing discipline, machine gates. The old `discipline` field on the gideon-dev entry in
   `experts.toml` was removed (`config.Expert` no longer has it).
 - `gen.DEV_SECTION`: the same pointer section at the end of `.claude/agents/<id>.md` for every code-writing expert (`mode=development|specialist`);
-  index packs have a 6KB cap (`expertgate.INDEX_MAX_BYTES`), so only a pointer. Not generated for gideon (daily butler), which keeps "new
+  index packs have a 6.6 KB cap (`expertgate.INDEX_MAX_BYTES`), so only a pointer. Not generated for gideon (daily butler), which keeps "new
   capabilities go to gideon-dev".
 - `dispatch.PROMPT`: identical for gideon-dev and domain experts except "you are {agent}" and `DOMAIN_STEP` (gideon-dev: may consult domain-expert
   sub-agents; domain experts: change only their own domain, split off shared code). Step 1 requires reading the dev discipline first.

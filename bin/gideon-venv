@@ -21,7 +21,7 @@ deps_current() { [ "$(cat "$VENV/.deps-hash" 2>/dev/null || true)" = "$(deps_has
 check() {
   local got; got="$(venv_version)"
   if [ "$got" != "$VER" ]; then echo "venv: Python ${got:-none}, requires $VER"; return 3; fi
-  if ! "$VENV/bin/python" -c 'import pytest, pytest_timeout, psutil, local_llm, model_accounts' 2>/dev/null; then echo "venv: missing test / runtime dependencies"; return 2; fi
+  if ! "$VENV/bin/python" -c 'import pytest, pytest_timeout, psutil, local_llm' 2>/dev/null; then echo "venv: missing test / runtime dependencies"; return 2; fi
   if ! deps_current; then echo "venv: dependency files changed but not installed (run bin/gideon-venv ensure)"; return 2; fi
   echo "venv ready: $VENV (Python $got)"; return 0
 }

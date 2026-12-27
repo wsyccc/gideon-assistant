@@ -1,61 +1,42 @@
 # -*- coding: utf-8 -*-
-"""Read the tail of a Claude Code session transcript (JSONL) to classify session state and the rate-limit reset time.
-Built on the account pool's `model_accounts.pool.classify_transcript` and `model_accounts.ratelimit`
-(pool repo `docs/integration/gideon.md` §3).
+"""Read the tail of a Claude Code session transcript (JSONL) to classify session state and the rate-limit reset time; all criteria live in the pool.
 
-- Single source of truth for transcript classification = `model_accounts.sessionstate` (= `pool.classify_transcript`)
-  + `pool.classify_session`;
-- A Cloudflare 403 block page is transient = `model_accounts.ratelimit.is_cloudflare_block` (`CLOUDFLARE_RE` /
-  `CLOUDFLARE_WEAK_RE`), checked before AUTH; ⛔ it never cools down an account.
+- Transcripts → `poolclient.judge_transcript` (`classify_output family=claude`, `transcript_text` / `transcript_record`):
+  last conversation record / skip isSidechain / structured resetsAt before banner / ACTIVE·ENDED·LIMITED·TRANSIENT·AUTH·FATAL / Cloudflare marker, all computed by the pool;
+- banner / failure text → `poolclient.judge_text` (`classify_text` scope=banner / tail);
+- No local rate-limit / auth / Cloudflare word lists; pool unreachable = `UNKNOWN` (callers treat it as undecidable, re-judge next tick), never fall back to local criteria;
+- This module only reads file tails, finds session files and wraps the pool reply as `SessionState`. Doc: `docs/design/pool-client.md` (transcript / banner judging).
 """
 from __future__ import annotations
 
-import json
-import re
+import glob
+import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
-from model_accounts import pool as _POOL
-from model_accounts import ratelimit as _RL
-from model_accounts import sessionstate as _SS
+from ..agents import poolclient as PC
+from ..timeutil import local_tz
 
-from ..agents import poolhost as _PH
-
-_PH.ensure_installed()
-
-# States (closed vocabulary; same values as model_accounts.sessionstate)
-ACTIVE = _SS.ACTIVE
-ENDED = _SS.ENDED
-LIMITED = _SS.LIMITED
-TRANSIENT = _SS.TRANSIENT
-AUTH = _SS.AUTH
-FATAL = _SS.FATAL
-EMPTY = _SS.EMPTY
-STATES = _SS.STATES
-
-BANNER_RE = _RL.RATE_LIMIT_BANNER_RE
-FATAL_RE = _SS.FATAL_RE
-AUTH_RE = _RL.AUTH_FAILURE_RE
-CLOUDFLARE_RE = _RL.CLOUDFLARE_RE
+# States (closed vocabulary; same values as the pool's `session.state`; UNKNOWN = the pool cannot tell, this module only)
+ACTIVE = "active"
+ENDED = "ended"
+LIMITED = "limited"
+TRANSIENT = "transient"
+AUTH = "auth"
+FATAL = "fatal"
+EMPTY = "empty"
+UNKNOWN = "unknown"
+STATES = (ACTIVE, ENDED, LIMITED, TRANSIENT, AUTH, FATAL, EMPTY, UNKNOWN)
 
 # Stable data markers (kept in Chinese: matched verbatim by selfheal / relay and stored in existing backlog rows).
 #: Fixed tag relay writes into the blocked reason when still blocked after backoff; dispatch self-heal recognizes a
-#: "temporary Cloudflare block" by it (selfheal.decide). The pool library may supply its own value.
-CF_BLOCK_TAG = getattr(_RL, "CLOUDFLARE_TAG", "Cloudflare 临时拦截")
+#: "temporary Cloudflare block" by it (selfheal.decide).
+CF_BLOCK_TAG = "Cloudflare 临时拦截"
 #: The fixed sentence inside relay's reason parentheses (selfheal deletes exactly this sentence, ⛔ not the whole
 #: parenthetical). Meaning: "403 Attention Required, not an account problem, retry later".
 CF_BLOCK_WHY = "403 Attention Required,不是号的问题,稍后重试"
-
-
-def is_cloudflare(text: str | None, *, status: int | None = None) -> bool:
-    """Text is a Cloudflare block page / an error containing one -> True (temporary block, not an auth failure;
-    delegates to `model_accounts.ratelimit`)."""
-    s = text or ""
-    if _RL.is_cloudflare_block(s, status=status):
-        return True
-    # Compatibility: bare cf-ray / cf-chl / Cloudflare-block wording without a 403 status code (older tests)
-    return bool(CLOUDFLARE_RE.search(s))
 
 
 @dataclass(frozen=True)
@@ -66,65 +47,70 @@ class SessionState:
     limit_type: str = ""                # five_hour / seven_day / ... (from quotaLimits)
     detail: str = ""                    # banner or raw error text (truncated)
     uuid: str = ""                      # uuid of the last record, used to tell whether anything progressed since
+    #: codex / agy FATAL only: "FATAL candidate" while the pool verdict is unreachable (cannot tell rate limit / bad account / permanent / transient).
+    #: relay counts it as unknown like Claude (UNKNOWN_FATAL_MAX); once the pool is back fatal_hint settles it as FATAL / TRANSIENT
+    pool_unknown: bool = False
+    fatal_hint: bool = False            # when pool_unknown: the local FATAL_RE matched (permanent only if the pool still finds no account fault)
+    cloudflare: bool = False            # TRANSIENT and a Cloudflare 403 block page (marked by the pool): transient, no account cooldown
 
 
-from ..timeutil import local_tz  # noqa: E402  -- single source of truth in timeutil
+def _dt(epoch: float | None) -> datetime | None:
+    return datetime.fromtimestamp(epoch, timezone.utc) if epoch is not None else None
 
 
-def _from_pool_state(st) -> SessionState:
-    return SessionState(
-        state=st.state,
-        at=st.at,
-        resets_at=st.resets_at,
-        limit_type=st.limit_type,
-        detail=st.detail,
-        uuid=st.uuid,
-    )
+def zone_name(tz: Any) -> str:
+    """tzinfo -> zone name the pool accepts (used for banners without a zone): IANA name; UTC / fixed zero offset -> "UTC"; other fixed offsets have no name -> "" (pool default)."""
+    key = getattr(tz, "key", "")
+    if key:
+        return str(key)
+    try:
+        return "UTC" if tz is not None and tz.utcoffset(None) == timedelta(0) else ""
+    except (TypeError, ValueError):
+        return ""
 
 
-_BANNER_DATE_RE = re.compile(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}\b", re.I)
+def _tz_name() -> str:
+    """Local zone name (banners without a zone are read in it)."""
+    return zone_name(local_tz())
 
 
-def parse_banner_reset(text: str | None, *, now: datetime | None = None, tz=None) -> datetime | None:
-    """banner -> reset time (UTC). Delegates to `model_accounts.ratelimit.parse_reset_instant`.
-    Covers a pool v0.6.1 edge case: a time-only banner (no month/day) that lands before `now - 1h` (e.g. `resets 1am`
-    seen at 23:00) is moved forward one day in the target zone (keeping wall-clock time); within the past hour it stays
-    today (resume immediately)."""
+def _epoch(now: datetime | None) -> float | None:
+    if now is None:
+        return None
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    return now.timestamp()
+
+
+def _from_pool(ts: PC.TranscriptState) -> SessionState:
+    if ts.unknown:
+        return SessionState(UNKNOWN, detail=ts.why)
+    return SessionState(state=ts.state, at=_dt(ts.at), resets_at=_dt(ts.resets_at), limit_type=ts.limit_type,
+                        detail=ts.detail, uuid=ts.uuid, cloudflare=ts.cloudflare)
+
+
+def is_cloudflare(text: str | None) -> bool:
+    """Text is a Cloudflare block page / an error containing one -> True (the `cloudflare` flag of pool `classify_text`). Pool unreachable -> False (cannot tell; no local fallback)."""
+    return PC.judge_text(text, "claude", "tail").cloudflare
+
+
+def parse_banner_reset(text: str | None, *, now: datetime | None = None, tz: Any = None) -> datetime | None:
+    """banner -> reset time (UTC). Pool `classify_text` scope=banner; unreadable / pool unreachable -> None (callers use their own default wait)."""
     if not text:
         return None
-    if now is not None and now.tzinfo is None:
-        raise ValueError("now must be timezone-aware")
-    zone = tz if tz is not None else local_tz()
-    ref = now.astimezone(zone) if now is not None else datetime.now(zone)
-    try:
-        got = _RL.parse_reset_instant(text, now=now, tz=zone)
-    except TypeError:
-        try:
-            got = _RL.parse_reset_instant(text, now=ref)
-        except (ValueError, TypeError, OverflowError, KeyError):
-            return None
-    except (ValueError, TypeError, OverflowError, KeyError):
-        return None
-    if got is None:
-        return None
-    got_utc = got.astimezone(timezone.utc)
-    if not _BANNER_DATE_RE.search(text) and (ref.astimezone(timezone.utc) - got_utc) > timedelta(hours=1):
-        # Time-only and more than 1h in the past -> same time tomorrow (+1 day in target zone, wall clock kept)
-        local_dt = got_utc.astimezone(zone)
-        next_day = local_dt.date() + timedelta(days=1)
-        got_utc = datetime(next_day.year, next_day.month, next_day.day,
-                           local_dt.hour, local_dt.minute, local_dt.second, tzinfo=zone).astimezone(timezone.utc)
-    return got_utc
+    name = zone_name(tz) if tz is not None else _tz_name()
+    v = PC.judge_text(text, "claude", "banner", tz=name or "", now=_epoch(now))
+    return _dt(v.resets_at)
 
 
 def classify_record(rec: dict, *, now: datetime | None = None) -> SessionState:
-    """One conversation record -> state (delegates to `model_accounts.sessionstate.classify_record`)."""
-    st = _SS.classify_record(rec, now=now)
-    return _from_pool_state(st)
+    """One conversation record -> state (pool `classify_output transcript_record`). Not a user / assistant record -> UNKNOWN (the pool cannot tell)."""
+    return _from_pool(PC.judge_transcript(record=rec, tz=_tz_name(), now=_epoch(now)))
 
 
-def read_tail_records(path: Path, max_bytes: int = 512_000) -> list[dict]:
-    """Read the last max_bytes of the file and parse JSON per line (the first line may be truncated and is dropped)."""
+def read_tail_text(path: Path, max_bytes: int = PC.TRANSCRIPT_MAX_BYTES) -> str:
+    """Read at most max_bytes from the end of the file (the pool's `transcript_text` limit is 256 KiB), dropping the cut first line. Unreadable = "".
+    (If the last record alone exceeds max_bytes, no line in the tail is complete = ""; `session_state` handles that case.)"""
     try:
         size = path.stat().st_size
         with path.open("rb") as fh:
@@ -133,9 +119,18 @@ def read_tail_records(path: Path, max_bytes: int = 512_000) -> list[dict]:
                 fh.readline()
             raw = fh.read()
     except OSError:
-        return []
+        return ""
+    text = raw.decode("utf-8", errors="replace")
+    while len(text.encode("utf-8")) > max_bytes and "\n" in text:       # bad bytes decode to U+FFFD and grow (3 bytes): drop whole leading lines by encoded size
+        text = text.split("\n", 1)[1]
+    return text if len(text.encode("utf-8")) <= max_bytes else ""
+
+
+def read_tail_records(path: Path, max_bytes: int = 512_000) -> list[dict]:
+    """Read the last max_bytes and parse records line by line (only for the cli to find cwd, no state judging)."""
+    import json
     out = []
-    for line in raw.decode("utf-8", errors="replace").splitlines():
+    for line in read_tail_text(path, max_bytes).splitlines():
         line = line.strip()
         if not line:
             continue
@@ -149,25 +144,28 @@ def read_tail_records(path: Path, max_bytes: int = 512_000) -> list[dict]:
 
 
 def session_state(path: Path, *, now: datetime | None = None) -> SessionState:
-    """Session file -> state of the last conversation record (delegates to `model_accounts.pool.classify_transcript`)."""
-    st = _POOL.classify_transcript(str(path), now=now)
-    return _from_pool_state(st)
-
-
-def classify_session(state: SessionState) -> dict:
-    """Session state -> verdict reportable to the pool (delegates to `model_accounts.pool.classify_session`)."""
-    ss = _SS.SessionState(
-        state=state.state,
-        at=state.at,
-        resets_at=state.resets_at,
-        limit_type=state.limit_type,
-        detail=state.detail,
-        uuid=state.uuid,
-    )
-    return _POOL.classify_session(ss)
+    """Session file -> state of the last conversation record (pool `classify_output transcript_text`; only the tail is sent).
+    Unreadable / empty file -> EMPTY; pool unreachable -> UNKNOWN."""
+    text = read_tail_text(path)
+    if not text.strip():
+        try:
+            if path.stat().st_size > PC.TRANSCRIPT_MAX_BYTES:    # last record exceeds the pool limit: cannot send it, undecidable (not EMPTY: relay would count no progress)
+                return SessionState(UNKNOWN, detail=f"the last record exceeds {PC.TRANSCRIPT_MAX_BYTES} bytes, cannot send it to the pool")
+        except OSError:
+            pass
+    return _from_pool(PC.judge_transcript(text=text, tz=_tz_name(), now=_epoch(now)))
 
 
 def find_session_file(session_id: str, config_dir: Path) -> Path | None:
-    """Find the session file under <config>/projects/*/<sid>.jsonl."""
-    found = _SS.find_session_file(session_id, str(config_dir))
-    return Path(found) if found else None
+    """Find the session file at <config>/projects/*/<sid>.jsonl (plain glob, no cwd-encoding rules; several hits -> newest)."""
+    if not session_id or not str(config_dir):
+        return None
+    hits = glob.glob(os.path.join(glob.escape(str(config_dir)), "projects", "*", glob.escape(session_id) + ".jsonl"))
+
+    def _m(p: str) -> float:
+        try:
+            return os.path.getmtime(p)
+        except OSError:
+            return -1.0
+    hits.sort(key=_m, reverse=True)
+    return Path(hits[0]) if hits else None

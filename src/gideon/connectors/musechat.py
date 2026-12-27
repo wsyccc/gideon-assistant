@@ -52,11 +52,16 @@ UI_XML = "/sdcard/gideon_muse_ui.xml"   # not shared with the check-in framework
 DUMP_OK = re.compile(r"UI hier\w* dumped to")   # Android's own misspelling "hierchary"
 APPROVAL_WORDS = re.compile(r"^(allow( once| always| for this task)?|deny|don'?t allow|允许(一次|本次)?|拒绝|不允许|"
                             r"始终允许|仅此一次)$", re.I)
+# Marker in the bottom bar of the Meta AI approval sheet: when the sheet is long and the buttons scroll off screen, only this remains
+APPROVAL_MARK = re.compile(r"^(需要批准|needs? (your )?approval|approval (needed|required))$", re.I)
 LOGIN_WORDS = re.compile(r"log ?in|sign ?in|continue as|登录|继续使用|password|密码", re.I)
 # -- sending photos to Muse (on device: Chinese app UI; the picker is the Android 15 system PhotoPicker) --
 ATTACH_DESC = re.compile(r"^(添加附件|add attachments?|attach(ments?)?)$", re.I)
 REMOVE_DESC = re.compile(r"^(移除附件|remove attachments?)$", re.I)
-IMAGE_DESC = re.compile(r"^(图片|images?|photos?)$", re.I)       # images in sent bubbles
+PREVIEW_DESC = re.compile(r"^(查看图片|view (image|photo))$", re.I)  # thumbnails in the attachment strip (a half-shown cell has it too)
+IMAGE_DESC = re.compile(r"^(图片|images?|photos?)$", re.I)       # images in sent bubbles (when only one was sent)
+# With several the bubble is a 2x2 grid ("图片，1/10" … "图片，3/10" plus "另外6张图片" under "+6") → total = the N of i/N
+IMAGE_OF = re.compile(r"^(?:图片|images?|photos?)\s*[，,]?\s*\d+\s*(?:/|of)\s*(\d+)$", re.I)
 PICKER_ID = "com.android.providers.media.module:id/"
 
 
@@ -114,12 +119,14 @@ class Screen:
     send_xy: tuple[int, int] | None = None
     streaming: bool = False
     msgs: list[Msg] = field(default_factory=list)
-    approvals: list[str] = field(default_factory=list)
+    approvals: list[str] = field(default_factory=list)   # approval button labels; when off screen only the bottom-bar marker "需要批准" (not tappable)
     texts: list[str] = field(default_factory=list)
     sig: tuple = ()          # message text + coordinates: only this tells whether we scrolled (same paragraphs at a new position = still scrolling)
     muse_profile: bool = False
     attach_box: tuple[int, int, int, int] | None = None     # the "add attachment" button left of the input box
-    attachments: list[tuple[int, int]] = field(default_factory=list)   # "remove attachment" buttons of pending attachments above the input box
+    attachments: list[tuple[int, int]] = field(default_factory=list)   # visible "remove attachment" buttons (strip scrolls, ⛔ not the total)
+    remove_boxes: list[tuple[int, int, int, int]] = field(default_factory=list)   # tappable boxes, one per entry of attachments
+    previews: int = 0        # visible thumbnails (half-shown too): more than full remove buttons = strip overflows and scrolls
     clickables: list[tuple[int, int, int, int]] = field(default_factory=list)   # boxes of tappable controls (except the full-page container)
     picker: bool = False     # foreground is the system photo picker (not the chat page)
     healed: str = ""         # a blocking popup was dismissed while launching: which tier + which button
@@ -149,6 +156,7 @@ def parse(xml: str) -> Screen:
         ("hatch-message-user", "hatch-message-assistant"))]
     parents = {c: p for p in root.iter() for c in p}
     in_msg = {d for m in messages for d in m.iter("node")}
+    marker = ""
     for n in root.iter("node"):
         rid, text = n.get("resource-id", ""), n.get("text", "")
         if text:
@@ -169,28 +177,45 @@ def parse(xml: str) -> Screen:
             texts, chips = [], []
             _walk(n, False, texts, chips)
             ys = [b[1] for d in n.iter("node") if d.get("text") and (b := _box(d.get("bounds", "")))]
-            imgs = sum(1 for d in n.iter("node") if IMAGE_DESC.match(d.get("content-desc", "").strip()))
-            s.msgs.append(Msg("user" if "user" in rid else "muse", texts, chips, min(ys, default=0), imgs))
+            s.msgs.append(Msg("user" if "user" in rid else "muse", texts, chips, min(ys, default=0), _images(n)))
             s.sig += tuple((d.get("text"), d.get("bounds")) for d in n.iter("node") if d.get("text"))
         if rid.startswith(PICKER_ID):
             s.picker = True
         desc = n.get("content-desc", "").strip()
+        if n not in in_msg and PREVIEW_DESC.match(desc):
+            s.previews += 1
         if ATTACH_DESC.match(desc) and n.get("clickable") == "true":
             s.attach_box = _box(n.get("bounds", ""))
-        elif REMOVE_DESC.match(desc) and (xy := _center(_clickable_parent(n, parents))):
-            s.attachments.append(xy)
+        elif REMOVE_DESC.match(desc) and (box := _box(_clickable_parent(n, parents))):
+            s.attachments.append(((box[0] + box[2]) // 2, (box[1] + box[3]) // 2))
+            s.remove_boxes.append(box)
         label = (text or n.get("content-desc", "")).strip()
         if (n.get("content-desc") == "打开Muse的主页" and n.get("class") == "android.widget.Button"
                 and n.get("clickable") == "true" and not any(n in msg.iter() for msg in messages)):
             s.muse_profile = True
         # The "Allow / Deny" text nodes of an approval sheet are often not tappable; the parent is (observed on a real publish approval sheet);
-        # text inside bubbles counts only if itself tappable (a "Deny" paragraph that happens to be in Muse's reply doesn't count)
-        if APPROVAL_WORDS.match(label) and (n.get("clickable") == "true" or (
+        # text inside bubbles counts only if itself tappable (a "Deny" paragraph that happens to be in Muse's reply doesn't count).
+        # Only Meta AI's own nodes: "Allow" of a system permission box / another app's overlay is not a Muse approval
+        aura = n.get("package", PKG) == PKG
+        if aura and APPROVAL_WORDS.match(label) and (n.get("clickable") == "true" or (
                 n not in in_msg and _clickable_parent(n, parents))):
             s.approvals.append(label)
+        elif aura and APPROVAL_MARK.match(label) and n not in in_msg and not marker:
+            marker = label
         if n.get("clickable") == "true" and (b := _box(n.get("bounds", ""))) and (b[2] - b[0]) * (b[3] - b[1]) < 1080 * 1200:
             s.clickables.append(b)
+    if marker and s.chat and not s.approvals:   # buttons scrolled off / not rendered yet but the "needs approval" bar is there: still waiting
+        s.approvals.append(marker)
     return s
+
+
+def _images(msg) -> int:
+    """Number of images in a bubble: several → the total in the descriptions (cell mismatch = unreliable, 0); one → count nodes."""
+    descs = [d.get("content-desc", "").strip() for d in msg.iter("node")]
+    totals = {int(m.group(1)) for d in descs if (m := IMAGE_OF.match(d))}
+    if totals:
+        return totals.pop() if len(totals) == 1 else 0
+    return sum(1 for d in descs if IMAGE_DESC.match(d))
 
 
 def _clickable_parent(n, parents: dict) -> str:
@@ -465,6 +490,7 @@ class Phone:
     def type(self, chunk: str) -> None: ...
     def key(self, codes: str) -> None: ...
     def swipe(self, x1: int, y1: int, x2: int, y2: int) -> None: ...
+    def drag(self, x1: int, y1: int, x2: int, y2: int, ms: int) -> None: self.swipe(x1, y1, x2, y2)   # slow drag (no fling)
     def shell(self, cmd: str) -> str: return ""
     def screenshot(self, path: Path) -> bool: return False
     def done(self) -> None: ...
@@ -546,6 +572,9 @@ class AdbPhone(Phone):
 
     def swipe(self, x1, y1, x2, y2):
         self.a.swipe(x1, y1, x2, y2, 500)
+
+    def drag(self, x1, y1, x2, y2, ms):
+        self.a.swipe(x1, y1, x2, y2, ms)
 
     def shell(self, cmd):
         return self.a.shell(cmd) or ""
@@ -860,7 +889,7 @@ def _clear_input(phone: Phone, n: int) -> None:
 
 def _converse(phone: Phone, text: str, ctx, archive: Archive, sleep, *, private_pickup: bool = False,
               album: str = "", n_photos: int | None = None) -> dict:
-    from .musephoto import _left, _remove_attachments, attach_album
+    from .musephoto import _left, _try_remove, attach_album, recount
     ime_was = ensure_ime(phone, ctx)            # before launching the app: if the IME can't be switched, don't touch Muse
     s = _ready(phone, sleep, ctx)
     healed = s.healed
@@ -872,28 +901,40 @@ def _converse(phone: Phone, text: str, ctx, archive: Archive, sleep, *, private_
     if album:
         if norm(s.input_text):                  # check for a draft before attaching images: with a draft, leave the UI alone
             raise BeforeEffectError("Muse 输入框里有没发出的草稿,Gideon 不动它,这次没发;清掉或发掉后再说")
-        s = attach_album(phone, s, album, n_photos, sleep)
-        photos = len(s.attachments)
+        s, photos = attach_album(phone, s, album, n_photos, sleep)
+    typing = False                              # before typing starts, what is in the input box is not ours ⛔ clear it
     try:
         s = _focus_input(phone, s, sleep)
         if private_pickup and not s.muse_profile:
             raise BeforeEffectError("聚焦后找不到 Muse 会话身份，成交地址未发送")
         if norm(s.input_text):                  # someone else's (the owner's) unsent draft: never delete it for them
             raise BeforeEffectError("Muse 输入框里有没发出的草稿,Gideon 不动它,这次没发;清掉或发掉后再说")
+        typing = True
         for c in chunks(text):
             phone.type(c)
             sleep(0.5)
         sleep(1)
         s = _screen(phone, sleep)
-        if norm(s.input_text) != text or not s.send_xy or len(s.attachments) != photos:
+        seen = len(s.attachments)                       # text only: attachments that appear while typing are not sent along either
+        if photos and norm(s.input_text) == text:       # the strip does not show everything: recount fully before tapping send
+            seen, s = recount(phone, s, sleep)
+        if norm(s.input_text) != text or not s.send_xy or seen != photos:
             _clear_input(phone, max(len(s.input_text), len(text)))
             why = readback_why(text, norm(s.input_text), ime_name(phone.shell(IME_GET))) \
                 if norm(s.input_text) != text else "输入框文字对上了但没出发送键 / 附件数不对"
-            raise BeforeEffectError(f"输入框读回对不上:{why};附件 {len(s.attachments)}/{photos},已清空,没发送")
-    except BeforeEffectError as e:
-        if photos:                              # send not tapped yet: remove the images attached this time so they don't go out with the next message
-            raise BeforeEffectError(f"{e};图{_left(_remove_attachments(phone, sleep))}") from None
-        raise
+            raise BeforeEffectError(f"输入框读回对不上:{why};附件 {'数不清' if seen is None else seen}/{photos},已清空,没发送")
+    except Exception as e:                      # send not tapped yet: clear both text and images so they don't block / join the next message
+        why = str(e)
+        if not isinstance(e, BeforeEffectError):        # phone guard / disconnect: the text was not cleared as on the mismatch path
+            why = f"发送前出错({type(e).__name__}:{e}),没发送"
+            if typing:
+                try:
+                    _clear_input(phone, len(text))
+                except Exception:
+                    why += ";输入框里可能还留着这句草稿"
+        if photos:
+            why += f";图{_left(_try_remove(phone, sleep))}"
+        raise BeforeEffectError(why) from None
     if private_pickup:
         try:
             if not s.muse_profile:
@@ -902,7 +943,7 @@ def _converse(phone: Phone, text: str, ctx, archive: Archive, sleep, *, private_
         except BeforeEffectError as e:
             _clear_input(phone, len(text))
             if photos:
-                raise BeforeEffectError(f"{e};图{_left(_remove_attachments(phone, sleep))}") from None
+                raise BeforeEffectError(f"{e};图{_left(_try_remove(phone, sleep))}") from None
             raise
     before = _count_mine(s, text)
     phone.tap(*s.send_xy)
@@ -1022,7 +1063,7 @@ def _recount(phone: Phone, text: str, sleep, want: int) -> int:
 
 
 SCROLL_MAX = 15
-CHAT_TOP = 330            # below the top bar (Muse avatar / invite) is the scrollable chat area
+CHAT_TOP = 470            # only below the top bar (large Muse avatar + name, to y≈445) can be swiped: starting at y=350 nothing moves
 
 
 def _lane(s: Screen) -> tuple[int, int]:
@@ -1030,7 +1071,7 @@ def _lane(s: Screen) -> tuple[int, int]:
     so fixed coordinates would swipe on the input box / keyboard and not scroll; never press BACK to hide the keyboard (with no keyboard, BACK exits the chat)."""
     lo = CHAT_TOP
     hi = (s.input_xy[1] - 130) if s.input_xy else 850
-    return lo, max(hi, lo + 250)
+    return lo, max(hi, lo + 200)
 
 
 def _collect(phone: Phone, text: str, sleep) -> tuple[list[str], bool, list[str], bool]:
@@ -1114,11 +1155,17 @@ def peek(sent: str, ctx) -> dict:
             for _ in range(max(1, OPEN_WAIT // POLL)):
                 sleep(POLL)
                 s = parse(phone.dump())
-                if s.chat and s.input_xy:
+                if s.chat and (s.input_xy or s.approvals):
                     break
-            if not s.chat:
+            if s.chat and s.approvals:
+                # The approval sheet covers the chat (bubbles missing from the dump → own message not found): return approval on the first screen, ⛔ no scrolling in _collect
+                # to find it — dragging down scrolls the sheet and may dismiss the bottom sheet, so Alex would not know to tap it
+                mine, paras = reply_after(s, sent)
+                out = {"found": mine, "status": "approval", "reply": "\n".join(paras) if mine else "",
+                       "truncated": True, "suggestions": chips_after(s, sent) if mine else [], "approvals": s.approvals}
+            elif not s.chat:
                 raise BeforeEffectError("Meta AI App 没出现 Muse 聊天界面,这次没读到")
-            if s.streaming:
+            elif s.streaming:
                 out = {"found": reply_after(s, sent)[0], "status": "streaming", "reply": "", "truncated": True,
                        "suggestions": [], "approvals": s.approvals}
             else:

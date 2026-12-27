@@ -16,7 +16,7 @@ from gideon.connectors import echo
 from gideon.connectors._remote import RemoteOutcomeUnknown
 from gideon.core.executor import DISPATCH_SESSION_ENV, BeforeEffectError
 from tests.test_connectors import Ctx, fake_run, payload_of
-from tests.test_tesla_charge import CFG, FREE_END, P0, FakeCP, FakeHA2, FakePush, kinds, rows_cp
+from tests.test_tesla_charge import CFG, FREE_END, P0, REAL_PRICE, FakeCP, FakeHA2, FakePush, kinds, rows_cp
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -341,3 +341,90 @@ def test_config_repeat_values_from_toml():
     # Red: the repeat interval / cap in config isn't read or drifts from 15 / 6
     cfg = T.load_cfg()
     assert (cfg.cpover_repeat_min, cfg.cpover_repeat_max, cfg.echo_enabled) == (15, 6, 1)
+
+
+# ---------- the fixed 3-hour rule (warn / overdue) is announced on Echo too ----------
+
+def fixed_sweep(tmp_path, cp, say, until, cfg=CFG, rows=None):
+    t, pushes = P0 + timedelta(minutes=2), []
+    while t < until:
+        pushes += tick(tmp_path, t, cp, say, rows=rows, cfg=cfg).sent
+        t += timedelta(minutes=2)
+    return pushes
+
+
+def fixed_kinds(say):
+    return [rid.split("say-")[1].split("-")[0] for _, rid in say.calls]
+
+
+def test_fixed_3h_warn_and_overdue_announce_in_english(tmp_path):
+    # Red: warn / overdue of the fixed 3-hour rule only push, no Echo announcement; announced in Chinese; timing not at push time
+    say, cp = FakeSay(), FakeCP(price={**REAL_PRICE, "energyFee": {"touFeeList": [1]}})   # pricing unreadable → fixed 3h
+    pushes = fixed_sweep(tmp_path, cp, say, P0 + timedelta(minutes=190))
+    assert [m["rid"].split("-")[2] for m in pushes] == ["plug", "warn", "overdue"]
+    assert fixed_kinds(say) == ["warn", "overdue"]
+    (w, wr), (o, orid) = say.calls
+    assert w == "Your car has been charging at the charger for almost 3 hours. Please unplug."
+    assert o == "The 3 hour limit at the charger has been reached. Please unplug."
+    assert wr.startswith("tesla-charge-say-warn-") and orid.startswith("tesla-charge-say-overdue-")
+    assert all(t.isascii() for t, _ in say.calls)
+    assert all("Echo" not in m["body"] for m in pushes)
+
+
+def test_fixed_3h_when_chargepoint_unreadable_announces_too(tmp_path):
+    # Red: warn / overdue when ChargePoint is unreadable (fallback) not announced
+    say = FakeSay()
+    fixed_sweep(tmp_path, FakeCP(err="net"), say, P0 + timedelta(minutes=190))
+    assert fixed_kinds(say) == ["warn", "overdue"]
+
+
+def test_real_1221_price_with_priceSetBy_takes_unplug_path_not_fixed_3h(tmp_path):
+    # Red: an extra priceSetBy in station pricing makes the whole record unreadable, falling back to fixed 3 hours (warn / overdue didn't take the unplug / cpover path)
+    say, cp = FakeSay(), FakeCP(price={**REAL_PRICE, "priceSetBy": "OWNER"})
+    pushes = fixed_sweep(tmp_path, cp, say, FREE_END + timedelta(minutes=2))
+    assert [m["rid"].split("-")[2] for m in pushes] == ["plug", "unplug", "cpover"]
+    assert slots(say) == ["unplug", "n0"]
+
+
+def test_fixed_3h_say_once_per_kind_never_replayed(tmp_path):
+    # Red: each warn / overdue announcement is tried once; no replay next round after failure / unknown result / crash
+    for status in ("failed", "unknown", RuntimeError("crash")):
+        d = tmp_path / str(type(status).__name__ + str(status))
+        say = FakeSay(status)
+        fixed_sweep(d, FakeCP(err="net"), say, P0 + timedelta(minutes=200))
+        assert fixed_kinds(say) == ["warn", "overdue"], status
+
+
+def test_fixed_3h_offline_push_still_sent_with_note(tmp_path):
+    # Red: warn / overdue not pushed when Echo is offline, or the push lacks the "没播" (not announced) note
+    say = FakeSay("offline")
+    pushes = fixed_sweep(tmp_path, FakeCP(err="net"), say, P0 + timedelta(minutes=190))
+    by = {m["rid"].split("-")[2]: m["body"] for m in pushes}
+    assert by["warn"].endswith("Echo 不在线,没播。") and by["overdue"].endswith("Echo 不在线,没播。")
+
+
+def test_fixed_3h_offline_note_survives_crash_between_say_and_push(tmp_path):
+    # Red: the warn announcement result was saved, the process exited before pushing, and the resend drops "Echo 不在线,没播"
+    say, cp = FakeSay("offline"), FakeCP(err="net")
+    fixed_sweep(tmp_path, cp, say, P0 + timedelta(minutes=172))
+    st = json.loads((tmp_path / "state.json").read_text())
+    rec = next(iter(st["sessions"].values()))
+    rec.pop("warn")
+    (tmp_path / "state.json").write_text(json.dumps(st))
+    p = tick(tmp_path, P0 + timedelta(minutes=174), cp, say)
+    assert [m["rid"].split("-")[2] for m in p.sent] == ["warn"] and p.sent[0]["body"].endswith("Echo 不在线,没播。")
+    assert fixed_kinds(say) == ["warn"]
+
+
+def test_fixed_3h_disabled_or_no_say_never_announces(tmp_path):
+    # Red: warn / overdue still announced with echo_enabled = 0
+    say = FakeSay()
+    pushes = fixed_sweep(tmp_path, FakeCP(err="net"), say, P0 + timedelta(minutes=190), cfg=T.Cfg(echo_enabled=0))
+    assert say.calls == [] and [m["rid"].split("-")[2] for m in pushes] == ["plug", "warn", "overdue"]
+
+
+def test_legacy_cp_disabled_warn_overdue_announce(tmp_path):
+    # Red: the pure fixed-3-hour path with cp_enabled = 0 not announced
+    say = FakeSay()
+    fixed_sweep(tmp_path, None, say, P0 + timedelta(minutes=190), cfg=T.Cfg(cp_enabled=0))
+    assert fixed_kinds(say) == ["warn", "overdue"]

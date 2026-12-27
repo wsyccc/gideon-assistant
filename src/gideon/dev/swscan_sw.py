@@ -13,6 +13,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from .. import devharnesscut
 from .swscan import MAL_ACTION, OSV_MAX_BATCH, osv_http, vkey
 
 
@@ -63,7 +64,7 @@ def parse_upgradable_security(text: str) -> list[dict]:
     for ln in text.splitlines():
         m = re.match(r"([^/\s]+)/(\S+) (\S+) .*\[upgradable from: (\S+)\]", ln)
         if m and "-security" in m.group(2):
-            out.append({"id": f"APT-SECURITY-{m.group(1)}", "package": m.group(1), "version": m.group(4),
+            out.append({"id": f"APT-SECURITY-{m.group(1)}", "package": m.group(1), "version": m.group(4), "fixed": m.group(3),
                         "severity": "high", "source": "apt -security suite",
                         "action": f"sudo apt-get install --only-upgrade {m.group(1)}(→ {m.group(3)})"})
     return out
@@ -136,6 +137,7 @@ def scan_software(home: Path, cfg: dict, fetch=osv_http, run=run_cmd) -> dict:
     sw = cfg.get("software", {})
     comps = pyenv_interpreters(home) + npm_globals(home, sw.get("npm_prefixes", [])) + brew_cellar(sw.get("brew_cellars", []))
     sources: list[dict] = []
+    company_skipped = 0
     for kind, argv, parse in (("apt", ["dpkg-query", "-W", "-f", "${Package} ${Version}\\n"], parse_dpkg),
                               ("docker", ["docker", "ps", "--format", "{{.Names}}\t{{.Image}}"], parse_docker)):
         rc, text = run(argv)
@@ -146,6 +148,10 @@ def scan_software(home: Path, cfg: dict, fetch=osv_http, run=run_cmd) -> dict:
     pc, ps = run_probes(run, cfg)
     comps += pc
     sources += ps
+    if devharnesscut.is_dormant(cfg):   # once dormant, don't even query OSV for the company's software components: drop them by owner first
+        from .swscan import COMPANY_OWNERS, owner_of
+        kept = [c for c in comps if owner_of(c["where"], cfg, c["kind"]) not in COMPANY_OWNERS]
+        company_skipped, comps = len(comps) - len(kept), kept
     apt_hits: list[dict] = []
     rc, text = run(["apt", "list", "--upgradable"])
     if rc == 0:
@@ -155,7 +161,14 @@ def scan_software(home: Path, cfg: dict, fetch=osv_http, run=run_cmd) -> dict:
     osv, st = osv_npm(comps, fetch)
     sources.append(st)
     items = [{**c, "findings": match_component(c, cfg) + osv.get((c["name"], c["version"]), [])} for c in comps]
-    if apt_hits:
-        items.append({**comp("apt", "(pending security updates)", str(len(apt_hits)), "apt"), "findings": apt_hits})
+    if apt_hits:   # this host (server) also reads unattended-upgrades state (read only): who upgrades / next auto install (same as the ubuntu4 list)
+        from .swscan_remote import UU_CMD, parse_unattended, sections, upg_suites, uu_reason
+        urc, utext = run(["sh", "-c", UU_CMD])
+        uu = parse_unattended(sections(utext).get("UU", "") if urc == 0 else "")
+        # extract reasons now, drop the log tail: swscan --json / CLI output must not carry hundreds of raw log lines
+        uu["reasons"] = {f["package"]: uu_reason(f["package"], uu) for f in apt_hits}
+        uu.pop("log", None)
+        items.append({**comp("apt", "(pending security updates)", str(len(apt_hits)), "apt"), "findings": apt_hits,
+                      "_uu": {**uu, "suites": upg_suites(text)}})
     certs = [c["version"] for c in comps if c["kind"] == "apt" and c["name"] == "ca-certificates"]
-    return {"components": items, "sources": sources, "ca_certificates": certs}
+    return {"components": items, "sources": sources, "ca_certificates": certs, "company_skipped": company_skipped}

@@ -909,6 +909,9 @@ def problem(text: str, res: dict) -> str | None:
         if u.rstrip(".。") not in urls:
             return f"链接 {u[:60]} 不是这次读过的返利网页面"
     concl = next((ln for ln in t.splitlines() if ln.strip().startswith("结论")), "").lower()
+    if not concl:       # Q&A-outlet drafts have no "结论:" (conclusion) line: title + first summary paragraph are the conclusion (bl-091f913a, ⛔ without the section names a correct reply would always be bounced)
+        body = [ln.strip() for ln in t.splitlines() if ln.strip()]
+        concl = " ".join(ln for ln in body[:2] if not ln.startswith(("##", "- ", "来源", "链接"))).lower()
     # split the conclusion by domain and check each part against its own site (with two countries, swapping winners must not pass)
     pos = sorted((concl.find(tg["domain"].lower()), i) for i, tg in enumerate(ts) if tg["domain"].lower() in concl)
     seg = {i: concl[p:(pos[k + 1][0] if k + 1 < len(pos) else len(concl))] for k, (p, i) in enumerate(pos)}

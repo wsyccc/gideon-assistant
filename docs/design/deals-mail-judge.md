@@ -90,7 +90,7 @@ how, deadline, caveats, why pushed, quote, unsure).
 Source of truth = the original mail; the judgement is a paraphrase with verbatim quotes. Deadlines are quoted, never
 converted (expiry comes from `kb.derive`); the daily cap uses the family time-zone date; local-model speed is handled
 via `agent.left()`. The model only decides "concrete offer? worth interrupting? how to get it"; all tiers fail -> retry
-next round, give up after 3 (not pushed).
+next round, give up after 3 -> not pushed, handed to the knowledge-base extraction pipeline (Codex → agy → Claude).
 
 ## What may change / failure handling
 

@@ -43,7 +43,7 @@ def rewrite(item: dict, comment: str, *, runner=run_agent, family_names: tuple[s
         "没被要求改的部分原样保留;price_cad 只在意见里明确要改价格时给(必须是意见里写明的数字),否则 null。"
         "⛔ 不写地址 / 电话 / 邮箱 / 家人名 / 取货地点,不夸大。")
     res = runner(AgentTask(name="idle-revise", prompt=S.hide_deal_pickup(prompt, ""), expect="json", required_keys=("title", "description_en", "description_zh"),
-                           timeout_sec=300, claude_model="sonnet", priority="interactive"))
+                           timeout_sec=300, priority="interactive"))
     if not res.ok or not isinstance(res.data, dict):
         raise IdleError("模型没改成功,草稿没动,可以再回一次意见")
     d = res.data

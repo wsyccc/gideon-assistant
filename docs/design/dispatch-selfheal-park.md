@@ -18,3 +18,25 @@ marker is voided by the later reopen (`mark_void`). Old markers without `gen`: a
 - Markers are read **before and after** reading the backlog and unioned (`union_marks`): reading only before misses a new park in between; reading only after lets a reopen in between clear markers and release an old done downstream.
 - `park()`'s local + shared steps and the whole of `release_reopened` hold `blocked/.lock` (no interleaving on one machine; cross-machine interleaving at worst makes downstream wait longer — the safe side;
   done items go through `dispatch unpark`). Both copies never move `gen` backwards: a late write with an older gen doesn't overwrite a newer one, a newer write with the same gen does (same gen → same voiding verdict; ⛔ no wall-clock comparison); only old formats without gen on both sides compare times. Locally compared under the lock, in the shared table via `ON CONFLICT … WHERE`. dispatch self-heal's internal `_reopen` already unparks first.
+
+## Alerts that need the owner: friday sends via server, batched resend, waiting-on-prerequisite is not pushed
+
+`notify.owner_push` has `runs_on = server / mac / rusty`, so on friday (the dispatcher) it is `rejected` outright: every
+"needs the owner" alert from the dispatcher (`notify_human_failed … rejected`) then stays undelivered, leaving only a line in
+dispatch.log. Fix: when this machine is not in the capability's `runs_on`, `notifyclient.push` (`forward_alias`: the ssh alias
+machine in runs_on, preferably server) runs `bin/gideon run notify.owner_push …` in server's clone over ssh (`push_via_server`;
+idempotency / 24h dedup / readback all happen on server, ⛔ no separate sending channel). Text only (images / screenshots at
+local paths do not get through); `GIDEON_DISPATCH_SESSION` is passed along (dry-run do-not-disturb still applies). Outcome:
+ssh cannot connect / remote non-zero with no result = `failed` (may resend); timeout / rc 0 with no readable result =
+`unknown` (may have been delivered, ⛔ no resend).
+
+Undelivered alerts go to `heal/unsent.jsonl`; `flush_unsent` at the start of a tick resends them after tidying: only the latest
+one per item is kept; dropped if the item is no longer `blocked / doing` (done / dropped / reopened) or its latest block reason
+is waiting on another item / another repo (`selfheal.waiting_on`); if ≥2 remain they are sent as one digest (`unsent_digest`,
+one line per item, at most 6 items), 1 is sent as is; marked reported only after a successful push, and on failure the tidied
+ones are kept for the next tick; if the backlog cannot be read, send anyway.
+`waiting_on` matches: "依赖 / 等 / 先" (depends on / wait for / first) before a backlog id, "之后 / done 后" (after / after done)
+behind it, "前置没清完" (prerequisites not cleared), waiting on the account-pool repo / another repo; naming the owner in the
+same clause, hard human matters and waiting for live measurement do not count.
+`selfheal.decide` looks at it only where it would otherwise fall to "unrecognized → HUMAN", and takes `handoff` (`SH.WAIT`,
+leaves a backlog note, ⛔ no push).

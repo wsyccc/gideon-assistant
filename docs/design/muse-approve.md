@@ -2,8 +2,8 @@
 
 ## Why
 
-Before Muse calls a tool in the Meta AI app (publish a listing, renew, read Your listings) it shows an approval sheet "Allow / Deny · needs approval". Originally Gideon never tapped it
-and always sent the owner a card to tap on the phone. Design decision: the owner's "发吧" (go ahead) on the Elsa preview already is the approval,
+Muse shows an "Allow / Deny · needs approval" sheet before calling a tool in the Meta AI app (publish, renew, read Your listings). Originally the owner was always sent a card to tap.
+Design decision: the owner's 「发吧」 (go ahead) on the Elsa preview already is the approval,
 so Gideon taps it itself once the sheet's content matches the owner's final draft; the owner is involved only on mismatch / unrecognized sheets.
 
 ## How (`src/gideon/connectors/museapprove.py`, write capability `muse.approve`)
@@ -27,11 +27,12 @@ so Gideon taps it itself once the sheet's content matches the owner's final draf
    `CONTINUE_WAIT` seconds to see Muse continue (generating, or a last message that is new Muse text absent from the screen where the sheet vanished — old messages scrolling out / in don't count);
    `verify` decides. No read-back -> unknown, never re-tap.
 
-**Real samples**: the create-listing sheet = header "创建 Marketplace 交易帖" + title / price / initial status / condition / category / location /
-delivery / description; the edit-listing sheet = a plain-language Muse summary on top + a ScrollView with "action / listing or item / link / current status / new price"
-(`tests/fixtures/muse_approval_edit_1207.xml`).
+**Real samples** (`tests/fixtures/muse_approval_edit_1207.xml`): create sheet = header 「创建 Marketplace 交易帖」 (create Marketplace listing) + title / price / initial status / condition / category / location / delivery / description; edit sheet = Muse's summary + action / item / link / current status / new price.
 "Allow / Deny" are non-tappable TextViews; the tappable element is the wrapping View.
-A read-only Your listings query (keepalive) showed no approval sheet; Muse answered directly.
+
+**How musechat recognises an approval sheet**: `parse` records a tappable-ancestor 「允许 / 拒绝」 (Allow / Deny) node (not in bubbles), or, with the buttons scrolled off, the bottom bar
+「需要批准」 (needs approval, `APPROVAL_MARK`); both only in the Meta AI package on the chat page. `peek` returns `status=approval` when the first screen shows a sheet (`found` may be False), ⛔ without `_collect`
+scrolling for our message — that drags the sheet, may dismiss it, and publish would not send the "waiting for your approval" card.
 
 The real create sheet had no photo count; photos are guarded before publishing by "photo send read back N + Muse receipt RECEIVED N" (`idle-publish.md`),
 and `PHOTOS` is compared after listing.
@@ -41,20 +42,18 @@ and `PHOTOS` is compared after listing.
 - Publishing (`idle/publish.py::_approval`): Muse returns `approval` (in the reply to the publish message, or seen later by peek; a sheet covering the chat with our message not found
   also counts) -> persist `publish.approve.state=sent` first, then tap, with a new request_id each time (a failed receipt with the same id would be replayed). If the sheet is gone when tapping (none,
   maybe the owner tapped) / already allowed -> later sheets aren't auto-tapped; a red card says "possible duplicate listing, check Your listings and deny if it exists". peek sees a sheet but
-  can't find our message -> `mismatch=skip`. allow -> wait for the link; deny -> hand to the owner for manual publishing, card states the mismatch; skip -> card
+can't find our message -> `mismatch=skip`. allow -> wait for the link; deny -> pending repair, the repair item records the mismatch; skip -> card
   "the publish approval needs a look" (once); failed (phone busy not counted; not enabled / bad params counted) -> tap again next round, card after `APPROVE_TRIES`;
   unknown / crash at sent -> card, never tap again. **Each publish auto-allows only once**; a second "create" sheet (possible duplicate listing) -> card asks the owner.
-- Keepalive (`idle/keepalive.py`): the status-check message -> `kind=read`, at most `STATUS_APPROVE_MAX` times, card if it can't tap; the renew message -> `kind=renew`
-  (expect = final title + latest read price + listing link); deny -> renewal recorded failed + red card; card if it can't tap; renewals not finished that round are rechecked each round within `STATUS_WAIT`
-  (at most `STATUS_APPROVE_MAX` times).
-- Other Muse actions needing approval (price changes, deletions, buyer-related) that the owner hasn't confirmed on a preview still go to the owner (callers don't use `muse.approve`).
+- Keepalive (`idle/keepalive.py`): status check -> `kind=read`, renew message -> `kind=renew` (expect = final title + latest price + link); deny -> renewal failed + red card; can't tap -> card; unfinished renewals are rechecked within `STATUS_WAIT`; at most `STATUS_APPROVE_MAX` taps.
+- Forwarded price change on a sale listing: `kind=price`, see `idle-relay-approval.md`.
+- Other Muse actions needing approval (deletions, buyer-related) that the owner hasn't confirmed on a preview still go to the owner (callers don't use `muse.approve`).
 
 ## Existing options evaluated
 
-- Candidates: (1) set Muse's connector permission to "Always allow" (available in Muse settings): easy, but opens every tool call, including write actions Gideon didn't request —
-  rejected; (2) a third-party Muse MCP (useapi.net, unofficial, needs the account); (3) a verify-then-tap capability on the existing `muse.chat` adb driver.
-- Maintenance: depends on the sheet's field labels and "Allow / Deny" text; anything unrecognized skips to the owner, never a silent wrong tap. License: no new dependencies.
-- Security: taps only what Gideon asked for, field-by-field verification, never "Always allow", read-back after tapping, unknown never re-tapped.
+- Candidates: (1) Muse's "Always allow": opens every tool call, including unrequested writes —
+  rejected; (2) third-party Muse MCP (useapi.net, unofficial, needs the account); (3) verify-then-tap on the existing `muse.chat` adb driver.
+- Maintenance: depends on field labels and button text; unrecognized → owner, never a wrong tap. No new dependencies.
 - Conclusion: build (3) — nothing existing drives Meta AI app approval sheets.
 
 ## Source of truth and periodic checks
@@ -68,10 +67,10 @@ Button coordinates are never hard-coded: each time the center of the nearest tap
 
 ## Agent fallback
 
-No model: recognizing the sheet, comparing fields, tapping and read-back are all code. Unrecognized / mismatched sheets go to the owner (card with the reason); a model never guesses whether to tap.
+No model: recognition, comparison, tapping and read-back are code; anything unrecognized goes to the owner with the reason.
 
 ## What may change / what to do on errors
 
 - The app renames field labels / header wording -> action unrecognized or title/price unreadable -> skip; the owner gets a "needs a look" card.
-- Muse changes the title / price (even just case) -> deny, switch to manual, card names the field; the owner handles it on the manual-publish card.
+- Muse changes the title / price (even just case) -> deny into pending repair, the repair item names the field (`idle-publish-repair.md`).
 - Tapped but no read-back -> unknown, never re-tap; check in the app whether the sheet is still there.

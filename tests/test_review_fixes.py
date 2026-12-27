@@ -53,7 +53,7 @@ def test_3_clock_only_banner_long_past_means_tomorrow():
     now = datetime(2026, 10, 17, 23, 0, tzinfo=VAN)
     got = Q.parse_banner_reset("You've hit your session limit · resets 1am (America/Vancouver)", now=now)
     assert got == datetime(2026, 10, 18, 1, 0, tzinfo=VAN)
-    just_past = Q.parse_banner_reset("resets 10:30pm (America/Vancouver)", now=now)
+    just_past = Q.parse_banner_reset("You've hit your session limit · resets 10:30pm (America/Vancouver)", now=now)
     assert just_past == datetime(2026, 10, 17, 22, 30, tzinfo=VAN)        # just passed -> still today (resume immediately)
 
 

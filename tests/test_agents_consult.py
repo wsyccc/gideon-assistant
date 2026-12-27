@@ -16,9 +16,10 @@ from gideon.agents import consult as CS
 from gideon.agents import glossary as GL
 from gideon.agents import runner as AR
 from gideon.agents.base import AgentTask, Attempt, state_dir
-from gideon.agents.cooldown import Cooldowns
+from tests import agyfake as AF
 
 NOW = 1_800_000_000.0
+pytestmark = pytest.mark.usefixtures("agy_io")
 
 
 def call(args: dict, cid: str = "c1", name: str = CS.TOOL) -> dict:
@@ -95,10 +96,17 @@ def test_local_consult_goes_to_codex_and_answer_is_fed_back():
     assert hit and hit.status == "auto" and hit.learned_by == "codex" and hit.sources == ("https://example.com/t/1",)
 
 
-def test_codex_limited_falls_to_agy_then_claude():
-    # Fails if: consult chain is not Codex → agy → Claude, or a rate-limited tier does not fall through
+def test_codex_limited_falls_to_agy_then_claude(monkeypatch):
+    # Red if: before month end the consult chain is not Codex → Claude → agy / after the Claude-first window it does not go back to Codex → agy → Claude
+    from gideon.agents import enginepref as EP
     ans = {"answer": "指数据点", "confident": True, "sources": []}
     q = dict(JARGON, kind="confusing", term="")
+    assert CS.CONSULT_CHAIN == ("codex", "agy", "claude")
+    assert CS.consult_chain(EP.claude_first_until() - 60) == ("codex", "claude", "agy")
+    assert CS.consult_chain(EP.claude_first_until() + 60) == ("codex", "agy", "claude")
+
+    # 1) after the Claude-first window: Codex → agy → Claude
+    monkeypatch.setattr(CS.time, "time", lambda: EP.claude_first_until() + 60)
     llm = ScriptLLM({"content": "", "tool_calls": [call(q)]}, FINAL)
     order = []
 
@@ -111,11 +119,21 @@ def test_codex_limited_falls_to_agy_then_claude():
     claude = Lim("claude", consult=ok("claude", ans))
     r = AR.run_agent(AgentTask(**TASK), backends(llm, codex=codex, agy=agy, claude=claude))
     assert r.ok and r.backend == "qwen" and order == ["codex", "agy", "claude"]
-    assert CS.CONSULT_CHAIN == ("codex", "agy", "claude")
     row = ledger()[-1]
     assert row["backend"] == "claude" and row["attempts"] == "codex:rate_limited → agy:rate_limited → claude:ok"
     tool = [m for m in llm.seen[1]["messages"] if m["role"] == "tool"][0]["content"]
     assert "指数据点" in tool and "claude" in tool
+
+    # 2) before month end: Codex → Claude → agy
+    monkeypatch.setattr(CS.time, "time", lambda: EP.claude_first_until() - 60)
+    llm2 = ScriptLLM({"content": "", "tool_calls": [call(q)]}, FINAL)
+    order.clear()
+    codex2 = Lim("codex", consult=Attempt("codex", "rate_limited", "rate limited"))
+    claude2 = Lim("claude", consult=Attempt("claude", "rate_limited", "rate limited"))
+    agy2 = Lim("agy", consult=ok("agy", ans))
+    r2 = AR.run_agent(AgentTask(**TASK), backends(llm2, codex=codex2, agy=agy2, claude=claude2))
+    assert r2.ok and order == ["codex", "claude", "agy"]
+    assert ledger()[-1]["attempts"] == "codex:rate_limited → claude:rate_limited → agy:ok"
 
 
 def test_cloud_prompt_is_scrubbed_before_leaving():
@@ -308,45 +326,29 @@ class FakeRun:
 
 
 def login_choice():
-    """Real shape of the pool's `agypool.pick` login slot (`codexpool.Choice`; empty GEMINI_API_KEY in env = strip it)."""
-    from model_accounts import codexpool as XP
-    return XP.Choice(account=AG.LOGIN_ACCOUNT, name="google", tier=XP.TIER_SUB, home="", why="agy login",
-                     env={"GEMINI_API_KEY": ""}, skipped={})
+    """Ticket for the pool's agy login slot (real shape `tests/fixtures/pool_agy_shapes.json`; empty GEMINI_API_KEY in env = strip it)."""
+    return AF.login_step()
 
 
 def key_choice():
-    from model_accounts import codexpool as XP
-    return XP.Choice(account="agy-api:gemini", name="gemini", tier=XP.TIER_PAID, home="", why="credit about to expire", env={},
-                     skipped={}, key_sha="563fa789", secret_env={"GEMINI_API_KEY": "AIza-SECRET-KEY"})
+    return AF.key_step()
 
 
 def pool_wait(until=NOW + 3 * 86400):
-    from model_accounts import codexpool as XP
-    return XP.Wait(until=until, reasons={"agy:google": "Gemini group quota exhausted until 12-12 22:27", "agy-api:gemini": "caller disallows paid"})
+    return AF.wait_step(until)
 
 
-class FakePool:
-    """Fake pool: `pick` yields the given results in order (last repeats); records each pick / report."""
-
-    def __init__(self, *picks, usage_ok=True):
-        self.picks, self.usage_ok, self.calls, self.reports = list(picks) or [login_choice()], usage_ok, [], []
-
-    def pick(self, caller, record=True):
-        self.calls.append((caller, record))
-        return (self.picks.pop(0) if len(self.picks) > 1 else self.picks[0]), self.usage_ok
-
-    def report(self, choice, outcome, text=""):
-        self.reports.append((choice.account, outcome))
+FakePool = AF.FakePool
 
 
 def _agy(run, hosts=("rusty", "friday"), here="server", tmp_path=None, pool=None):
-    cool = Cooldowns(path=(tmp_path / "cd.json") if tmp_path else None, now=lambda: NOW)
     pool = pool or FakePool()
     leg = AG.Leg(base=tmp_path, now=lambda: NOW) if tmp_path else None
-    b = AG.AgyBackend(run, cool, now=lambda: NOW, hosts_fn=lambda: list(hosts), here_fn=lambda: here,
-                      alias_fn=lambda h: h + "-ssh", pick_fn=pool.pick, report_fn=pool.report, leg=leg)
+    b = AG.AgyBackend(run, now=lambda: NOW, hosts_fn=lambda: list(hosts), here_fn=lambda: here,
+                      alias_fn=lambda h: h + "-ssh", ticket_fn=pool.ticket_fn, leg=leg)
     b.fake_pool = pool
-    return b, cool
+    return b, None
+
 
 
 def test_agy_parse_real_outputs():
@@ -361,28 +363,28 @@ def test_agy_parse_real_outputs():
 
 
 def test_agy_quota_stops_the_leg_reports_pool_and_never_burns_other_hosts(tmp_path):
-    # Fails if: after hitting quota it moves to another host burning the same Google account / no pool report / no fallback ledger / recovery time ignores Resets in
+    # Red if: after hitting quota it moves to another host burning the same Google account / no pool report / no fallback ledger /
+    # recovery time ignores Resets in / a local cooldown file is written again (the pool is the source of truth for cooldowns)
     run = FakeRun((3, QUOTA_OUT, QUOTA_ERR), (0, OK_OUT, ""))
-    b, cool = _agy(run, tmp_path=tmp_path)
+    b, _ = _agy(run, tmp_path=tmp_path)
     att = b.run(AgentTask(name="consult-x", prompt="问题", tools="none", web=True))
     assert att.status == "rate_limited" and "rusty agy:google: quota hit" in att.detail and "next tier" in att.detail
     assert len(run.calls) == 1 and b.fake_pool.reports == [("agy:google", "limited")]
-    assert b.fake_pool.calls == [("gideon/agy/consult-x", True)]
+    assert b.fake_pool.starts == ["consult-x"]
+    assert b.fake_pool.limited[0]["until"] == NOW + 65 * 3600 + 97                # recovery time = Resets in, reported to the pool
     st = b.leg.state()
     assert st["state"] == "fallback" and st["until"] == NOW + 65 * 3600 + 97 and st["task"] == "consult-x"
-    assert cool.active("agy", AG.LOGIN_COOL)["until"] == NOW + 65 * 3600 + 97     # fallback when this host cannot read /usage
-    assert cool.active("agy", "rusty") is None and cool.active("agy", "friday") is None
+    assert not (state_dir() / "agents" / "cooldown.json").exists()               # ⛔ no local cooldown
 
 
-def test_agy_auth_cools_that_host_only_and_tries_next(tmp_path):
-    # Fails if: not-logged-in host not cooled / no move to the next host / cooled host still tried / success not reported to the pool
+def test_agy_auth_marks_that_host_only_and_tries_next(tmp_path):
+    # Red if: not-logged-in host not recorded / no move to the next host / recorded host still tried / success not reported / login failure blamed on the account
     run = FakeRun((1, AUTH_OUT, AUTH_ERR), (0, OK_OUT, ""), (0, OK_OUT, ""))
-    b, cool = _agy(run, tmp_path=tmp_path)
+    b, _ = _agy(run, tmp_path=tmp_path)
     att, _ = b.run(AgentTask(name="consult-x", prompt="问题", web=True))
     assert att.status == "ok" and "host=friday" in att.detail and "account=agy:google" in att.detail
-    assert cool.active("agy", "rusty")["until"] == NOW + AG.AUTH_COOLDOWN_S and cool.active("agy", "friday") is None
-    assert cool.active("agy", "rusty")["reason"].startswith(AG.AUTH_TAG)   # cooldown kind detected by tag, not by truncated text
-    assert b.fake_pool.reports == [("agy:google", "ok")]
+    assert b._auth_bad["rusty"] == NOW + AG.AUTH_BAD_S and "friday" not in b._auth_bad
+    assert b.fake_pool.reports == [("agy:google", "ok")] and b.fake_pool.limited == []
     att2, _ = b.run(AgentTask(name="consult-x", prompt="问题", web=True))
     assert att2.status == "ok" and [c[0][5] for c in run.calls] == ["rusty-ssh", "friday-ssh", "friday-ssh"]
 
@@ -394,36 +396,41 @@ def test_agy_pool_wait_skips_agy_then_restores_when_pool_says_ok(tmp_path):
     b, _ = _agy(run, tmp_path=tmp_path, pool=pool)
     t = AgentTask(name="consult-x", prompt="问题", web=True)
     a1, a2 = b.run(t), b.run(t)
-    assert a1.status == a2.status == "rate_limited" and run.calls == [] and "Gemini group quota exhausted" in a1.detail
-    assert b.cool.active("agy", AG.LOGIN_COOL)["until"] == NOW + 86400      # recovery time read by the pool is also kept as fallback (next job without /usage must not pass)
+    assert a1.status == a2.status == "rate_limited" and run.calls == [] and "Gemini 组额度用完" in a1.detail
     assert b.leg.state()["until"] == NOW + 86400
     a3, _ = b.run(t)
     assert a3.status == "ok" and len(run.calls) == 1 and b.leg.state()["state"] == "agy"
     rows = [json.loads(x) for x in (tmp_path / "agy-leg.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [r["state"] for r in rows] == ["fallback", "agy"] and rows[1]["since"] == NOW
+    assert AF.IO["abandoned"] and all(c["outcome"] == "abandon" for c in AF.IO["abandoned"])   # no slot in the whole chain: abandon the flow, do not leave it waiting
 
 
-def test_agy_local_backstop_only_when_usage_unreadable(tmp_path):
-    # Fails if: retrying after quota when /usage is unreadable / blocked by a stale local cooldown when /usage is readable and the pool says OK
-    cool = Cooldowns(path=tmp_path / "cd.json", now=lambda: NOW)
-    cool.set("agy", AG.LOGIN_COOL, NOW + 3600, "Resets in 1h")
+def test_agy_never_reads_usage_or_keeps_cooldown_locally(tmp_path):
+    # Red if: the agy tier reads /usage locally / records an agy:google cooldown again (both live in the pool);
+    # an old cooldown.json blocks a ticket the pool handed out
+    legacy = state_dir() / "agents" / "cooldown.json"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text(json.dumps({"agy:google": {"until": NOW + 3600, "reason": "old cooldown", "at": NOW}}), encoding="utf-8")
     run = FakeRun((0, OK_OUT, ""))
-    b, _ = _agy(run, tmp_path=tmp_path, pool=FakePool(usage_ok=False))
-    att = b.run(AgentTask(name="x", prompt="p", web=True))
-    assert att.status == "rate_limited" and run.calls == [] and "cannot read agy /usage" in att.detail
-    b2, _ = _agy(run, tmp_path=tmp_path, pool=FakePool(usage_ok=True))
-    assert b2.run(AgentTask(name="x", prompt="p", web=True))[0].status == "ok" and len(run.calls) == 1
-    assert cool.active("agy", AG.LOGIN_COOL) is None              # a successful login run clears the stale fallback
+    b, _ = _agy(run, tmp_path=tmp_path)
+    assert b.run(AgentTask(name="x", prompt="p", web=True))[0].status == "ok" and len(run.calls) == 1
+    import importlib.util
+    assert importlib.util.find_spec("gideon.agents.cooldown") is None
+    import ast
+    mods = {n.module or "" for n in ast.walk(ast.parse(Path(AG.__file__).read_text(encoding="utf-8"))) if isinstance(n, ast.ImportFrom)}
+    mods |= {a.name for n in ast.walk(ast.parse(Path(AG.__file__).read_text(encoding="utf-8"))) if isinstance(n, ast.Import) for a in n.names}
+    assert not any("model_accounts" in m or m.endswith("cooldown") for m in mods)
+    assert not hasattr(AG, "pool_pick") and not hasattr(AG, "pool_report") and not hasattr(AG, "DEFAULT_LIMIT_S")
 
 
 def test_agy_tool_429_falls_through_without_marking_quota(tmp_path):
     # Fails if: a third-party tool 429 is treated as agy quota exhaustion (login cooled / pool told limited) / no fall-through
     err = "error: tool web_fetch got HTTP 429 Too Many Requests from api.github.com"
     run = FakeRun((1, '{"status":"ERROR","error":"tool failed: 429 too many requests (api.github.com)"}', err))
-    b, cool = _agy(run, tmp_path=tmp_path)
+    b, _ = _agy(run, tmp_path=tmp_path)
     att = b.run(AgentTask(name="x", prompt="p", web=True))
     assert att.status == "rate_limited" and "tool 429" in att.detail and len(run.calls) == 1
-    assert b.fake_pool.reports == [] and cool.active("agy", AG.LOGIN_COOL) is None
+    assert b.fake_pool.reports == [] and b.fake_pool.limited == [] and len(b.fake_pool.released) == 1   # not the account's fault: ticket put back as not successful
     assert AG.parse("", err, 1)[0] == "tool_429" and AG.failure_kind(QUOTA_OUT, QUOTA_ERR, 3) == "quota"
 
 
@@ -434,8 +441,8 @@ def test_agy_key_choice_runs_only_locally_and_login_strips_key(tmp_path, monkeyp
     monkeypatch.setenv("GIDEON_AGY_BIN", str(exe))
     monkeypatch.setenv("GEMINI_API_KEY", "leaked-from-env")
     run = FakeRun((0, OK_OUT, ""), (0, OK_OUT, ""))
-    b, cool = _agy(run, hosts=("rusty",), here="server", tmp_path=tmp_path, pool=FakePool(key_choice(), login_choice()))
-    cool.set("agy", "server", NOW + 3600, "agy not logged in on this host")       # key does not depend on login: host not in list / login cooldown do not block the key
+    b, _ = _agy(run, hosts=("rusty",), here="server", tmp_path=tmp_path, pool=FakePool(key_choice(), login_choice()))
+    b._auth_bad["server"] = NOW + 3600       # key does not depend on login: host not in list / login record do not block the key
     att, _ = b.run(AgentTask(name="x", prompt="p", web=True))
     argv, kw = run.calls[0]
     assert att.status == "ok" and argv[0] == str(exe) and kw["env"]["GEMINI_API_KEY"] == "AIza-SECRET-KEY"
@@ -461,103 +468,124 @@ def test_agy_ledger_write_failure_keeps_the_answer(tmp_path):
     bad = tmp_path / "not-a-dir"
     bad.write_text("x")
     pool = FakePool(pool_wait(), login_choice())
-    b = AG.AgyBackend(FakeRun((0, OK_OUT, "")), Cooldowns(path=tmp_path / "cd.json", now=lambda: NOW), now=lambda: NOW,
-                      hosts_fn=lambda: ["rusty"], here_fn=lambda: "server", alias_fn=lambda h: h, pick_fn=pool.pick,
-                      report_fn=pool.report, leg=AG.Leg(base=bad / "sub", now=lambda: NOW))
+    b = AG.AgyBackend(FakeRun((0, OK_OUT, "")), now=lambda: NOW, hosts_fn=lambda: ["rusty"], here_fn=lambda: "server",
+                      alias_fn=lambda h: h, ticket_fn=pool.ticket_fn, leg=AG.Leg(base=bad / "sub", now=lambda: NOW))
     assert b.run(AgentTask(name="x", prompt="p", web=True)).status == "rate_limited"
     att, text = b.run(AgentTask(name="x", prompt="p", web=True))
     assert att.status == "ok" and json.loads(text)["answer"] == "数据点"
 
 
 def test_agy_time_budget_counts_the_pick(tmp_path, monkeypatch):
-    # Fails if: slot picking (/usage read) time is not charged to this tier and agy still gets full timeout_sec, starving later tiers
+    # Red if: getting a ticket from the pool is not charged to this tier and agy still gets full timeout_sec, starving later tiers
     clock = [1000.0]
     monkeypatch.setattr(AG.time, "monotonic", lambda: clock[0])
     pool = FakePool()
+    orig = pool.ticket
 
-    def slow_pick(caller, record=True):
-        clock[0] += 100
-        return pool.pick(caller, record)
+    def slow_ticket(task=None, tier=None, **kw):
+        t = orig(task, tier, **kw)
+        start = t.start
+
+        def slow_start():
+            clock[0] += 100
+            return start()
+        t.start = slow_start
+        return t
     run = FakeRun((0, OK_OUT, ""))
     b, _ = _agy(run, tmp_path=tmp_path, pool=pool)
-    b._pick = slow_pick
+    b._ticket_fn = slow_ticket
     b.run(AgentTask(name="x", prompt="p", web=True, timeout_sec=200))
     assert "--print-timeout 70s" in run.calls[0][0][6] and run.calls[0][1]["timeout"] == 100
 
 
 def test_agy_key_never_leaks_into_detail_or_pool_text(tmp_path, monkeypatch):
-    # Fails if: a Gemini key echoed in agy errors reaches Attempt.detail (caller logs) or the pool ledger
+    # Red if: a Gemini key echoed in agy errors reaches Attempt.detail (caller logs) or anything sent to the pool
     exe = tmp_path / "agy"
     exe.write_text("#!/bin/sh\n")
     monkeypatch.setenv("GIDEON_AGY_BIN", str(exe))
     run = FakeRun((1, '{"status":"ERROR","error":"API key not valid: AIza-SECRET-KEY"}', "unauthenticated key=AIza-SECRET-KEY"))
     pool = FakePool(key_choice())
-    texts = []
     b, _ = _agy(run, hosts=("server",), here="server", tmp_path=tmp_path, pool=pool)
-    b._report = lambda choice, outcome, text="": texts.append((outcome, text))
     att = b.run(AgentTask(name="x", prompt="p", web=True))
     assert att.status == "auth" and "AIza-SECRET-KEY" not in att.detail and "***" in att.detail
-    assert texts and all("AIza-SECRET-KEY" not in t for _o, t in texts)
+    assert pool.limited and pool.limited[0]["outcome"] == "auth_failed"                    # key rejected: report it so the pool swaps slots
+    assert "AIza-SECRET-KEY" not in json.dumps([pool.limited, AF.IO], ensure_ascii=False)
 
 
-def test_agy_old_per_host_quota_cooldown_does_not_block_host(tmp_path):
-    # Fails if: legacy per-host quota cooldowns (agy:rusty, Resets in …) are read as "not logged in" after upgrade
+def test_agy_paid_key_is_put_back_unless_promoted_and_login_run_never_spends(tmp_path, monkeypatch):
+    # Red if: a pay-as-you-go key slot from the pool is used anyway (⛔ spending) / promoted expiring credit is blocked too /
+    # it is not put back as an unused zero-cost ticket / not avoided on the next pick
     run = FakeRun((0, OK_OUT, ""))
-    b, cool = _agy(run, hosts=("rusty",), tmp_path=tmp_path)
-    cool.set("agy", "rusty", NOW + 3600, "Individual quota reached. Resets in 1h. RESOURCE_EXHAUSTED")
-    assert b.run(AgentTask(name="x", prompt="p", web=True))[0].status == "ok"
+    pool = FakePool(AF.key_step(promoted=False), login_choice())
+    b, _ = _agy(run, tmp_path=tmp_path, pool=pool)
+    att, _ = b.run(AgentTask(name="x", prompt="p", web=True))
+    assert att.status == "ok" and "account=agy:google" in att.detail
+    assert pool.avoids[-1] == ("agy-api:gemini",)
+    assert {"ticket": "tk-key-1", "outcome": "failed", "cost_usd": 0} == {k: AF.IO["closed"][0][k] for k in ("ticket", "outcome", "cost_usd")}
+    pool2 = FakePool(AF.key_step(promoted=True))
+    exe = tmp_path / "agy"
+    exe.write_text("#!/bin/sh\n")
+    monkeypatch.setenv("GIDEON_AGY_BIN", str(exe))
+    b2, _ = _agy(FakeRun((0, OK_OUT, "")), hosts=("server",), here="server", tmp_path=tmp_path, pool=pool2)
+    assert b2.run(AgentTask(name="x", prompt="p", web=True))[0].status == "ok"
 
 
-def test_agy_success_keeps_a_newer_backstop_set_by_a_concurrent_task(tmp_path):
-    # Fails if: a fallback cooldown just set by a concurrent job is cleared unconditionally by this job's success
-    clock = [NOW]
-    cool = Cooldowns(path=tmp_path / "cd.json", now=lambda: clock[0])
+def test_agy_quota_swap_runs_again_on_the_new_cell_and_gives_up_after_two_tickets(tmp_path, monkeypatch):
+    # Red if: no rerun after the pool swaps to a new slot (promoted key) / endless swapping / keeps burning after the second ticket hits quota
+    exe = tmp_path / "agy"
+    exe.write_text("#!/bin/sh\n")
+    monkeypatch.setenv("GIDEON_AGY_BIN", str(exe))
+    run = FakeRun((3, QUOTA_OUT, QUOTA_ERR), (0, OK_OUT, ""))
+    pool = FakePool(login_choice(), after_limit=[AF.key_step(promoted=True)])
+    b, _ = _agy(run, hosts=("server",), here="server", tmp_path=tmp_path, pool=pool)
+    att, _ = b.run(AgentTask(name="x", prompt="p", web=True))
+    assert att.status == "ok" and "account=agy-api:gemini" in att.detail and pool.reports == [("agy:google", "limited"), ("agy-api:gemini", "ok")]
+    run2 = FakeRun((3, QUOTA_OUT, QUOTA_ERR), (3, QUOTA_OUT, QUOTA_ERR), (0, OK_OUT, ""))
+    pool2 = FakePool(login_choice(), after_limit=[AF.key_step(promoted=True), AF.wait_step(NOW + 9 * 3600)])
+    b2, _ = _agy(run2, hosts=("server",), here="server", tmp_path=tmp_path, pool=pool2)
+    att2 = b2.run(AgentTask(name="x", prompt="p", web=True))
+    assert att2.status == "rate_limited" and len(run2.calls) == 2 and len(pool2.starts) == 1
 
-    def run(argv, **kw):
-        clock[0] += 10
-        cool.set("agy", AG.LOGIN_COOL, clock[0] + 3600, "another job just hit quota")
-        return subprocess.CompletedProcess(argv, 0, OK_OUT, "")
-    pool = FakePool()
-    b = AG.AgyBackend(run, cool, now=lambda: clock[0], hosts_fn=lambda: ["rusty"], here_fn=lambda: "server",
-                      alias_fn=lambda h: h, pick_fn=pool.pick, report_fn=pool.report, leg=AG.Leg(base=tmp_path, now=lambda: clock[0]))
-    assert b.run(AgentTask(name="x", prompt="p", web=True))[0].status == "ok"
-    assert cool.active("agy", AG.LOGIN_COOL) is not None
 
+def test_agy_status_view_reads_pool_usage_without_opening_a_ticket(tmp_path):
+    # Red if: the status view opens a ticket to see which slot the pool gives (holds in-flight / records a pick) / reads /usage locally / crashes when the pool is unreadable
+    seen = []
 
-def test_agy_backstop_clear_failure_keeps_answer_and_status_shows_backstop(tmp_path):
-    # Fails if: a write error clearing the fallback drops the answer / status page does not show "fallback blocking" when /usage is unreadable
-    cool = Cooldowns(path=tmp_path / "cd.json", now=lambda: NOW)
-    cool.set("agy", AG.LOGIN_COOL, NOW + 3600, "Resets in 1h")
+    def usage(family):
+        seen.append(family)
+        return {"accounts": [{"account": "agy:google", "line": "Gemini 5h 7% 7d 5%"}]}
+    b, _ = _agy(FakeRun(), tmp_path=tmp_path)
+    b._usage_fn = usage
+    v = b.pool_view()
+    assert v["pick"]["accounts"] == [{"account": "agy:google", "line": "Gemini 5h 7% 7d 5%"}] and v["leg"] == {"state": "agy"}
+    assert seen == ["agy"] and b.fake_pool.starts == []
 
-    def boom(*a, **k):
-        raise OSError("disk full")
-    b, _ = _agy(FakeRun((0, OK_OUT, "")), tmp_path=tmp_path, pool=FakePool(usage_ok=True))
-    b.cool = cool
-    cool.clear_if_older = boom
-    assert b.run(AgentTask(name="x", prompt="p", web=True))[0].status == "ok"
-    b2, _ = _agy(FakeRun(), tmp_path=tmp_path, pool=FakePool(usage_ok=False))
-    b2.cool = Cooldowns(path=tmp_path / "cd.json", now=lambda: NOW)
-    v = b2.pool_view()
-    assert v["pick"]["backstop"]["blocks_now"] is True and v["pick"]["backstop"]["until"] == NOW + 3600
+    def down(family):
+        raise AF.PC.PoolUnreachable("unreachable")
+    b._usage_fn = down
+    assert "PoolUnreachable" in b.pool_view()["pick"]["error"]
 
 
 def test_agy_too_little_time_does_not_even_pick(tmp_path):
-    # Fails if: reading /usage to pick a slot when the tier lacks time for even one host, starving later tiers
+    # Red if: asking the pool for a ticket (opening a flow) when the tier lacks time for even one host, starving later tiers
     run = FakeRun()
     b, _ = _agy(run, tmp_path=tmp_path)
     att = b.run(AgentTask(name="x", prompt="p", web=True, timeout_sec=20))
-    assert att.status == "unavailable" and b.fake_pool.calls == [] and run.calls == []
+    assert att.status == "unavailable" and b.fake_pool.starts == [] and run.calls == []
 
 
 def test_agy_pool_error_does_not_bypass_pool(tmp_path):
-    # Fails if: bypassing the pool and running agy when slot picking errors
-    def boom(caller, record=True):
-        raise RuntimeError("pool down")
+    # Red if: bypassing the pool and running agy (or picking a slot locally) when ticketing errors / pool unreachable
+    class Down(AF.FakeFlow):
+        def start(self, **kw):
+            raise AF.PC.PoolUnreachable("test: pool unreachable")
     run = FakeRun()
     b, _ = _agy(run, tmp_path=tmp_path)
-    b._pick = boom
+    pool = b.fake_pool
+    b._ticket_fn = lambda task, tier: AF.PA.AgyTicket(site="gideon/agy", category="default", chain=["gemini-4-neon high"],
+                                                      now=lambda: NOW, flow=Down(pool))
     att = b.run(AgentTask(name="x", prompt="p", web=True))
-    assert att.status == "unavailable" and "pool pick error" in att.detail and run.calls == []
+    assert att.status == "unavailable" and "pool ticket error" in att.detail and run.calls == []
 
 
 def test_chain_agy_limited_continues_same_task_to_codex_then_claude(tmp_path):
@@ -571,12 +599,12 @@ def test_chain_agy_limited_continues_same_task_to_codex_then_claude(tmp_path):
     assert b.leg.state()["state"] == "fallback"
 
 
-def test_runner_status_shows_agy_pool_pick_and_leg(tmp_path):
-    # Fails if: agent status does not show which agy slot the pool would give (Gideon host context, replacing the bare model-accounts CLI) / status logs a pick event
+def test_runner_status_shows_agy_pool_usage_and_leg(tmp_path):
+    # Red if: agent status does not show pool usage per agy slot / the fallback ledger; status view opens a ticket
     b, _ = _agy(FakeRun(), tmp_path=tmp_path, pool=FakePool(pool_wait()))
+    b._usage_fn = lambda family: {"accounts": [{"account": "agy:google", "line": "x"}]}
     v = b.pool_view()
-    assert v["pick"]["kind"] == "wait" and v["pick"]["usage_readable"] is True and v["leg"] == {"state": "agy"}
-    assert b.fake_pool.calls == [("gideon/agy/status", False)]
+    assert v["pick"]["accounts"][0]["account"] == "agy:google" and v["leg"] == {"state": "agy"} and b.fake_pool.starts == []
 
 
 def test_agy_ssh_keeps_prompt_off_the_command_line_and_is_read_only(tmp_path, monkeypatch):
@@ -611,7 +639,8 @@ def test_agy_local_host_runs_binary_in_throwaway_dir(tmp_path, monkeypatch):
 
 
 def test_agy_refuses_tools_and_images_and_unrelated_failure_does_not_burn_next_host(tmp_path):
-    # Fails if: agy takes jobs with file tools / images (read-only consults only) / host-independent failures burn the next host
+    # Red if: agy takes jobs with file tools / images without a local working directory (tool tiers run only there, see test_agy_runner.py) /
+    # host-independent failures burn the next host
     b, _ = _agy(FakeRun(), tmp_path=tmp_path)
     assert b.run(AgentTask(name="x", prompt="p", tools="read")).status == "unavailable"
     assert b.run(AgentTask(name="x", prompt="p", images=("a.png",))).status == "unavailable"
@@ -623,14 +652,14 @@ def test_agy_refuses_tools_and_images_and_unrelated_failure_does_not_burn_next_h
 def test_agy_unreachable_host_tries_next_without_cooldown(tmp_path):
     # Fails if: one unreachable host fails the whole tier / unreachable is cooled as rate-limited
     run = FakeRun((255, "", "ssh: connect to host rusty: No route"), (0, OK_OUT, ""))
-    b, cool = _agy(run, tmp_path=tmp_path)
+    b, _ = _agy(run, tmp_path=tmp_path)
     att, _ = b.run(AgentTask(name="x", prompt="p", web=True))
-    assert att.status == "ok" and "host=friday" in att.detail and cool.active("agy", "rusty") is None
+    assert att.status == "ok" and "host=friday" in att.detail and "rusty" not in b._auth_bad
 
 
-def test_default_backends_and_status_include_agy_but_main_chain_does_not():
-    # Fails if: agy sneaks into the main chain (later phase) / missing from default backends (consult chain cannot reach it)
-    assert "agy" not in AR.CHAIN and "agy" in AR.default_backends()
+def test_default_backends_and_main_chain_include_agy():
+    # Red if: agy is missing from the main chain / review chain / default backends (consult chain cannot reach it)
+    assert "agy" in AR.CHAIN and "agy" in AR.REVIEW_CHAIN and "agy" in AR.default_backends()
 
 
 def test_agy_tier_seed_and_efforts():
@@ -816,9 +845,9 @@ def test_agy_host_without_binary_moves_on_and_hosts_share_the_deadline(tmp_path,
             clock[0] += 50                                   # each host takes 50 s
             return super().__call__(argv, **kw)
     run = Slow((127, "", "bash: agy: command not found"), (0, OK_OUT, ""))
-    b, cool = _agy(run, tmp_path=tmp_path)
+    b, _ = _agy(run, tmp_path=tmp_path)
     att, _ = b.run(AgentTask(name="x", prompt="p", timeout_sec=120, web=True))
-    assert att.status == "ok" and "host=friday" in att.detail and cool.active("agy", "rusty") is None
+    assert att.status == "ok" and "host=friday" in att.detail and "rusty" not in b._auth_bad
     assert run.calls[0][1]["timeout"] == 120 and run.calls[1][1]["timeout"] == 70
     run2 = Slow((127, "", "not found"))
     b2, _ = _agy(run2, tmp_path=tmp_path)
@@ -916,11 +945,11 @@ def test_consult_web_three_states(cw, kind, web, has_ctx):
 
 
 def test_agy_is_skipped_when_the_consult_must_stay_offline(tmp_path):
-    # Fails if: offline consults (gmail) fall to agy — agy's built-in search_web cannot be disabled
+    # Red if: offline consults (gmail) / jobs with consult_web=False fall to agy — agy's built-in search_web cannot be disabled
     run = FakeRun()
     b, _ = _agy(run, tmp_path=tmp_path)
-    att = b.run(AgentTask(name="x", prompt="p", web=False))
-    assert att.status == "skipped" and run.calls == []
+    assert b.run(AgentTask(name="x", prompt="p", no_search=True)).status == "skipped"
+    assert b.run(AgentTask(name="x", prompt="p", consult_web=False)).status == "skipped" and run.calls == []
 
 
 def test_cookie_header_is_masked_to_end_of_line():

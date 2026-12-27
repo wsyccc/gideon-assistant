@@ -188,3 +188,28 @@ aliases = ["scene+", "scene plus"]
 id = "other"
 title = "其他积分"
 aliases = ["air miles", "pc optimum", "hilton honors"]
+
+# Card credits (bl-4859ae8a): how to use a card's yearly / monthly statement credit (which airline for incidentals, what triggers
+# the credit, how long to post, any clawback / blacklisting). The live search's "most viable way now" also settles here (flow.sediment); later questions are answered from the library first.
+[[topic]]
+id = "card-credit"
+title = "卡片报销"
+review_days = 90
+risk_days = 180
+keywords = ["航空报销", "航空杂费", "机票报销", "航空公司报销", "airline fee credit", "airline credit", "airline incidental", "incidental credit", "西南大法", "酒店报销", "hotel credit", "statement credit"]
+aliases = ["报销"]
+
+[[topic.channel]]
+id = "airline"
+title = "航空杂费报销"
+aliases = ["西南", "southwest", "美联航", "united airlines", "达美", "delta", "阿拉斯加航空", "alaska airlines", "捷蓝", "jetblue", "夏威夷航空", "hawaiian airlines", "uatb"]
+
+[[topic.channel]]
+id = "hotel"
+title = "酒店报销"
+aliases = ["fhr", "the hotel collection", "酒店报销"]
+
+[[topic.channel]]
+id = "other"
+title = "其他报销"
+aliases = ["uber cash", "saks", "digital entertainment", "clear plus"]

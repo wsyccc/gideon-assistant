@@ -44,6 +44,7 @@ class Category:
     evidence_paths: tuple = ()   # evidence files / dirs the system-thread diagnosis may read; recorded in notify_ctx
     bark_fallback: bool = False  # if the Feishu outlet fails before any message is sent, fall back to plain-text Bark (no duplicate push)
     chat_id: str = ""            # dedicated group: every message goes straight into this group (no DM), read back after sending
+    verbatim: bool = False       # sent for a shared component: body as is (⛔ plain-language rewrite), card as is, command line checked by read-back after sending
 
 
 @dataclass(frozen=True)
@@ -124,16 +125,30 @@ def load(d: Path | None = None) -> Table:
             raise NotifyConfigError(f"category {cid}: channel not in {MODES}")
         if row.get("notify_sam") and row.get("bot", "system") != "elsa":
             raise NotifyConfigError(f"category {cid}: sending to Sam requires bot=elsa (Gideon System only messages Alex)")
+        if not isinstance(row.get("verbatim", False), bool):
+            raise NotifyConfigError(f"category {cid}: verbatim must be true / false")
+        if row.get("verbatim") and (bad := _verbatim_problems(row)):
+            raise NotifyConfigError(f"category {cid} is verbatim (sent as is, no plain-language rewrite), so it may only be a Gideon System bot DM to Alex, "
+                                    f"fixed to Feishu; not allowed: {', '.join(bad)}")
         cats[cid] = Category(
             id=cid, tier=row["tier"], expert=row["expert"], feishu_to=row["feishu_to"],
             thread=row.get("thread", ""), also_bark=bool(row.get("also_bark")),
             notify_sam=bool(row.get("notify_sam")), bark_level=tiers[row["tier"]]["bark_level"],
             title=row.get("title", ""), bot=row.get("bot", "system"), kind=kind, channel=row.get("channel", ""),
             bark_fallback=bool(row.get("bark_fallback")), evidence_paths=tuple(row.get("evidence_paths") or ()),
-            chat_id=chat)
+            chat_id=chat, verbatim=bool(row.get("verbatim")))
         if cid in ALEX_DM_ONLY and (bad := alex_dm_only_problems(cats[cid])):
             raise NotifyConfigError(f"category {cid} may only be an Elsa DM to Alex (the collage contains other children's faces); not allowed: {', '.join(bad)}")
     return Table(mode=mode, categories=cats, bots=bots)
+
+
+def _verbatim_problems(row: dict) -> list[str]:
+    """Verbatim categories: the body skips the plain-language gate, so they may only reach the system bot's DM with Alex: no group, not Sam,
+    not Elsa (family messages pass the family gate), no simultaneous Bark (also_bark). bark_fallback is allowed: Bark only if Feishu fails."""
+    return [k for k, bad in (("kind≠system", row.get("kind") != "system"), ("bot≠system", row.get("bot", "system") != "system"),
+                             ("feishu_to≠dm", row.get("feishu_to") != "dm"), ("chat_id", bool(row.get("chat_id"))),
+                             ("notify_sam", bool(row.get("notify_sam"))), ("also_bark", bool(row.get("also_bark"))),
+                             ("channel≠feishu", row.get("channel") != "feishu")) if bad]
 
 
 # Categories that may only be an Elsa DM to Alex (enrollment collages contain other children's / passers-by's faces). Checked in load() and re-checked by notifyfeishu.deliver before sending.

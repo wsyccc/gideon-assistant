@@ -28,6 +28,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..agents.modelprefs import Chain, effective
+
 PKG = "com.facebook.aura"
 
 #: "Decline / later" buttons recognized by the code tier (whole-string match after trimming punctuation and whitespace)
@@ -53,8 +55,13 @@ DANGER = re.compile(r"删除|移除|清除|清空|放弃|丢弃|重置|退出|�
 CHROME = re.compile(r"^(添加附件|add attachments?|attach(ments?)?|发消息|聊天|动态|点子|目标|资源库|muse)$", re.I)
 TRIM = " \t\r\n.。!！?？,，:：·…\"'“”‘’()（）[]【】<>"
 
-#: Model fallback escalation order: local Qwen (thinking) -> Codex -> agy -> Claude; stop at the first tier whose tap reads back as healed
-LADDER = ("qwen", "codex", "agy", "claude")
+#: Steady-state model fallback escalation order (past the Claude priority window): Qwen → Codex → agy → Claude; stop at the first tier whose tap reads back as healed
+LADDER = Chain(("qwen", "codex", "agy", "claude"), "default")     # order follows the "default" tier (as edited online, if it was)
+
+
+def active_ladder(now: float | None = None) -> tuple[str, ...]:
+    """Model ladder for popup healing: as edited if "default" was edited; otherwise Claude precedes agy inside the Claude priority window (qwen → codex → claude → agy), restored after month end."""
+    return effective(LADDER, now)
 MODEL_TIMEOUT_S = 120
 MAX_TEXTS = 40                     # max number of on-screen text lines given to the model
 SNAP_KEEP = 20                     # snapshots kept (xml + png each); oldest deleted beyond this
@@ -222,7 +229,7 @@ class HealResult:
     xml: str = ""                      # last screen
 
 
-def heal(phone, xml: str, sleep, ctx, ready, guard, tried=()) -> HealResult:
+def heal(phone, xml: str, sleep, ctx, ready, guard, tried=(), *, now: float | None = None) -> HealResult:
     """Model fallback, one tier at a time. ready(phone, sleep) -> (chat page back?, new xml); guard(xml) -> whether this screen is still a blocking popup
     (no input box, not login / approval / picker / generating). tried = button labels already tapped by the code tier (removed from the list).
     Each tier starts by re-reading the screen (the popup may have left meanwhile); at most one tap per tier; healed only when the chat page reads back.
@@ -233,7 +240,7 @@ def heal(phone, xml: str, sleep, ctx, ready, guard, tried=()) -> HealResult:
     if run_agent_fn is None:
         from ..agents.runner import run_agent as run_agent_fn
     out, tried, qwen_out = HealResult(xml=xml), [plain(t) for t in tried], ""
-    for k, name in enumerate(LADDER):
+    for k, name in enumerate(active_ladder(now)):
         if k:
             out.xml = phone.dump() or out.xml
         p = parse(out.xml)
@@ -264,9 +271,9 @@ def heal(phone, xml: str, sleep, ctx, ready, guard, tried=()) -> HealResult:
         if btn is None:
             out.notes.append(f"{name}:{why}")
             continue
-        now = phone.dump()                    # re-read before tapping: the model thought for tens of seconds and the screen may have changed (tap only if the fingerprint matches)
-        if not guard(now) or parse(now).sig != p.sig or btn not in options(parse(now), tried):
-            out.xml = now or out.xml
+        fresh = phone.dump()                  # re-read before tapping: the model thought for tens of seconds and the screen may have changed (tap only if the fingerprint matches)
+        if not guard(fresh) or parse(fresh).sig != p.sig or btn not in options(parse(fresh), tried):
+            out.xml = fresh or out.xml
             out.notes.append(f"{name}:选好「{_plain(btn.label)}」时屏已变,没点")
             continue
         phone.tap(*btn.xy)

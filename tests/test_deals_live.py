@@ -327,7 +327,7 @@ def test_decide_dedupes_same_question(tmp_path):
     assert L.decide(st.all(), w, NOW) == ("new", None)
     rec(st, w, "running", started=NOW - timedelta(minutes=3), claimed=NOW - timedelta(minutes=3))
     assert L.decide(st.all(), ["csr", "stubhub"], NOW)[0] == "running"
-    assert L.decide(st.all(), w, NOW + timedelta(minutes=20))[0] == "new"  # claimed and running over 15 minutes = dead
+    assert L.decide(st.all(), w, NOW + timedelta(seconds=L.RUNNING_MAX_S + 60))[0] == "new"  # claimed and running past RUNNING_MAX_S = dead
     st1 = L.Store(tmp_path / "a1")
     rec(st1, w, "running", started=NOW - timedelta(seconds=30))
     assert L.decide(st1.all(), w, NOW)[0] == "running"  # just started, not yet claimed: wait
@@ -343,8 +343,9 @@ def test_decide_dedupes_same_question(tmp_path):
     assert L.decide(st4.all(), w, NOW)[0] == "failed" and L.decide(st4.all(), w, NOW + timedelta(minutes=10))[0] == "new"
     st5 = L.Store(tmp_path / "e")
     rec(st5, w, "pushing", started=NOW - timedelta(minutes=2), claimed=NOW - timedelta(minutes=2))
-    assert L.decide(st5.all(), w, NOW)[0] == "running" and L.decide(st5.all(), w, NOW + timedelta(minutes=20))[0] == "unsure"
-    assert L.decide(st5.all(), w, NOW + timedelta(minutes=40))[0] == "new"
+    late = NOW + timedelta(seconds=L.RUNNING_MAX_S)                 # died halfway through pushing: after the full run there is still UNSURE_TTL_S of saying "delivery not confirmed"
+    assert L.decide(st5.all(), w, NOW)[0] == "running" and L.decide(st5.all(), w, late)[0] == "unsure"
+    assert L.decide(st5.all(), w, late + timedelta(seconds=L.UNSURE_TTL_S))[0] == "new"
     st6 = L.Store(tmp_path / "f")
     rec(st6, w, "done", started=NOW - timedelta(minutes=5), finished=NOW - timedelta(minutes=4), push="unknown", leads=3)
     assert L.decide(st6.all(), w, NOW)[0] == "unsure" and L.decide(st6.all(), w, NOW + timedelta(minutes=40))[0] == "new"
@@ -543,7 +544,8 @@ def test_job_found_pushes_links_dates_and_records(tmp_path):
     # after the tags, one full-text search (unregistered in the test = 404 = full-text blocked, tags only)
     assert net.urls == [tag("csr"), tag("stubhub"), J.FORUM_SEARCH_URL.format("csr%20stubhub")] and net.queries == ["chase csr stubhub"]
     (title, body, rid), = push.sent
-    assert rid == f"deals-live-{job}" and "怎么撸" in title  # original question is "how to"
+    # card title = summary of the content: what was asked + the outcome (no model wired here = leads not organized yet)
+    assert rid == f"deals-live-{job}" and title == "撸毛 · chase csr stubhub 报销:4 条线索,还没整理成做法"
     assert J.W.plain_problem(body) is None, J.W.plain_problem(body)
     flat = " ".join(ln for ln in body.splitlines() if ln.startswith("细节:"))
     assert flat.index("chase.com/personal") < flat.index("topic/546836") < flat.index("topic/512496")
@@ -622,7 +624,8 @@ def test_cli_peek_does_not_push_or_record(tmp_path):
     assert "question type: method" in lines[0]
     assert J.main(["run", "--query", Q1123], store=st, fetch=net.fetch, search=net.search, push=push, clock=lambda: NOW,
                   load_star=lambda _sid: None, run_agent_fn=NO_MODEL, out=lines.append) == 0
-    assert len(push.sent) == 1 and [r["status"] for r in st.all()] == ["done"]
+    # for a "how to" question with every model down only downgraded leads went out -> record failed (can be organized again after 10 minutes; recording done would reuse it for 6 hours)
+    assert len(push.sent) == 1 and [r["status"] for r in st.all()] == ["failed"]
     assert J.main(["run", "--job", "../etc/passwd"], store=st, fetch=net.fetch, search=net.search, push=push, out=lines.append) == 1
 
 
@@ -681,7 +684,8 @@ def test_round2_query_scrub_official_dedupe_and_wanted():
 def test_late_worker_does_not_push_after_takeover(tmp_path):
     # Fails if: an old process past its deadline (a replacement may exist) still DMs
     st, job = _job(tmp_path)
-    ticks = iter([NOW, NOW + timedelta(minutes=16), NOW + timedelta(minutes=16)])
+    late = NOW + timedelta(seconds=L.RUNNING_MAX_S + 60)
+    ticks = iter([NOW, late, late])
     push = Push()
     net = Net({tag("stubhub"): STUBHUB})
     assert J.run_job(st, job, fetch=net.fetch, search=net.search, push=push, clock=lambda: next(ticks), sleep=lambda s: None,
@@ -849,11 +853,11 @@ def star_topic(tid: str, text: str, day: str = "2026-11-02") -> dict:
 #: What the group search returns for "西南 / 航空报销 / 商白 / Southwest" (Southwest / airline credit / Amex Business
 #: Platinum; real counts: 11, 30 and 21 posts)
 STAR_SEARCH = {
-    "西南": [star_topic("45548855425281448", "大佬,个白的200航空杂费报销现在还有什么方法吗?西南大法和uatb都挂了对吧?\n西南大法应该还行"),
-             star_topic("22258458222554121", "muse帮忙西南航空大法全过程(成功)\n主要是让他查合适航班〔9 张图〕", "2026-10-30"),
-             star_topic("55188554854112444", "西南航空,基友票活动", "2026-02-03")],
-    "航空报销": [star_topic("45811518212524548", "AMEX Platinum各种报销总结\n航空报销:选定航司后买座位、行李费", "2026-02-24"),
-             star_topic("45548855425281448", "大佬,个白的200航空杂费报销现在还有什么方法吗?西南大法和uatb都挂了对吧?")],
+    "西南": [star_topic("45500000000000001", "大佬,个白的200航空杂费报销现在还有什么方法吗?西南大法和uatb都挂了对吧?\n西南大法应该还行"),
+             star_topic("45500000000000002", "muse帮忙西南航空大法全过程(成功)\n主要是让他查合适航班〔9 张图〕", "2026-10-30"),
+             star_topic("45500000000000003", "西南航空,基友票活动", "2026-02-03")],
+    "航空报销": [star_topic("45500000000000004", "AMEX Platinum各种报销总结\n航空报销:选定航司后买座位、行李费", "2026-02-24"),
+             star_topic("45500000000000001", "大佬,个白的200航空杂费报销现在还有什么方法吗?西南大法和uatb都挂了对吧?")],
     "商白": [star_topic("77777777777777777", "商白开卡奖励 250k 回来了", "2026-11-20")],
     "Southwest": []}
 
@@ -950,7 +954,7 @@ def test_job_searches_star_full_history_and_filters_to_the_question(tmp_path):
     assert sleeps.count(J.ZSXQ_GAP_S) >= 3
     (_t, body, _r), = push.sent
     flat = " ".join(ln for ln in body.splitlines() if ln.startswith("细节:"))
-    assert "topic/22258458222554121" in flat and "topic/45548855425281448" in flat and flat.count("topic/45548855425281448") == 1
+    assert "topic/45500000000000002" in flat and "topic/45500000000000001" in flat and flat.count("topic/45500000000000001") == 1
     assert "frequentmiler.com" in flat
     assert "examplebroker" not in flat.lower() and "rogers-amex" not in flat and "topic/77777777777777777" not in flat
     assert "topic/1)" not in flat  # the stored local post (IHG) is unrelated
@@ -958,7 +962,7 @@ def test_job_searches_star_full_history_and_filters_to_the_question(tmp_path):
     r = st.load(job)
     assert r["sources"]["zsxq-meika101"]["status"] == "ok" and r["status"] == "done"
     assert [x["link"] for x in r["leads"] if x["source"] == "zsxq"][:2] == [
-        f"https://wx.zsxq.com/group/{STAR_GID}/topic/45548855425281448", f"https://wx.zsxq.com/group/{STAR_GID}/topic/22258458222554121"]
+        f"https://wx.zsxq.com/group/{STAR_GID}/topic/45500000000000001", f"https://wx.zsxq.com/group/{STAR_GID}/topic/45500000000000002"]
 
 
 def test_star_refusal_stops_and_falls_back_to_local_as_incomplete(tmp_path):

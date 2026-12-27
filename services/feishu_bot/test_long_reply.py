@@ -38,27 +38,32 @@ def test_echo_cap_fits_one_part():
 class CardFs(FakeFs):
     def __init__(self, fail=False):
         super().__init__()
-        self.cards, self.fail = [], fail
+        self.cards, self.fail, self.sent = [], fail, []
 
     def reply_card(self, mid, card, *, key, in_thread=True):
         if self.fail:
             raise RuntimeError("card send failed")
         self.cards.append(card)
+        self.sent.append("card")
         return {"message_id": "om_card"}
+
+    def reply_text(self, *args, **kw):
+        self.sent.append("text")
+        return super().reply_text(*args, **kw)
 
 
 def _summary(card) -> str:
     return next((e["text"]["content"] for e in card["elements"] if e.get("tag") == "div"), "")
 
 
-def test_long_pending_summary_sent_whole_before_card(reg, tmp_path):
+def test_long_pending_summary_sent_whole_after_card(reg, tmp_path):
     # Red if: the confirm card truncates the model's summary to 300 chars (old behavior), or the summary is sent in full and repeated in the echo
     words = "这次要建的日程说明。" * 300
     llm = FakeLlm(call("calendar__create_event", {"title": "x", **FP.NORM}), {"content": words})
     fs = CardFs()
     tag, fs, _ = run(ev("建"), reg, llm, fs=fs, tmp=tmp_path)
     assert tag == "replied-pending" and [t for _, t in fs.replies] == [words]
-    assert _summary(fs.cards[0]) == CC.SUMMARY_SEE_ABOVE
+    assert _summary(fs.cards[0]) == CC.SUMMARY_FOLLOWS and fs.sent == ["card", "text"]
 
 
 def test_short_pending_summary_stays_in_card_uncut(reg, tmp_path):
@@ -70,13 +75,28 @@ def test_short_pending_summary_stays_in_card_uncut(reg, tmp_path):
     assert fs.replies == [] and _summary(fs.cards[0]) == words
 
 
-def test_card_failure_after_long_summary_sends_echo_only(reg, tmp_path):
-    # Red if: when the card fails and falls back to text, the long summary already sent is sent again (owner gets two copies), or the echo is not sent (cannot confirm)
+def test_card_failure_with_long_summary_sends_one_text_reply(reg, tmp_path):
+    # Red if: when the card fails and falls back to text, the long summary is sent twice, or the full echo is lost.
     words = "这次要建的日程说明。" * 300
     llm = FakeLlm(call("calendar__create_event", {"title": "x", **FP.NORM}), {"content": words})
     tag, fs, _ = run(ev("建"), reg, llm, fs=CardFs(fail=True), tmp=tmp_path)
     texts = [t for _, t in fs.replies]
-    assert texts[0] == words and len(texts) == 2 and texts[1].startswith("待确认的操作") and words not in texts[1]
+    assert len(texts) == 1 and texts[0].startswith(words) and "待确认的操作" in texts[0]
+
+
+def test_pending_reply_binds_verified_recovery_instead_of_incomplete_card(reg, tmp_path):
+    # After the echo loses a segment, only the resend containing the complete action may become the confirm target.
+    import json
+
+    class Recovered(CardFs):
+        def reply_text(self, mid, text, *, key, in_thread=True):
+            return {**super().reply_text(mid, text, key=key, in_thread=in_thread),
+                    "body_message_ids": ["om_recovered"], "readback": ["ok"]}
+
+    llm = FakeLlm(call("calendar__create_event", {"title": "x", **FP.NORM}), {"content": "说明"})
+    run(ev("建"), reg, llm, fs=Recovered(fail=True), tmp=tmp_path)
+    [pending] = json.loads((tmp_path / "pending.json").read_text()).values()
+    assert pending["reply_mid"] == "om_recovered"
 
 
 def _creates(ex) -> int:
@@ -111,8 +131,8 @@ def test_pending_dropped_when_a_part_does_not_read_back(reg, tmp_path):
     assert _creates(ex2) == 0 and tag != "confirmed"
 
 
-def test_superseded_while_sending_long_summary_skips_card(reg, tmp_path):
-    # Red if: a new message arrives in the thread while the long summary is being sent (this version is void), yet the confirm card is still sent and the pending entry stored
+def test_superseded_while_sending_long_summary_keeps_delivered_card(reg, tmp_path):
+    # Red if: the delivered confirm card is not saved before the supplementary note is sent.
     flag = {"on": False}
 
     class Flip(CardFs):
@@ -123,7 +143,8 @@ def test_superseded_while_sending_long_summary_skips_card(reg, tmp_path):
     llm = FakeLlm(call("calendar__create_event", {"title": "x", **FP.NORM}), {"content": words})
     fs = Flip()
     tag, fs, _ = run(ev("建", cancelled=lambda: flag["on"]), reg, llm, fs=fs, tmp=tmp_path)
-    assert tag == "superseded" and fs.cards == []
+    assert tag == "replied-pending" and fs.sent == ["card", "text"]
+    assert B._load(tmp_path / "pending.json", {})["om_root"]["card_mid"] == "om_card"
 
 
 def test_pending_not_on_disk_until_echo_delivered(reg, tmp_path):
@@ -151,7 +172,7 @@ def test_long_summary_partial_readback_card_says_maybe_incomplete(reg, tmp_path)
     words = "这次要建的日程说明。" * 300
     llm = FakeLlm(call("calendar__create_event", {"title": "x", **FP.NORM}), {"content": words})
     tag, fs, _ = run(ev("建"), reg, llm, fs=Part(), tmp=tmp_path)
-    assert _summary(fs.cards[0]) == CC.SUMMARY_PARTIAL
+    assert _summary(fs.cards[0]) == CC.SUMMARY_FOLLOWS
 
 
 def test_bad_part_readback_logged_not_resent(reg, tmp_path, capsys):
@@ -161,4 +182,4 @@ def test_bad_part_readback_logged_not_resent(reg, tmp_path, capsys):
             self.replies.append((mid, text))
             return {"message_id": "om_r", "parts": ["om_r", "om_2"], "readback": ["ok", "missing"]}
     tag, fs, _ = run(ev("查一下"), reg, FakeLlm({"content": "结论:好\n发生了什么:查了\n要你做什么:不用你做"}), fs=Part(), tmp=tmp_path)
-    assert len(fs.replies) == 1 and "segment read-back incomplete" in capsys.readouterr().err
+    assert len(fs.replies) == 1 and "parts read back incomplete" in capsys.readouterr().err

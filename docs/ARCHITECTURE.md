@@ -19,22 +19,22 @@ per-feature design docs in `docs/design/` go further still.
 | Half | What it is | Main packages |
 | --- | --- | --- |
 | **Runtime** | The assistant: front doors, model runner, executor, connectors, resident services | `gateway/`, `agents/`, `core/`, `connectors/`, `node/`, `mcpgw/`, `services/` |
-| **Development harness** | The software factory that builds the runtime with coding agents | `dev/` (83 modules), `githooks/`, `rules/`, `docs/features/`, agent-CLI hook configs |
+| **Development harness** | The software factory that builds the runtime with coding agents | `dev/` (105 modules), `githooks/`, `rules/`, `docs/features/`, agent-CLI hook configs |
 
 Both halves read the same registry and obey the same rules; for example the runtime's `run_agent` is also what the
 harness uses for adversarial code review.
 
 ## 2. The registry
 
-`config/*.toml` (42 files) declares everything once; `src/gideon/config.py` loads and validates it.
+`config/*.toml` (57 files) declares everything once; `src/gideon/config.py` loads and validates it.
 
 | File | Declares |
 | --- | --- |
-| `experts.toml` | 11 experts (one daily butler, one general developer, domain specialists for HA, NAS, Ubuntu, calendar, hosts, Android, deals, …) |
-| `capabilities.toml` | 70 capabilities: `id`, `expert`, `kind` (read / write), `status`, `handler`, `verify`, `verified`, `runs_on`, typed `params` |
+| `experts.toml` | 14 experts (one daily butler, one general developer, domain specialists for HA, NAS, Ubuntu, calendar, hosts, Android, deals, …) |
+| `capabilities.toml` | 80 capabilities: `id`, `expert`, `kind` (read / write), `status`, `handler`, `verify`, `verified`, `runs_on`, typed `params` |
 | `machines.toml`, `actors.toml` | hosts (and which are dev clones); people, their principals (chat ids, HA users, mail accounts) and permissions |
-| `services.toml` | 38 scheduled/resident jobs with host, runner kind (cron / pm2 / launchd / manual), schedule, log, success criteria, max silence |
-| `agent_uses.toml` | 43 LLM call sites, each with `code_part`, `agent_part`, `why_not_code`, `output_check`, `fallback` |
+| `services.toml` | 63 scheduled/resident jobs with host, runner kind (cron / pm2 / launchd / manual), schedule, log, success criteria, max silence |
+| `agent_uses.toml` | 60 LLM call sites, each with `code_part`, `agent_part`, `why_not_code`, `output_check`, `fallback` |
 | `models.toml` | seed model tiers (tier → backend + model + effort); the live table is in the DB |
 | `mcp_gateway.toml` | MCP server bind, limits, token TTLs and one tool allow-list per client profile |
 | `env_registry.toml` | every env / out-of-code config key, with purpose, example and consequence if unset |
@@ -145,10 +145,10 @@ sequenceDiagram
   the task up the chain (`consult_limit`).
 - **High tier** (`agents/high.py`): Qwen drafts at high thinking, Codex/Claude review, revisions go back; only an
   explicit pass counts.
-- **Accounts** (`agents/poolpick.py`, `poolhost.py`, `creds.py`, `acctfault.py`, `retire.py`): Gideon injects host
+- **Accounts** (`agents/poolpick.py`, `poolclient.py`, `creds.py`, `acctfault.py`): Gideon injects host
   slots (DB client, notifier, secret fetch) into the shared `model-accounts` package and asks it per task for an
-  account; switching, cooldowns, reserve lines and output classification are the pool's job. Model orders per task
-  type live in `src/gideon/modelorders.json`; an undefined order DMs the owner and resumes after the reply.
+  account; switching, cooldowns, reserve lines and output classification are the pool's job. Model orders per
+  call site are derived from the tiers in `poolpick.py::SITE_TIERS`; an undefined order DMs the owner and resumes after the reply.
 - **Credentials** are read from one DB source with a `SELECT`-only, read-only transaction, cached as 0600 files and
   refreshed hourly or on auth failure; Codex never reads the refresh-token column.
 - **Gates**: `tests/test_agent_gate.py` and `dev/agentuse.py` (no direct agent spawns, every `run_agent` site
@@ -232,7 +232,7 @@ deliberate-violation fixtures can't silently disappear (`fixtures.py`).
 
 | Store | Holds | Access |
 | --- | --- | --- |
-| NAS PostgreSQL, schema `gideon` | backlog, knowledge, findings, catalog, model tiers, dispatch park, secrets, domain data | `psql` subprocess, SQL on stdin, `rev` optimistic concurrency, op uids for replay safety, offline outbox (`dev/backlogdb.py`); migrations `dev/backlog_sql/0001…0029` |
+| NAS PostgreSQL, schema `gideon` | backlog, knowledge, findings, catalog, model tiers, dispatch park, secrets, domain data | `psql` subprocess, SQL on stdin, `rev` optimistic concurrency, op uids for replay safety, offline outbox (`dev/backlogdb.py`); migrations `dev/backlog_sql/` |
 | SQLite | executor receipts; deals raw data; idle items | `core/store.py`, `deals/raw.py`, `idle/store.py` |
 | State dir (`~/.local/state/gideon`) | dispatch/relay state, cooldowns, caches, ledgers | JSON / JSONL, 0600 where sensitive, atomic writes, `flock` |
 | NAS logs | all service logs and long-lived records, monthly files | `dev/logship.py`, driven by `services.toml` and `records.toml` |
@@ -253,7 +253,7 @@ is safe) and **SQL error** (refused) — the same `failed` vs `unknown` discipli
 
 ## 10. Testing
 
-- Paths: `tests/` (189 files) and `services/**/test_*.py` (83 files), ~6,780 test functions.
+- Paths: `tests/` (296 files) and `services/**/test_*.py` (133 files), ~11,400 test functions.
 - **Outbound seal** (`tests/conftest.py`): loopback-only sockets; `ssh scp rsync curl wget claude codex agy psql pm2`
   blocked as subprocesses, except `psql` to a throw-away cluster's temp socket.
 - **Throw-away PostgreSQL** (`tests/pgtmp.py`): one cluster per session; on dev hosts a missing PostgreSQL fails rather

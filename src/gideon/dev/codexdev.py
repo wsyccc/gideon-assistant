@@ -2,11 +2,13 @@
 """Codex dev sessions: the codex engine for dispatch / relay. Design doc: docs/design/codex-dev.md "Launch".
 
 - `CodexSession`: one CODEX_HOME per dispatched session (`<state dir>/dispatch/codex-home/<relay session id>`, 0700, stable across resumes —
-  the rollout lives under it, so a resume on another account still finds it); we write `config.toml` ourselves (hooks on, this worktree trusted, credentials excluded from the shell env);
+  the rollout lives under it, so a resume on another account still finds it); we write `config.toml` ourselves (hooks on, this worktree trusted, credentials excluded from the shell env,
+  `[hooks.state] trusted_hash` for this repo's hooks (the currentHash codex itself reports via `hooks/list`; start only once read back all trusted:
+  trust follows CODEX_HOME, so trusting the default ~/.codex does not cover it));
   first round `codex exec -C <wt> … --json -` / resume `codex exec resume <thread> … --json -`, prompt always on stdin.
-- `CodexSessionAuth`: same NAS source of truth / cooldowns / account order as runner tier 2 (`agents.codex`), same interface as
+- `CodexSessionAuth`: picking accounts / reporting outcomes all go through the pool interface (`agents.poolcodex`: `pick_family` / `report_outcome`), same interface as
   `agents.claude.SessionAuth` (relay / dispatch call pick / limited / auth_failed / next_free_at regardless of engine);
-  `pick()` writes the chosen account's managed auth.json (refresh token always empty) into CODEX_HOME, `after_run()` deletes it.
+  `materialize()` **symlinks** the auth.json delivered by the pool into CODEX_HOME (never generates / copies credentials), `after_run()` removes the link.
 - `session_state`: rollout tail + this round's `--json` output → `quota.SessionState` (the same states relay uses for rate-limited / stuck).
 
 Why not the runner: the runner is "use a model for one job and get a structured result"; this starts a hook-gated **dev session**.
@@ -21,6 +23,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import time
@@ -32,7 +35,9 @@ from typing import Callable
 
 from ..agents import codex as CX
 from ..agents import modeltiers as MT
-from ..agents import poolhost as PH
+from ..agents import poolclient as PC
+from ..agents import poolcodex as PX
+from . import codexhooks as CH
 from . import quota as Q
 
 SESSION_FILE = "codex.json"            # stores thread id / CODEX_HOME in the relay session dir
@@ -62,6 +67,10 @@ class CodexSession:
     sdir: Path | None = None              # relay session dir (stores codex.json); None = nothing on disk (tests)
     thread_id: str = ""
     auth: object | None = field(default=None, repr=False)
+    #: function querying hook trust (signature of `codexhooks.query`); None = module-level `default_hook_query` (tests swap in a simulator via conftest)
+    hook_query: Callable[..., CH.QueryResult] | None = field(default=None, repr=False)
+    hook_status: str = ""                 # last `codexhooks.session_status` line read back
+    hook_timeout: float = CH.DEFAULT_TIMEOUT   # timeout per hooks/list query (fleet probes pass a short one)
 
     def __post_init__(self) -> None:
         bad = MT.check_cloud_model_allowed(self.model)
@@ -71,7 +80,8 @@ class CodexSession:
         self.effort = MT.cap_cloud_effort(self.effort, "codex")
 
     # ---- config ----
-    def config_toml(self) -> str:
+    def config_toml(self, trusted: dict[str, str] | None = None) -> str:
+        """`trusted` = {hooks/list key: currentHash} → `[hooks.state."<key>"] trusted_hash`."""
         wt = str(Path(self.worktree).resolve())
         lines = ['approval_policy = "never"', 'default_permissions = ":danger-full-access"',
                  'cli_auth_credentials_store = "file"', "", "[features]", "hooks = true"]
@@ -79,35 +89,77 @@ class CodexSession:
         lines += ["", "[shell_environment_policy]", 'inherit = "all"',
                   "exclude = [" + ", ".join(_q(x) for x in SHELL_EXCLUDE) + "]",
                   "", f"[projects.{_q(wt)}]", 'trust_level = "trusted"']
+        for key, digest in sorted((trusted or {}).items()):
+            lines += ["", f"[hooks.state.{_q(key)}]", f"trusted_hash = {_q(digest)}"]
         return "\n".join(lines) + "\n"
 
-    def prepare(self) -> None:
+    def prepare(self) -> str:
+        """Create CODEX_HOME, write config.toml, clear old session dirs, then trust this repo's hooks and read back (`trust_hooks`).
+        → problem text; empty = may start. Never start with a problem: codex exec silently skips untrusted hooks = no gates."""
+        from . import dispatch
         self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.home.chmod(0o700)
-        from ..agents.base import write_private
-        from . import dispatch
-        write_private(self.home / "config.toml", self.config_toml())
         if self.home.parent == dispatch.state_dir() / "codex-home":
             try:
                 prune_homes(self.home.parent)
             except OSError as exc:
                 logging.getLogger(__name__).warning("failed to scan old Codex session dirs: %s", exc)
+        return self.trust_hooks()
+
+    def trust_hooks(self) -> str:
+        """Ask codex itself for `hooks/list` with this session's CODEX_HOME (never recompute hashes), write the currentHash of every hook of the main clone's
+        `.codex/hooks.json` (`hook_sources`; other sources are not approved) as trusted_hash, then query again to read back.
+        → problem text; empty = all trusted / managed and a PreToolUse runs codex-pre. Also called before each resumed round (main clone pulled new hooks →
+        hashes changed, rewrite). Unreadable (timeout / app-server crash) is retried once (one hiccup must not become a terminal BLOCKED)."""
+        from ..agents.base import write_private
+        self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_private(self.home / "config.toml", self.config_toml())     # draft without trust first: hooks are only listed once the project is trusted
+        query = self.hook_query or default_hook_query
+        cwd = str(self.worktree)
+        env = self.env(dict(os.environ))
+
+        def ask() -> CH.QueryResult:
+            res = query(cwd, codex_bin=self.codex_bin, env=env, timeout=self.hook_timeout)
+            return res if res.ok else query(cwd, codex_bin=self.codex_bin, env=env, timeout=self.hook_timeout)
+        first = ask()
+        trusted: dict[str, str] = {}
+        if first.ok:
+            ours = hook_sources(self.worktree)
+            trusted = {e.key: e.current_hash for e in first.entries
+                       if e.key and e.current_hash and _resolved(e.source_path) in ours}
+        write_private(self.home / "config.toml", self.config_toml(trusted))
+        after = ask() if first.ok else first
+        self.hook_status, problem = CH.session_status(after)
+        # check the structure codex actually loads (event + matcher of the read-back entries), same criteria as worktree_ready (command tail alone
+        # would pass a matcher missing Bash / no codex-post; worktree_ready reads the worktree copy, codex loads the main clone's)
+        if not problem and not all(_entries_hooked(after.entries, "PreToolUse", t, "hook codex-pre") for t in WRITE_TOOLS):
+            problem = "Codex's PreToolUse hook does not route apply_patch / Bash to codex-pre (write gate / shell gate incomplete)"
+        if not problem and not _entries_hooked(after.entries, "PostToolUse", "Bash", "hook codex-post"):
+            problem = "Codex's PostToolUse hook does not run codex-post"
+        return problem
 
     # ---- command line ----
     def _common(self) -> list[str]:
         out = ["-m", self.model] if self.model else []
         if self.effort:
             out += ["-c", f'model_reasoning_effort="{self.effort}"']
-        # hook-trust bypass only on this launcher: hook source = this repo's reviewed .codex/hooks.json, so dispatched sessions always hit the gates
+        # belt and braces: (1) prepare / trust_hooks write trust into this session's CODEX_HOME and read it back, failure = no start; (2) the launcher still passes
+        # the one-off hook-trust bypass, so hooks run even if the main clone pulls new ones mid-round (hash changed, trust void). Tested on codex 0.174: (1) alone
+        # blocks, (2) alone blocks, neither = silently skipped (codex-hook-trust-mechanism.md, dispatched sessions)
         return out + ["--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--json"]
 
     def first_argv(self) -> list[str]:
         return [self.codex_bin, "exec", "-C", str(self.worktree), *self._common(), "-"]
 
-    def resume_argv(self) -> list[str]:
+    def resume_argv(self, prompt: str = "") -> list[str]:
+        """Resume command line; `prompt` is not in argv (codex reads stdin, run_round feeds it); only for the same interface as AgySession."""
         if not self.thread_id:
             self.load()
         return [self.codex_bin, "exec", "resume", self.thread_id or "--last", *self._common(), "-"]
+
+    def run_round(self, argv: list[str], prompt: str, env: dict, cwd: Path, out_path: Path, timeout: int) -> int:
+        """Called by relay regardless of engine; looks up the module-level `run_round` by name (tests monkeypatch it)."""
+        return run_round(argv, prompt, env, cwd, out_path, timeout)
 
     def env(self, base: dict) -> dict:
         """Subprocess env: drop inherited CODEX_* (session id / home when nested in another codex), API keys and an explicit outer session id
@@ -196,7 +248,8 @@ def run_round(argv: list[str], prompt: str, env: dict, cwd: Path, out_path: Path
                 kill_tree(proc.pid)
                 proc.wait()
                 return -9
-            return proc.returncode
+            # killed by SIGILL (this CPU cannot run that build) = -4, colliding with relay's -4 "dev credential cannot renew" sentinel → report 132 as shells do
+            return 128 + int(signal.SIGILL) if proc.returncode == -int(signal.SIGILL) else proc.returncode
     except OSError:
         return -2
 
@@ -271,27 +324,27 @@ def _parse_ts(s) -> datetime | None:
         return None
 
 
-def limit_reset(rate_limits: dict | None) -> tuple[datetime | None, str]:
-    """rollout `token_count.rate_limits` → (unblock time of the exhausted window, five_hour / seven_day). None exhausted → (None, "")."""
+def limit_reset(rate_limits: dict | None, at: datetime | None = None) -> tuple[datetime | None, str]:
+    """rollout `token_count.rate_limits` → (unblock time of the exhausted window, five_hour / seven_day). None exhausted → (None, "").
+    The criteria live in the pool: the event is passed as is to `classify_text family=codex`; as of **event time `at`** (that token_count's timestamp; default now)
+    the pool returns the exhausted window's unblock time (5-hour exhausted, weekly not = the 5-hour one; both = the latest), windows in the reply's `rate_limits.windows`;
+    locally we only label window minutes as five_hour / seven_day. Pool unreachable = (None, "") (callers treat it as no reset time, never compute locally)."""
     if not isinstance(rate_limits, dict):
         return None, ""
-    best: tuple[float, str] | None = None
-    for key in ("primary", "secondary"):
-        w = rate_limits.get(key)
-        if not isinstance(w, dict):
-            continue
+    when = at if at is not None else datetime.now(timezone.utc)
+    ev = {"type": "event_msg", "timestamp": when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          "payload": {"type": "token_count", "rate_limits": rate_limits}}
+    v = PC.judge_text(json.dumps(ev, ensure_ascii=False), "codex", "tail")
+    if v.resets_at is None:
+        return None, ""
+    kind = ""
+    for w in (v.rate_limits or {}).get("windows") or []:
         try:
-            used, at = float(w.get("used_percent") or 0), float(w.get("resets_at") or 0)
+            if isinstance(w, dict) and abs(float(w.get("resets_at")) - v.resets_at) < 1:
+                kind = WINDOW_TYPE.get(int(w.get("window_mins") or 0), str(w.get("name") or ""))
         except (TypeError, ValueError):
             continue
-        reached = str(rate_limits.get("rate_limit_reached_type") or "")
-        if at > 0 and (used >= 100 or reached in (key, WINDOW_TYPE.get(int(w.get("window_minutes") or 0), "?"))):
-            kind = WINDOW_TYPE.get(int(w.get("window_minutes") or 0), key)
-            if best is None or at > best[0]:
-                best = (at, kind)
-    if best is None:
-        return None, ""
-    return datetime.fromtimestamp(best[0], timezone.utc), best[1]
+    return datetime.fromtimestamp(v.resets_at, timezone.utc), kind
 
 
 def run_started(run_out: Path | None) -> float | None:
@@ -305,14 +358,24 @@ def run_started(run_out: Path | None) -> float | None:
     return None
 
 
-def _classify(text: str, rate: dict | None, at, uuid: str) -> Q.SessionState:
+def _classify(text: str, rate: dict | None, at, uuid: str, rate_at: datetime | None = None) -> Q.SessionState:
+    """Ask the pool only once per failed round (during rate-limit sleep relay re-reads the same output every 60 s); no verdict (pool_unknown) is not cached."""
+    from ..agents import poolclient as PC
+    return PC.settled(("codex", text, json.dumps(rate, sort_keys=True, default=str), at, uuid, rate_at),
+                      lambda: _classify_uncached(text, rate, at, uuid, rate_at), lambda st: not st.pool_unknown)
+
+
+def _classify_uncached(text: str, rate: dict | None, at, uuid: str, rate_at: datetime | None = None) -> Q.SessionState:
     detail = text[-300:]
     kind = CX.classify(text)
     if kind == "rate_limited":
-        resets, ltype = limit_reset(rate)
+        resets, ltype = limit_reset(rate, rate_at or at)
         return Q.SessionState(Q.LIMITED, at=at, resets_at=resets, limit_type=ltype, detail=detail, uuid=uuid)
     if kind == "auth":
         return Q.SessionState(Q.AUTH, at=at, detail=detail, uuid=uuid)
+    if kind == "unknown":     # pool verdict unreachable: cannot tell rate limit / bad account / permanent / transient → FATAL candidate, relay re-judges by unknown count (no local word lists)
+        return Q.SessionState(Q.FATAL, at=at, detail=detail, uuid=uuid, pool_unknown=True,
+                              fatal_hint=bool(FATAL_RE.search(text)))
     if FATAL_RE.search(text):
         return Q.SessionState(Q.FATAL, at=at, detail=detail, uuid=uuid)
     return Q.SessionState(Q.TRANSIENT, at=at, detail=detail, uuid=uuid)
@@ -346,17 +409,18 @@ def session_state(rollout: Path, run_out: Path | None = None, *, now: datetime |
     started_at: datetime | None = None
     errs: list[str] = []
     rate: dict | None = None
+    rate_at: datetime | None = None
     for i, r in enumerate(recs):
         p = r.get("payload") if isinstance(r.get("payload"), dict) else {}
         if r.get("type") != "event_msg":
             continue
         kind = str(p.get("type") or "")
         if kind == "task_started":
-            started, errs, rate, started_at = i, [], None, _parse_ts(r.get("timestamp"))
+            started, errs, rate, rate_at, started_at = i, [], None, None, _parse_ts(r.get("timestamp"))
         elif kind in ("task_complete", "turn_complete"):
             completed = i
         elif kind == "token_count" and isinstance(p.get("rate_limits"), dict):
-            rate = p["rate_limits"]
+            rate, rate_at = p["rate_limits"], _parse_ts(r.get("timestamp"))
         elif "error" in kind:
             errs.append(str(p.get("message") or p.get("error") or kind))
     fail, done = run_failure(run_out)
@@ -372,11 +436,11 @@ def session_state(rollout: Path, run_out: Path | None = None, *, now: datetime |
         if done:
             return Q.SessionState(Q.ENDED, at=at, uuid=uuid)
         text = "\n".join(x for x in (fail, *(errs if ours else ())) if x).strip()
-        return _classify(text, rate if ours else None, at, uuid)
+        return _classify(text, rate if ours else None, at, uuid, rate_at)
     if completed > started:
         return Q.SessionState(Q.ENDED, at=at, uuid=uuid)
     if errs:
-        return _classify("\n".join(errs), rate, at, uuid)
+        return _classify("\n".join(errs), rate, at, uuid, rate_at)
     return Q.SessionState(Q.ACTIVE, at=at, uuid=uuid)
 
 
@@ -399,6 +463,91 @@ def worktree_ready(wt: Path) -> str:
 
 
 WRITE_TOOLS = ("apply_patch", "Bash")
+
+
+def codex_exe() -> str:
+    """Local codex binary (env GIDEON_CODEX_BIN first; ~/.local/bin is often missing from PATH under cron / non-login shells)."""
+    from ..agents.base import which
+    return which("codex", "GIDEON_CODEX_BIN") or "codex"
+
+
+def default_hook_query(cwd: str, **kw) -> CH.QueryResult:
+    """Production: really ask codex (`codexhooks.query`, starts an app-server). Tests swap in a simulator via conftest (sealed subprocesses)."""
+    return CH.query(cwd, **kw)
+
+
+def _resolved(path: str) -> str:
+    try:
+        return str(Path(path).resolve()) if path else ""
+    except (OSError, RuntimeError):
+        return ""
+
+
+def _hooked_cmd(command: str, tail: str) -> bool:
+    return str(command or "").strip().endswith(tail)
+
+
+def _entries_hooked(entries, event: str, tool: str, tail: str) -> bool:
+    """Whether the hooks/list entries contain one for `event` whose matcher covers `tool` and whose command runs `tail` (same test as `_hooked`)."""
+    for e in entries:
+        if CH.event_label(e.event_name) != CH.event_label(event):
+            continue
+        m = str(e.matcher or "*")
+        try:
+            hit = m == "*" or re.fullmatch(m, tool) is not None
+        except re.error:
+            hit = False
+        if hit and _hooked_cmd(e.command, tail):
+            return True
+    return False
+
+
+def hook_sources(wt: Path) -> set[str]:
+    """Hook files the code is willing to approve: the main clone's `.codex/hooks.json` (that is what codex loads in a linked worktree, knowledge card
+    codex-hooks-worktree-trust-env; not a linked worktree = it is the main clone). Never accept the linked worktree's own copy:
+    the session can write its worktree, so it could rewrite its own gates and have them approved before the next resume."""
+    root = Path(wt).resolve()
+    roots = {root}
+    dotgit = root / ".git"
+    try:
+        if dotgit.is_file():
+            line = dotgit.read_text(encoding="utf-8").strip()
+            if line.startswith("gitdir:"):
+                gitdir = Path(line[len("gitdir:"):].strip())
+                gitdir = gitdir if gitdir.is_absolute() else root / gitdir
+                common = gitdir / "commondir"
+                cdir = gitdir / common.read_text(encoding="utf-8").strip() if common.is_file() else gitdir.parent.parent
+                roots = {cdir.resolve().parent}
+    except OSError:
+        pass
+    return {str(r / ".codex" / "hooks.json") for r in roots}
+
+
+PROBE_STALE_S = 3600
+
+
+def probe_trust(worktree: Path, codex_bin: str, base: Path, query: Callable[..., CH.QueryResult] | None = None,
+                timeout: float = CH.DEFAULT_TIMEOUT) -> tuple[str, str]:
+    """For fleet / CLI: create a throwaway session dir under `base`, trust and read back as a dispatched session does → (one status line, problem), then delete it.
+    Created under the state dir (never /tmp: codex on Linux rejects a CODEX_HOME under /tmp, knowledge card codex-permission-profile-read-cwd).
+    First removes `probe-*` older than 1 hour (left when an ssh timeout killed a probe before its finally ran)."""
+    import tempfile
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    now = time.time()
+    for old in base.glob("probe-*"):
+        try:
+            if old.is_dir() and not old.is_symlink() and now - old.stat().st_mtime > PROBE_STALE_S:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
+    home = Path(tempfile.mkdtemp(prefix="probe-", dir=base))
+    try:
+        cs = CodexSession(home=home, worktree=worktree, model="", codex_bin=codex_bin, hook_query=query,
+                          hook_timeout=timeout)
+        problem = cs.prepare()
+        return cs.hook_status, problem
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
 
 
 def _hooked(cfg: dict, event: str, tool: str, cmd_tail: str) -> bool:
@@ -489,12 +638,11 @@ def prune_homes(root: Path, keep_days: int = 14, alive: Callable[[str], bool] | 
             # relay stop also uses this lock to judge liveness; pruning only probes, so it never makes relay treat a stale pid as a running watcher.
             if relay.lock_held(relay.session_dir(sid)):
                 return True
-            # the current dispatch may release the relay lock briefly between the first round, resumes, or verification fixes.
+            # the current dispatch may release the relay lock briefly between the first round, resumes, or verification fixes. The current item is in the DB or current.json;
+            # unreadable (broken file / DB unreachable) = keep as possibly in use, clean up next time
             try:
-                current = json.loads((dispatch.state_dir() / "current.json").read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                return False
-            except ValueError:
+                current = dispatch.current_record()
+            except (ValueError, RuntimeError):
                 return dispatch.running()
             return isinstance(current, dict) and current.get("session_id") == sid and dispatch.running()
     cutoff = time.time() - keep_days * 86400
@@ -525,158 +673,105 @@ def prune_homes(root: Path, keep_days: int = 14, alive: Callable[[str], bool] | 
 
 
 class CodexSessionAuth:
-    """Codex accounts for long sessions (same interface as `agents.claude.SessionAuth`), fully backed by the account pool `model_accounts.codexpool`.
+    """Codex accounts for long sessions (same interface as `agents.claude.SessionAuth`); picking / reporting all go through the pool interface (`agents.poolcodex`).
 
-    - Before each round, pick an account via `codexpool.pick(caller="gideon/codex-dev", allow_paid=True)`;
-    - subscription slots: `materialize()` writes the managed auth.json (refresh token always empty), `after_run()` deletes it;
-      paid slots return `CODEX_API_KEY` from `Choice.full_env()`;
-    - rate limit / auth failure / success are reported to the pool via `codexpool.report` (cooldown until the real server reset), ⛔ `agents/cooldown.py` is no longer used.
+    - Before each round, pick an account via `pick_family(caller="gideon/codex-dev", allow_paid=True)` (read-only pick, no ticket);
+    - subscription slots: `materialize()` symlinks the pool-delivered `auth.json` into this session's CODEX_HOME (never generates / copies credentials), `after_run()` removes the link;
+      paid slots return `CODEX_API_KEY` from the env the pool gives (child env only);
+    - rate limit / auth failure / success are reported via `report_outcome` (cooldown until the real server reset); no local cooldowns, no token refetch, no rotation of our own;
+      pool unreachable = no account for now (`pick` returns None, `next_free_at` returns None, callers treat it as "no account").
     """
 
-    def __init__(self, home: Path, creds=None, cooldowns=None, now=None, *,
-                 allow_paid: bool = True, snapshot_fn=None, health_path: Path | None = None):
+    def __init__(self, home: Path, now=None, *, allow_paid: bool = True, pick_fn=None, report_fn=None):
         import time
-        from ..agents.creds import Creds
         self.home = Path(home)
         self.now = now or time.time
-        self._custom_creds = creds is not None
-        self.creds = creds or Creds(now=self.now)
         self.allow_paid = allow_paid
-        self.snapshot_fn = snapshot_fn
-        self.health_path = health_path
+        self.pick_fn = pick_fn or PX.pick
+        self.report_fn = report_fn or PX.report
         self.account = ""
         self._fp = ""
-        self._row: dict | None = None
-        self._choice = None
+        self._pick: PX.Pick | None = None
         self._wait_until: float | None = None
+        self._unusable: list[str] = []       # accounts whose materialize failed (delivery problem here): avoided when picking again, never reported; cleared on a successful link
 
-    def _rows(self, force: bool = False) -> dict:
-        """Managed codex rows minus retired accounts (`agents/retire.py`; the next_free_at precheck must ⛔ not treat a retired primary account as available either)."""
-        from ..agents.retire import keep
-        raw = self.creds.get(force=force).get("codex") or {}
-        rows = keep("codex", raw, self.now())
-        self._retired_only = bool(raw) and not rows
-        return rows
+    def _reset(self) -> None:
+        self.account, self._fp, self._pick = "", "", None
 
-    def _load_health(self) -> dict:
-        PH.ensure_installed()
-        from model_accounts import codexauto as CA
-        return CA.load_health(str(self.health_path)) if self.health_path is not None else CA.load_health()
+    #: max times to avoid an account the pool gave but this host cannot use (env unreadable / auth.json not delivered yet) and ask again
+    MAX_REPICK = 4
+
+    def _ask(self) -> PX.Pick:
+        """Ask the pool to pick; slots unusable here (never reported: the account is not at fault) go to avoid and it picks again, until usable / wait / error."""
+        avoid: list[str] = list(self._unusable)
+        picked = PX.Pick(PX.ERROR, why="not asked")
+        for _ in range(self.MAX_REPICK):
+            picked = self.pick_fn("gideon/codex-dev", allow_paid=self.allow_paid, avoid=list(avoid))
+            if picked.kind != PX.CHOICE or not PX.ready(picked):
+                return picked
+            avoid.append(picked.account)
+        return PX.Pick(PX.ERROR, why="none of the accounts the pool gave is usable on this host")
 
     def pick(self) -> dict | None:
-        PH.ensure_installed()
-        from model_accounts import codexpool as CXP
-        rows = self._rows()
-        if not rows and self._custom_creds:
-            self.account, self._fp, self._row, self._choice, self._wait_until = "", "", None, None, None
-            return None
-        # only retired accounts left: pass an empty list (⛔ not None — the pool would discover accounts itself and pick the retired primary again)
-        accounts = (CX._pool_accounts_from_rows(rows, self.now(), CX.MIN_LEFT_S) if rows
-                    else ([] if getattr(self, "_retired_only", False) else None))
-        snap_fn = self.snapshot_fn
-        if snap_fn is None and self._custom_creds:
-            snap_fn = lambda live: {n: {"state": "unknown", "reason": "test"} for n, _h in live}
-        picked = CXP.pick(
-            caller="gideon/codex-dev",
-            allow_paid=self.allow_paid and not self._custom_creds,
-            no_keys=not (self.allow_paid and not self._custom_creds),
-            now=self.now(),
-            accounts=accounts,
-            snapshot_fn=snap_fn,
-            health=self._load_health(),
-        )
-        if isinstance(picked, CXP.Wait):
-            self.account, self._fp, self._row, self._choice = "", "", None, None
+        picked = self._ask()
+        if picked.kind == PX.WAIT:
+            self._reset()
             self._wait_until = picked.until
             return None
-        self._choice = picked
-        self.account = picked.name
-        self._wait_until = None
-        if picked.tier == CXP.TIER_PAID:
-            self._row = None
-            self._fp = picked.key_sha
-            env = {k: v for k, v in picked.full_env().items() if v}
-            env["CODEX_HOME"] = str(self.home)
-            return env
-        row = rows.get(picked.name)
-        if not row:
-            self.account, self._fp, self._row, self._choice = "", "", None, None
+        if picked.kind != PX.CHOICE:
+            self._reset()
+            self._wait_until = None
             return None
-        self._row = row
-        self._fp = str(row.get("fp") or "")
-        return {"CODEX_HOME": str(self.home), "CODEX_REFRESH_TOKEN_URL_OVERRIDE": CX.DEAD_REFRESH_URL}
+        self._pick = picked
+        self.account = picked.name or picked.account
+        self._fp = picked.key_sha or picked.account      # relay compares it for "did the account change"; not a credential fingerprint
+        self._wait_until = None
+        return PX.session_env(picked, self.home)
 
     def materialize(self) -> None:
-        """Write the subscription account chosen by pick() as this session's managed auth.json in CODEX_HOME (0600); paid slot / nothing chosen → write nothing."""
-        if not self._row:
+        """Symlink the pool-delivered auth.json of the subscription account chosen by pick() into this session's CODEX_HOME; paid slot / nothing chosen → nothing."""
+        if self._pick is None:
             return
-        from ..agents.base import write_private
         self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
-        write_private(self.home / "auth.json", json.dumps(CX.managed_auth(self._row, self.now())))
+        why = PX.link_auth(self._pick, self.home)
+        if why:            # delivery problem on this host: never start codex without credentials (401, then reported as a bad account); OSError = this round did not start
+            raise OSError(f"codex session did not get the pool-delivered credentials: {why}")
+        self._unusable.clear()
+
+    def mark_unusable(self) -> None:
+        """This host cannot hook up the chosen account's credentials (materialize raised): next pick avoids it; not reported to the pool (account not at fault)."""
+        if self._pick is not None and self._pick.account not in self._unusable:
+            self._unusable.append(self._pick.account)
 
     def after_run(self) -> None:
-        (self.home / "auth.json").unlink(missing_ok=True)
+        PX.unlink_auth(self.home)
 
     def _report(self, outcome: str, *, reason: str = "", until: float | None = None) -> None:
-        if self._choice is None:
+        if self._pick is None:
             return
-        PH.ensure_installed()
-        from model_accounts import codexauto as CA
-        from model_accounts import codexpool as CXP
-        if self.health_path is not None and self._choice.tier == CXP.TIER_SUB:
-            if outcome in ("limited", "auth_failed"):
-                target = max(float(until or 0), self.now() + 60) if until else self.now() + CXP.COOLDOWN_S
-                CA.mark_limited(self._choice.name, until=target, reason=reason,
-                                health_path=str(self.health_path), now=self.now())
-            elif outcome == "ok":
-                CA.clear_limited(self._choice.name, health_path=str(self.health_path))
-            return
-        kw: dict = {"text": reason, "now": self.now()}
-        if self._choice.key_sha:
-            kw["key_sha"] = self._choice.key_sha
-        if until is not None and outcome == "limited":
-            # caller already has the server/rollout reset time: hand it to the pool via reader to record until then (no extra network probe)
-            target = max(float(until), self.now() + 60)
-            kw["reader"] = lambda _home: {"state": "exhausted", "resets_at": target}
-        elif self._custom_creds:
-            kw["reader"] = lambda _home: {"state": "unknown", "reason": "test"}
-        CXP.report(self._choice.account, outcome, **kw)
+        target = max(float(until), self.now() + 60) if (until is not None and outcome == "limited") else None
+        self.report_fn(self._pick.account, outcome, reason=reason, until=target, key_sha=self._pick.key_sha)
 
     def limited(self, until: float, reason: str = "") -> None:
         if self.account:
             self._report("limited", reason=reason or "session hit rate limit", until=until)
 
     def auth_failed(self) -> None:
-        if not self.account:
-            return
-        PH.ensure_installed()
-        from model_accounts import codexpool as CXP
-        # a paid slot's (key) fingerprint is the key's sha, not comparable with the subscription source-of-truth token fingerprint: comparing always says "different" → treated as refreshed, ⛔ never reported,
-        # so a bad key keeps getting picked (an org-restricted API key once failed a whole night of tasks) → paid slots report directly
-        if getattr(self._choice, "tier", "") != CXP.TIER_PAID:
-            new = self._rows(force=True).get(self.account)
-            if new and new.get("fp") != self._fp:
-                return
-        self._report("auth_failed", reason="session auth failed")
+        if self.account:
+            self._report("auth_failed", reason="session auth failed")
 
     def succeeded(self) -> None:
         if self.account:
             self._report("ok")
 
     def next_free_at(self) -> float | None:
+        """Earliest time an account is free: the pool's wait time; free now = now; pool cannot tell / unreachable = None (never guess)."""
         if self._wait_until is not None:
             return self._wait_until
-        rows = self._rows()
-        if not rows:
-            return None
-        health = self._load_health()
-        accts = (health.get("accounts") or {}) if isinstance(health, dict) else {}
-        times = []
-        for acct, row in rows.items():
-            h = accts.get(acct) if isinstance(accts.get(acct), dict) else {}
-            until = float(h.get("limited_until") or 0)
-            at = until if until > self.now() else self.now()
-            if float(row.get("access_exp") or 0) - at < CX.MIN_LEFT_S:
-                continue
-            times.append(at)
-        return min(times) if times else None
+        picked = self._ask()
+        if picked.kind == PX.CHOICE:
+            return self.now()
+        if picked.kind == PX.WAIT:
+            self._wait_until = picked.until
+            return picked.until
+        return None

@@ -223,17 +223,19 @@ def test_agent_retries_with_reason_then_falls_to_claude():
     # Fails if: invalid output retried without the reason / two rejections on one tier do not fall through / an unavailable tier keeps being retried / Qwen used
     es = ents_of(row(3))
     bad = {"plays": [play(["O3"], gain="开卡返 $999")], "overview": ""}
-    ag, r = agent(bad, bad, {"plays": [play(["O3"])], "overview": ""})
+    ag, r = agent(bad, bad, "unavailable", {"plays": [play(["O3"])], "overview": ""})     # the middle agy tier is unavailable
     data, by, note, judged = ag(NP.prompt("t", "telecom/rogers", es, TODAY), lambda d: NP.check(d, es))
-    assert data is not None and by == "claude" and judged and [c[0] for c in r.calls] == [("codex",), ("codex",), ("claude",)]
+    assert data is not None and by == "claude" and judged and [c[0] for c in r.calls] == [("codex",), ("codex",), ("agy",), ("claude",)]
     assert "被代码核对打回" in r.calls[1][1].prompt and "$999" in r.calls[1][1].prompt
     assert all(c[1].tools == "none" and c[1].name == "deals-node-page" for c in r.calls)
-    ag, r = agent("rate_limited", {"plays": [play(["O3"])], "overview": ""})
+    ag, r = agent("rate_limited", "rate_limited", {"plays": [play(["O3"])], "overview": ""})
     data, by, _, _ = ag("x", lambda d: NP.check(d, es))
-    assert by == "claude" and [c[0] for c in r.calls] == [("codex",), ("claude",)]
-    ag, r = agent("unavailable", "rate_limited")
+    assert by == "claude" and [c[0] for c in r.calls] == [("codex",), ("agy",), ("claude",)]
+    ag, r = agent("unavailable", "rate_limited", "unavailable")
     assert ag("x", lambda d: NP.check(d, es)) [::3] == (None, False)          # no tier available: not judged (not counted)
-    ag, r = agent("timeout", "unavailable")
+    ag, r = agent("unknown", "unknown", "unknown")                            # pool verdict unreachable: cannot judge either (not counted)
+    assert ag("x", lambda d: NP.check(d, es)) [::3] == (None, False) and len(r.calls) == 3
+    ag, r = agent("timeout", "unavailable", "unavailable")
     assert ag("x", lambda d: NP.check(d, es))[3] is True                      # actually ran and timed out: counts as judged
 
 
@@ -305,16 +307,19 @@ def test_materials_unchanged_reuses_checked_result_without_model(kb):
 def test_failures_counted_per_items_until_limit_then_retry_on_change(kb):
     # Fails if: the model is called every round when writing fails (quota burned) / failure count not keyed to this batch (no retry after entries change) / failure stores a half page
     a, b = two(kb)
-    ag, r = agent("unavailable", "rate_limited")                # tier unavailable: not counted (otherwise after two rate-limited rounds it never retries while entries stay the same)
+    ag, r = agent("unavailable", "rate_limited", "unavailable")  # tier unavailable: not counted (otherwise after two rate-limited rounds it never retries while entries stay the same)
     out = NP.run(kb, ag, now=NOW, max_n=1, max_tries=2, log=lambda m: None)
     assert out["failed"][0]["counted"] is False and kb.node_pages(["telecom/rogers"])["telecom/rogers"]["page_tries"] == 0
-    ag, r = agent(*(["timeout"] * 4))
+    ag, r = agent("unknown", "unknown", "unknown")              # pool verdict unreachable: not counted either
+    out = NP.run(kb, ag, now=NOW, max_n=1, max_tries=2, log=lambda m: None)
+    assert out["failed"][0]["counted"] is False and kb.node_pages(["telecom/rogers"])["telecom/rogers"]["page_tries"] == 0
+    ag, r = agent(*(["timeout"] * 6))                           # each of the three tiers times out once per round (codex → agy → claude)
     for _ in range(2):
         out = NP.run(kb, ag, now=NOW, max_n=1, max_tries=2, log=lambda m: None)
         assert [x["node"] for x in out["failed"]] == ["telecom/rogers"] and out["failed"][0]["counted"]
     row = kb.node_pages(["telecom/rogers"])["telecom/rogers"]
     assert row["page_tries"] == 2 and row["page"] == "" and "timeout" in row["page_note"]
-    assert NP.run(kb, ag, now=NOW, max_n=1, max_tries=2, log=lambda m: None)["pending"] == 0 and len(r.calls) == 4
+    assert NP.run(kb, ag, now=NOW, max_n=1, max_tries=2, log=lambda m: None)["pending"] == 0 and len(r.calls) == 6
     assert kb.search(node="telecom/rogers", now=NOW)["nodes"][0]["summary_by"] == "code"
     kb.put(credit(steps={"apply": "门店或官网开新户"}), src("https://www.rogers.com/credit", kind="official", at=NOW - D / 2), now=NOW)
     ag2, _ = agent(good(a, b))
@@ -495,7 +500,7 @@ def test_kbctl_summarize_waits_for_ingest_lock_and_reports_failure(kb, monkeypat
     from gideon.deals import raw as R
     monkeypatch.setenv("GIDEON_HOST_ID", "server")
     a, b = two(kb)
-    ag, r = agent(good(a, b), "unavailable", "unavailable")
+    ag, r = agent(good(a, b), "unavailable", "unavailable", "unavailable")
     path = R.inbox_path().parent / "ingest.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as lk:

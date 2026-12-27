@@ -35,22 +35,22 @@
 ## notify.owner_push
 - Summary: Push a notification to Alex
 - Purpose: Proactively alert Alex (or Sam); tier, Bark level and Feishu destination come from category in config/notify.toml. ⛔ Don't push something you can simply reply with in the chat.
-- Asks: 「提醒我一下…」「推个通知给我」「把这个发到我手机上」 (remind me / push me a notification / send this to my phone)
-- Params: title (required) / body; category = notification class id (e.g. calendar.issue, school, tesla.charge), callers should always pass it, then the table sets level; level = passive (default, silent) / active / timeSensitive; force = resend even if same title+body was pushed within 24h (logged); service / evidence / images (JSON [[path, caption]]) / evidence_files (JSON [path…], this run's evidence screenshots, snapshotted + hashed for the system bot) / mail / klasso (Klasso conversation pin) are Feishu context; to = alex / sam / alex,sam; real is for dev sessions only.
+- Asks: 「提醒我一下…」「推个通知给我」「把这个发到我手机上」
+- Params: title (required) / body; category = notification class id (e.g. calendar.issue, school, tesla.charge), callers should always pass it, then the table sets level; level = passive (default, silent) / active / timeSensitive; force = resend even if same title+body was pushed within 24h (logged); service / evidence / images (JSON [[path, caption]]) / evidence_files (JSON [path…], this run's evidence screenshots, snapshotted + hashed for the system bot) / mail / klasso (Klasso conversation pin) are Feishu context; reply_to = go back to the thread Alex asked in (JSON {bot,message_id,thread_id,chat_id}; refused -> private message); to = alex / sam / alex,sam; real: dev only.
   e.g. {"title":"明早 8 点牙医","body":"记得带保险卡","category":"calendar.issue"}
 - Returns: ok; deduped=true = same content pushed within 24h, not resent; channel = feishu / bark-fallback (Feishu failed, fell back to Bark), absent = Bark; message_ids / readback = Feishu read-back.
-- Pitfalls: write op, held in the Feishu thread until Alex replies 「做」 (do it); unknown (no response from Bark / Feishu) = may have been delivered, ⛔ don't retry; the body is rewritten by the plain-language output gate; wrong category = failed.
+- Pitfalls: write op, held in the Feishu thread until Alex taps the confirmation card; unknown (no response from Bark / Feishu) = may have been delivered, ⛔ don't retry; the body is rewritten by the plain-language output gate (except shared.* send-on-behalf classes, sent as-is); wrong category = failed.
 - Related: None
 
 ## ha.say_room
 - Summary: Speak Chinese on the occupied room speaker
-- Purpose: When the family should *hear* something (dinner call, reminder). Picks the room speaker from occupancy sensors; nobody / no usable speaker there / sensors unreadable -> all Google speakers. HomePod unverified = absent. ⛔ Wording must be sweet and gentle (甜美温柔): 「记得…哦」「辛苦啦」「该睡觉啦」 (remember to… / well done / bedtime), ⛔ never commanding / warning; code re-softens it (swaps hard words, adds 「哦」).
-- Asks: 「跟家里说一声吃饭了」「喊 Mia 下楼」 (dinner call / call Mia down)
-- Params: text = what to say (required, <=200 chars, tone as above); room = specific room (bedroom / mia / master_bathroom / kitchen / living_room / working_room / laundry / closet / second_bathroom), omitted = auto by occupancy; service / evidence / images / evidence_files / to are registered but unused for speech; real is for dev sessions only.
-  e.g. {"text":"吃饭啦,快下来哦"}; {"text":"Mia,该睡觉啦","room":"mia"}
-- Returns: played[] = speakers read back as playing; spoken = text actually spoken; engine = azure (sweet voice) / microsoft_say (Azure failed, flat voice, note says why); speakers / occupied / reason = which speakers and why; results[] per-speaker call results.
-- Pitfalls: write op, held in Feishu until Alex replies 「做」; unknown (call unclear or played not read back) = may have played, ⛔ don't replay; HA rejects all = failed; at night it wakes people, think first; English announcements use ha.echo_announce.
-- Related: gideon-ha/homepod-apple-tv-entity-off-ignores-play-media, gideon-ha/azure-tts-sweet-voice-on-ha
+- Purpose: When the family should *hear* something (dinner call, reminder). Speaker by occupancy sensors; nobody / no usable speaker / unreadable -> all Google speakers. ⛔ Wording must be sweet and gentle (甜美温柔): 「记得…哦」「辛苦啦」「该睡觉啦」, ⛔ never commanding / warning; code re-softens it.
+- Asks: 「跟家里说一声吃饭了」「喊 Mia 下楼」
+- Params: text = what to say (required, <=200 chars, tone as above); if someone says 「没听清 / 再说一遍」 -> pass that phrase unchanged as text = replays the last message (5 minutes), ⛔ don't rewrite it; room = specific room (bedroom / mia / kitchen / living_room / working_room / laundry …), omitted = auto by occupancy; alert = pass true for safety alerts (always Xiaoxiao); service / evidence / images / evidence_files / to: unused for speech; real: dev only.
+  e.g. {"text":"吃饭啦,快下来哦"}; {"text":"没听清"}
+- Returns: played[] = speakers read back as playing; spoken = text actually spoken; engine = clone (master bedroom only) / azure / tts_speak (fallback, no tone); voice_note = why no clone; note = what went wrong; replayed = a replay; speakers / occupied / reason; results[] per speaker.
+- Pitfalls: write op, held in Feishu until Alex taps the confirmation card; unknown = may have played, ⛔ don't replay; HA rejects all = failed; first clone synthesis takes ~20 s; at night it wakes people; voice is chosen in HA 「播报声音」; English: ha.echo_announce.
+- Related: gideon-ha/homepod-apple-tv-entity-off-ignores-play-media, gideon-ha/azure-tts-sweet-voice-on-ha, gideon-ha/say-room-clone-voice-private-audio
 
 ## ha.echo_announce
 - Summary: Speak English on the office Echo
@@ -59,7 +59,7 @@
 - Params: text = the English line (required, printable ASCII, <=200 chars); real is for dev sessions only (default dry-run, silent).
   e.g. {"text":"Free parking time at the charger is over. Please unplug."}
 - Returns: ok = service call 2xx and no new alexa_media errors in the HA log; log = clean / unknown (log unreadable) / alexa_error; state = Echo state before the call. ⛔ There is no played: the Echo can't report whether it is playing.
-- Pitfalls: write op, held in Feishu until Alex replies 「做」; failed with echo-offline = Echo offline, nothing played (common when the alexa_media login expired; Alex must re-login to Amazon in HA); Chinese / too long = failed, not called; unknown = may have played, ⛔ don't replay.
+- Pitfalls: write op, held in Feishu until Alex taps the confirmation card; failed with echo-offline = Echo offline, nothing played (common when the alexa_media login expired; Alex must re-login to Amazon in HA); Chinese / too long = failed, not called; unknown = may have played, ⛔ don't replay.
 - Related: None
 
 ## ha.climate_set
@@ -69,7 +69,7 @@
 - Params: temp_c = target, integer 18-26 (required); real is for dev sessions only (default dry-run), not accepted via public MCP.
   e.g. {"temp_c":22}
 - Returns: ok = setpoint read back matches; mode = HVAC mode (heat_cool sets range temp_c±1.5, heat / cool set directly); readback = setpoint read back.
-- Pitfalls: write op, held in Feishu until Alex replies 「做」; thermostat off = failed (won't turn it on for you), say so; outside 18-26 or non-integer = failed; unknown (timeout / no matching read-back in 20 s) = may have applied, ⛔ don't retry, read climate.nest first.
+- Pitfalls: write op, held in Feishu until Alex taps the confirmation card; thermostat off = failed (won't turn it on for you), say so; outside 18-26 or non-integer = failed; unknown (timeout / no matching read-back in 20 s) = may have applied, ⛔ don't retry, read climate.nest first.
 - Related: None
 
 ## ha.cover_set
@@ -79,5 +79,5 @@
 - Params: action = open / close (required); real is for dev sessions only (default dry-run), not accepted via public MCP.
   e.g. {"action":"close"}; {"action":"open"}
 - Returns: ok = within 20 s the read-back reaches the target motion or end state (open: opening / open; close: closing / closed); state = curtain state read back.
-- Pitfalls: write op, held in Feishu until Alex replies 「做」; HA explicitly refuses = failed; unknown (timeout / not confirmed) = may be moving, ⛔ don't retry, read cover.living_room_curtain with ha.entity_state first.
+- Pitfalls: write op, held in Feishu until Alex taps the confirmation card; HA explicitly refuses = failed; unknown (timeout / not confirmed) = may be moving, ⛔ don't retry, read cover.living_room_curtain with ha.entity_state first.
 - Related: None

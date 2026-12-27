@@ -8,11 +8,14 @@
 - Before sending: read the conversation API (members / canReply / messages). Announcement conversations (canReply=false) are redirected
   to the existing 1:1 conversation with that teacher, or not sent at all; if I already sent the same text -> already_sent, no resend;
   clear the input box, type line by line, and click Send only when the box reads back as the exact text.
-- Any error after clicking Send = unknown (recorded by the executor, never retried); verify reopens the conversation and succeeds only if my latest message equals the text.
+- Any error after clicking Send = unknown (recorded by the executor, never retried); verify reopens the conversation and succeeds only if my latest message equals the text;
+  Send is clicked only once per conversation + text within 24h (send record, kept even after readback).
+The error and result messages are Chinese by design (relayed to Alex).
 """
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import html
 import json
 import os
@@ -36,7 +39,7 @@ SENT_SLACK = 120                   # readback: my latest message must be no earl
 CLEAR_POLLS = 6                    # after clearing, wait up to this many seconds for the draft to be saved as empty
 DUP_WINDOW = 24 * 3600
 # ^ Duplicate check only counts identical text I sent within this window (an older "Thank you!" does not block a new one);
-#   the "outcome unknown" marker written before clicking Send also blocks for this long.
+#   the send record written before clicking Send also blocks for this long.
 PRIOR_IDS_CAP = 200                # max ids of my pre-send messages kept in the result (the API's first page has ~20 anyway)
 SLEEP = time.sleep
 INPUT = "document.querySelector('[data-testid=\":msg-input-text\"]')"
@@ -208,9 +211,10 @@ def _epoch(created: str) -> float | None:
         return None
 
 
-# ---------------------------------------------------------------- "outcome unknown" marker
-# Before clicking Send, record (target conversation, text key, time); verify deletes it on readback. A leftover marker = Send was clicked but never confirmed (unknown / process died).
-# The receipt store only blocks the same request_id; a second confirmation from Alex is a new request_id, and while the Klasso API has not yet shown the message, dedupe cannot catch it -> this marker does.
+# ---------------------------------------------------------------- send record (spec klasso-reply-marker.md)
+# Before clicking Send, record (target conversation, text fingerprint, time); within DUP_WINDOW Send is clicked once per conversation + text; kept even after readback.
+# Only the sha256 of the text key is stored, ⛔ never the plain text (every send stays 24h; school-family messages must not lie in the state directory).
+# The receipt store only blocks the same request_id; a second confirmation from Alex is a new request_id, and while the Klasso API has not yet shown the message, dedupe cannot catch it -> this record does.
 
 def pending_path() -> Path:
     base = os.environ.get("GIDEON_STATE_DIR") or os.path.join(
@@ -237,50 +241,35 @@ def _pending_save(items: list[dict]) -> None:
     os.replace(tmp, p)
 
 
-def _newer_teacher(x: dict, after: float | None, conv: dict | None, me: str) -> bool:
-    """A new teacher message after the marker = a new reply, not blocked; only if we can prove the teacher's message is later than the message our last Send produced. Unprovable -> block.
-    Evidence compares Klasso createDate with Klasso createDate only: the message from the last Send already shows in the target conversation — sent by me, text = marker text key,
-    not among my messages when the marker was written (`before_ids`), later than the teacher's latest at marker time (`other_at`, excludes older identical messages from paging); take the latest such. The teacher's latest must be later than it.
-    Never compare only against the pre-send other_at: a teacher message between reading and clicking Send, or our own message delayed in the API, would both be later -> double send.
-    Never convert via local clocks (skew between this host / gateway / message store cannot prove anything).
-    Message not yet visible (not sent / API delay), other_at missing, or legacy markers without before_ids = unprovable -> block."""
-    seen, before = x.get("other_at"), x.get("before_ids")
-    if after is None or seen is None or not isinstance(before, list) or not conv or not me:
-        return False
-    old = set(before)
-    sent = [t for m in mine(conv, me) if m["text"] == x.get("key") and m["id"] not in old
-            and (t := _epoch(m["created"])) is not None and t > float(seen)]
-    return bool(sent) and after > max(sent)
+def _sha(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
-def pending_hit(conv_id: str, body: str, now: float, after: float | None = None, conv: dict | None = None,
-                me: str = "") -> dict | None:
-    """The marker for the same conversation and text, Send clicked within DUP_WINDOW and not confirmed by readback; not blocking if the last sent message is visible and the teacher wrote after it.
-    conv = the freshly read target conversation (to find the last sent message), me = me."""
-    key = text_key(body)
-    hit = [x for x in _pending_load() if x.get("conv_id") == conv_id and x.get("key") == key
-           and float(x.get("ts") or 0) >= now - DUP_WINDOW and not _newer_teacher(x, after, conv, me)]
+def _rec_sha(x: dict) -> str:
+    """Text fingerprint of a record; older records stored the plain text key (key), hashed on read."""
+    if isinstance(x.get("sha"), str):
+        return x["sha"]
+    return _sha(x["key"]) if isinstance(x.get("key"), str) else ""
+
+
+def pending_hit(conv_id: str, body: str, now: float) -> dict | None:
+    """The record of a Send clicked within DUP_WINDOW for the same conversation and text (confirmed by readback or not); any = block, even if the teacher wrote again since.
+    ⛔ No pass just because "the last sent message is visible and the teacher wrote after it", ⛔ no deleting the record on readback: identical texts can't be told apart. A same-text message
+    sent elsewhere before clicking Send (not yet shown by the API then) is also "mine, same text, new, later", and readback accepts it too; a teacher message after it but before Send would
+    release / delete the record while our own send actually went out after the teacher's and just isn't shown = double send. The conversation alone can't separate the two, ⛔ and local /
+    gateway clocks must not be used to convert. Cost: same text in the same conversation is sent once per 24h; rephrase it or send it yourself in Klasso."""
+    h = _sha(text_key(body))
+    hit = [x for x in _pending_load() if x.get("conv_id") == conv_id and _rec_sha(x) == h
+           and float(x.get("ts") or 0) >= now - DUP_WINDOW]
     return hit[-1] if hit else None
 
 
-def pending_mark(conv_id: str, body: str, now: float, request_id: str = "", other_at: float | None = None,
-                 before_ids: list | None = None) -> None:
-    """before_ids = ids of my existing messages in the target conversation when the marker was written (excluded when identifying "the message from the last Send" next time); None = not recorded, never provable."""
-    items = [x for x in _pending_load() if float(x.get("ts") or 0) >= now - DUP_WINDOW]
-    items.append({"conv_id": conv_id, "key": text_key(body), "ts": now, "request_id": request_id, "other_at": other_at,
-                  "before_ids": list(before_ids) if before_ids is not None else None})
+def pending_mark(conv_id: str, body: str, now: float, request_id: str = "") -> None:
+    """Also replaces the plain text (key) in older records with its fingerprint."""
+    items = [{**{k: v for k, v in x.items() if k != "key"}, "sha": _rec_sha(x)}
+             for x in _pending_load() if float(x.get("ts") or 0) >= now - DUP_WINDOW]
+    items.append({"conv_id": conv_id, "sha": _sha(text_key(body)), "ts": now, "request_id": request_id})
     _pending_save(items)
-
-
-def pending_clear(conv_id: str, body: str, ts: float) -> None:
-    """This Send was confirmed by readback -> delete only the marker written this time (same conversation, same text, ts = this sent_at);
-    never delete all markers by conversation + text: checking an old message would also delete a later unknown-outcome marker. Failure to delete only over-blocks."""
-    key = text_key(body)
-    with contextlib.suppress(OSError, ValueError):
-        items = _pending_load()
-        keep = [x for x in items if not (x.get("conv_id") == conv_id and x.get("key") == key and float(x.get("ts") or 0) == ts)]
-        if len(keep) != len(items):
-            _pending_save(keep)
 
 
 # ---------------------------------------------------------------- browser (real impl via friday CDP; tests inject a fake SESSION)
@@ -421,18 +410,18 @@ def _prepare(b, conv_id: str, body: str, teacher_name: str, teacher_id: str) -> 
            # readback only accepts messages outside these (if Send did nothing, do not mistake an older identical reply for this one)
            "before_ids": [m["id"] for m in mine(dest, me)][-PRIOR_IDS_CAP:]}
     now, after = time.time(), last_other_at(src, dest, me=me)
-    out["other_at"] = after                                # teacher's latest (Klasso clock), stored in the marker to detect "teacher wrote again" next time
     prior = already_sent(dest, me, body, now, after)
     if prior is not None:                                  # already visible in Klasso = read back, so the marker does not block
         return out, prior
     try:
-        pend = pending_hit(dest["id"], body, now, after, dest, me)
+        pend = pending_hit(dest["id"], body, now)
     except (OSError, ValueError) as e:
         raise BeforeEffectError(f"读不了上次的发送记录({type(e).__name__}),为防发两遍没发") from None
     if pend is not None:
         ago = max(0, int((now - float(pend.get("ts") or 0)) // 60))
-        raise BeforeEffectError(f"{ago} 分钟前在同一会话点过 Send 发同样的原文,结果不明(Klasso 里还没看到),为防发两遍这次没发 —— "
-                                "请 Alex 先去 Klasso 看那条发出去没有;没发出去就自己在 Klasso 发,或换个说法再让我发")
+        raise BeforeEffectError(f"{ago} 分钟前在同一会话点过 Send 发同样的原文,同一会话同样的话 24 小时内只点一次 Send"
+                                "(那次结果不明的,Klasso 里可能还没显示;读回确认了的,也认不准 Klasso 里那条是不是那次发的),"
+                                "为防发两遍这次没发 —— 请 Alex 先去 Klasso 看;要再发就换个说法再让我发,或自己在 Klasso 发")
     label = norm(b.box_label())
     if not label:
         raise BeforeEffectError("会话页上没有输入框(可能不允许回复),没发")
@@ -479,9 +468,8 @@ def send_reply(params: dict, ctx) -> dict:
         if prior is not None:                              # it did go out last time (lost receipt / sent manually): do not resend
             return {**out, "already_sent": True, "message_id": prior["id"], "sent_at": _epoch(prior["created"]) or 0}
         sent_at = time.time()
-        try:                                               # write the "outcome unknown" marker before clicking (deleted on readback); cannot write = do not click
-            pending_mark(out["conv_id"], body, sent_at, str(getattr(ctx, "request_id", "") or ""), out.get("other_at"),
-                         out.get("before_ids"))
+        try:                                               # write the send record before clicking (kept 24h even after readback, ⛔ never deleted: that would reopen double sends); cannot write = do not click
+            pending_mark(out["conv_id"], body, sent_at, str(getattr(ctx, "request_id", "") or ""))
         except (OSError, ValueError) as e:
             with contextlib.suppress(Exception):
                 if getattr(b, "typed", False):
@@ -496,7 +484,8 @@ def send_reply(params: dict, ctx) -> dict:
 
 
 def verify(params: dict, result: dict, ctx) -> tuple[bool, dict]:
-    """Readback: reopen the conversation; my latest message = the text and no earlier than SENT_SLACK seconds before Send (already_sent accepts that message)."""
+    """Readback: reopen the conversation; my latest message not present before sending = the text, no earlier than SENT_SLACK seconds before Send (already_sent accepts that message).
+    ⛔ Don't delete / change the send record on success: a same-text message sent elsewhere before Send also meets both conditions; deleting on a wrong match allows a double send."""
     conv_id = str(result.get("conv_id") or "")
     if not CONV_RE.fullmatch(conv_id):
         return False, {"error": "result has no conversation id"}
@@ -519,8 +508,6 @@ def verify(params: dict, result: dict, ctx) -> tuple[bool, dict]:
                 last = {"message_id": m["id"], "created": m["created"], "text": m["text"][:200]}
                 ts = _epoch(m["created"])
                 if m["text"] == want and (result.get("already_sent") or (ts is not None and ts >= since)):
-                    if not result.get("already_sent"):     # already_sent wrote no marker; never delete another run's marker based on an old message
-                        pending_clear(conv_id, str(params.get("body") or ""), float(result.get("sent_at") or 0))
                     return True, {"conv_id": conv_id, "message_id": m["id"], "created": m["created"], "match": True}
             if i < READBACK_TRIES - 1:
                 SLEEP(READBACK_WAIT)

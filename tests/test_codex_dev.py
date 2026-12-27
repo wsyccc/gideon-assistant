@@ -16,7 +16,6 @@ from pathlib import Path
 
 import pytest
 
-from gideon.agents.cooldown import Cooldowns
 from gideon.dev import codexdev as CXD
 from gideon.dev import codexgate as CG
 from gideon.dev import devcred as DC
@@ -26,6 +25,7 @@ from gideon.dev import hooks
 from gideon.dev import quota as Q
 from gideon.dev import relay as R
 from gideon.dev import rules as RL
+from tests.poolcodexfake import FakeCodexPool
 from tests.test_dispatch import FakeGit, SID, env, item_file  # fixture reuse (temp repo root + fake claude)
 from tests.test_rules import _feed, _read_all, repo  # fixture reuse (temp repo root + rules)
 
@@ -240,7 +240,7 @@ def test_codex_hook_events_wired_and_trusted_entries_untouched():
 
 def test_codex_session_config_and_argv(tmp_path):
     # Red if: hooks off / worktree not trusted (the whole .codex/ layer is disabled, hooks not loaded) / credentials leak into the shell / no hook-trust bypass
-    #           (hooks silently skipped on machines where nobody approved trust) / no explicit -m / prompt in argv
+    #           (trust written into CODEX_HOME is the first line, the flag covers a hook hash changing mid-turn) / no explicit -m / prompt in argv
     wt = tmp_path / "wt"
     wt.mkdir()
     cs = CXD.CodexSession(home=tmp_path / "home", worktree=wt, model="gpt-6.2-sol", effort="xhigh", codex_bin="codex")
@@ -258,8 +258,118 @@ def test_codex_session_config_and_argv(tmp_path):
     assert res[:4] == ["codex", "exec", "resume", cs.thread_id] and "--dangerously-bypass-hook-trust" in res
     env = cs.env({"CODEX_THREAD_ID": "outer", "CODEX_HOME": "/outer", "OPENAI_API_KEY": "k", "PATH": "/bin"})
     assert env["CODEX_HOME"] == str(tmp_path / "home") and "CODEX_THREAD_ID" not in env and "OPENAI_API_KEY" not in env
-    cs.prepare()
+    assert cs.prepare() == ""
     assert stat.S_IMODE((tmp_path / "home").stat().st_mode) == 0o700
+
+
+# ---------------- hook trust in the dispatch session directory ----------------
+
+def _hook_session(tmp_path: Path, query=None) -> "CXD.CodexSession":
+    wt = tmp_path / "wt"
+    wt.mkdir(exist_ok=True)
+    return CXD.CodexSession(home=tmp_path / "home", worktree=wt, model="m", codex_bin="codex", hook_query=query)
+
+
+def _repo_hooks() -> dict:
+    return json.loads((Path(__file__).resolve().parents[1] / ".codex" / "hooks.json").read_text())
+
+
+def test_prepare_trusts_every_hook_with_codex_reported_hash_and_reads_back(tmp_path):
+    # Red if: config.toml lacks [hooks.state] trusted_hash (dispatch sessions then stay untrusted, hooks silently skipped) /
+    #           hashes computed locally instead of taking currentHash from hooks/list / no read-back after writing / not asking this session's CODEX_HOME
+    import tomllib
+    from tests import codexhooksim as SIM
+    seen = []
+
+    def ask(cwd, **kw):
+        seen.append(kw["env"]["CODEX_HOME"])
+        return SIM.query(cwd, **kw)
+    cs = _hook_session(tmp_path, ask)
+    assert cs.prepare() == "" and cs.hook_status == "trusted"
+    assert seen == [str(cs.home)] * 2                                     # ask for hashes first, ask again after writing to read back
+    state = tomllib.loads((cs.home / "config.toml").read_text())["hooks"]["state"]
+    first = SIM.query(str(cs.worktree), env={"CODEX_HOME": str(cs.home)})
+    assert len(state) == len(first.entries) == 4
+    assert {k: v["trusted_hash"] for k, v in state.items()} == {e.key: e.current_hash for e in first.entries}
+    assert {e.trust_status for e in first.entries} == {"trusted"}
+
+
+def test_prepare_refuses_when_readback_not_trusted(tmp_path):
+    # Red if: read-back not all trusted / unreadable / no hooks at all / no PreToolUse, yet treated as startable (silent downgrade to no gate)
+    from gideon.dev import codexhooks as CH
+
+    def entry(ev, status="trusted", cmd="", matcher=None):
+        cmd = cmd or {"preToolUse": "bin/gideon-dev hook codex-pre", "postToolUse": "bin/gideon-dev hook codex-post"}.get(ev, "c")
+        return CH.HookEntry(key=f"k:{ev}", event_name=ev, command=cmd, matcher=matcher, current_hash="sha256:x",
+                            trust_status=status, source_path=str(tmp_path / "wt" / ".codex" / "hooks.json"))
+    post = entry("postToolUse")
+    cases = {
+        "untrusted": CH.QueryResult(ok=True, entries=(entry("preToolUse"), entry("stop", "untrusted"))),
+        "modified": CH.QueryResult(ok=True, entries=(entry("preToolUse", "modified"),)),
+        "cannot read": CH.QueryResult(ok=False, error="timeout"),
+        "loaded no hooks": CH.QueryResult(ok=True),
+        "PreToolUse": CH.QueryResult(ok=True, entries=(entry("stop"),)),
+        "codex-pre": CH.QueryResult(ok=True, entries=(entry("preToolUse", cmd="true"), post)),     # gate replaced by a no-op
+        "Bash": CH.QueryResult(ok=True, entries=(entry("preToolUse", matcher="apply_patch"), post)),   # matcher misses Bash
+        "codex-post": CH.QueryResult(ok=True, entries=(entry("preToolUse"),)),
+    }
+    for word, res in cases.items():
+        cs = _hook_session(tmp_path, lambda cwd, _r=res, **kw: _r)
+        bad = cs.prepare()
+        assert bad and word in bad, (word, bad)
+    ok = CH.QueryResult(ok=True, entries=(entry("preToolUse", matcher="apply_patch|Bash"), post,
+                                          entry("sessionStart", "managed")))
+    assert _hook_session(tmp_path, lambda cwd, **kw: ok).prepare() == ""
+
+
+def test_trust_only_for_this_repo_hooks_file(tmp_path):
+    # Red if: hooks from another source (not the worktree / its main clone's hooks.json) also get trusted by code
+    import tomllib
+    from gideon.dev import codexhooks as CH
+    main = tmp_path / "main"
+    (main / ".git" / "worktrees" / "x").mkdir(parents=True)
+    (main / ".git" / "worktrees" / "x" / "commondir").write_text("../..\n")
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / ".git").write_text(f"gitdir: {main}/.git/worktrees/x\n")
+    hk = Path(".codex") / "hooks.json"
+    assert CXD.hook_sources(wt) == {str(main.resolve() / hk)}            # ⛔ not the worktree's own copy (the session can edit it)
+    assert CXD.hook_sources(main) == {str(main.resolve() / hk)}
+    pre = "bin/gideon-dev hook codex-pre"
+    ents = (CH.HookEntry("m:pre", "preToolUse", pre, None, "sha256:a", "untrusted", str(main / hk)),
+            CH.HookEntry("w:pre", "preToolUse", pre, None, "sha256:c", "untrusted", str(wt / hk)),
+            CH.HookEntry("o:pre", "preToolUse", pre, None, "sha256:b", "untrusted", str(tmp_path / "evil" / hk)))
+    cs = CXD.CodexSession(home=tmp_path / "home", worktree=wt, model="m",
+                          hook_query=lambda cwd, **kw: CH.QueryResult(ok=True, entries=ents))
+    assert "untrusted" in cs.prepare()
+    state = tomllib.loads((cs.home / "config.toml").read_text())["hooks"]["state"]
+    assert state == {"m:pre": {"trusted_hash": "sha256:a"}}
+
+
+def test_trust_rewrites_hash_when_hooks_change(tmp_path):
+    # Red if: not rewritten before resume — after the main clone pulls new hooks (hash changes) the old trusted_hash mismatches (modified), hooks silently skipped
+    from tests import codexhooksim as SIM
+    cs = _hook_session(tmp_path)
+    own = cs.worktree / ".codex" / "hooks.json"
+    own.parent.mkdir()
+    hooks = _repo_hooks()
+    own.write_text(json.dumps(hooks))
+    assert cs.prepare() == ""
+    hooks["hooks"]["Stop"][0]["hooks"][0]["timeout"] = 30
+    own.write_text(json.dumps(hooks))
+    stale = SIM.query(str(cs.worktree), env={"CODEX_HOME": str(cs.home)})
+    assert "modified" in {e.trust_status for e in stale.entries}
+    assert cs.trust_hooks() == "" and cs.hook_status == "trusted"
+
+
+def test_probe_trust_uses_throwaway_home_and_cleans_up(tmp_path):
+    # Red if: the session directory used for the fleet probe is not deleted (piles up) / the read-back result is not reported
+    from gideon.dev import codexhooks as CH
+    base = tmp_path / "probe"
+    line, bad = CXD.probe_trust(tmp_path, "codex", base)
+    assert (line, bad) == ("trusted", "") and list(base.iterdir()) == []
+    line, bad = CXD.probe_trust(tmp_path, "codex", base, query=lambda cwd, **kw: CH.QueryResult(ok=False, error="x"))
+    assert line.startswith("error:") and "cannot read" in bad and list(base.iterdir()) == []
 
 
 def test_prune_homes_keeps_recent_watched_and_non_directories(tmp_path, monkeypatch):
@@ -427,8 +537,9 @@ TID = "01a226e2-34f4-7c91-a827-a9a4d5830a32"
 WARN = {"type": "item.completed", "item": {"id": "item_0", "type": "error",
                                            "message": "`--dangerously-bypass-hook-trust` is enabled."}}
 T = 1_795_900_000.0
-RL_FULL_WEEK = {"primary": {"used_percent": 40.0, "window_minutes": 300, "resets_at": 1795953269},
-                "secondary": {"used_percent": 100.0, "window_minutes": 10080, "resets_at": 1796213604}}
+# resets_at is far in the future (2099): the pool treats a window before "now" as expired, not full; test data must not expire over time
+RL_FULL_WEEK = {"primary": {"used_percent": 40.0, "window_minutes": 300, "resets_at": 4100000000},
+                "secondary": {"used_percent": 100.0, "window_minutes": 10080, "resets_at": 4100260335}}
 
 
 def test_codex_session_state_from_rollout_and_run_output(tmp_path):
@@ -450,16 +561,17 @@ def test_codex_session_state_from_rollout_and_run_output(tmp_path):
     _run(run, T + 10, T + 20, WARN, {"type": "error", "message": "You've hit your usage limit."},
          {"type": "turn.failed", "error": {"message": "usage limit"}})
     lim = CXD.session_state(f, run)
-    assert lim.state == Q.LIMITED and lim.limit_type == "seven_day" and lim.resets_at.timestamp() == 1796213604
+    assert lim.state == Q.LIMITED and lim.limit_type == "seven_day" and lim.resets_at.timestamp() == 4100260335
     for msg, want in (("401 Unauthorized", Q.AUTH), ("context_length_exceeded for model", Q.FATAL),
                       ("stream disconnected before completion", Q.TRANSIENT)):
         _run(run, T + 10, T + 20, {"type": "turn.failed", "error": {"message": msg}})
         assert CXD.session_state(f, run).state == want, msg
     # 5-hour window exhausted, weekly not: unblock time is the 5-hour one (⛔ never take the later weekly window and wait days)
-    five = {"primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": 1795953269},
-            "secondary": {"used_percent": 67.0, "window_minutes": 10080, "resets_at": 1796213604}}
-    assert CXD.limit_reset(five) == (datetime.fromtimestamp(1795953269, timezone.utc), "five_hour")
-    assert CXD.limit_reset({"primary": {"used_percent": 50, "window_minutes": 300, "resets_at": 1}}) == (None, "")
+    five = {"primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": 4100000000},
+            "secondary": {"used_percent": 67.0, "window_minutes": 10080, "resets_at": 4100260335}}
+    at = datetime.fromtimestamp(T + 12, timezone.utc)
+    assert CXD.limit_reset(five, at) == (datetime.fromtimestamp(4100000000, timezone.utc), "five_hour")
+    assert CXD.limit_reset({"primary": {"used_percent": 50, "window_minutes": 300, "resets_at": 4100000000}}, at) == (None, "")
     empty = home / "sessions/e.jsonl"
     empty.write_text("")
     assert CXD.session_state(empty).state == Q.EMPTY
@@ -478,86 +590,122 @@ def test_codex_state_run_output_beats_stale_rollout_and_external_resume(tmp_path
     assert lim.state == Q.LIMITED and lim.resets_at is None                     # previous round's (previous account's) window does not count
     _rollout(home, TID, {"type": "task_started", "_at": T + 500})                # resumed again outside, still running
     assert CXD.session_state(f, run).state == Q.ACTIVE
-class FakeCodexCreds:
-    def __init__(self, accts=("codex", "codex_a")):
-        self.rows = {a: {"access_token": f"tok-{a}", "id_token": "", "account_id": f"acc-{a}", "fp": f"fp-{a}",
-                         "access_exp": time.time() + 30 * 86400} for a in accts}
-
-    def get(self, force: bool = False) -> dict:
-        return {"codex": self.rows}
+def _auth(tmp_path, pool, name="home", **kw):
+    return CXD.CodexSessionAuth(tmp_path / name, now=kw.pop("now", None), pick_fn=pool.pick, report_fn=pool.report, **kw)
 
 
-def test_codex_session_auth_drops_retired_main_account_everywhere(tmp_path, monkeypatch):
-    # Red if: after year end, dispatch Codex sessions (account choice / next_free_at precheck) still treat the retired primary codex account as available
-    from gideon.agents import retire as RT
-    monkeypatch.setattr(RT, "RETIRED", RT.SCHEDULE)
-    a = CXD.CodexSessionAuth(tmp_path / "home", creds=FakeCodexCreds(("codex", "codex_a")),
-                             cooldowns=Cooldowns(tmp_path / "cool.json"), now=lambda: RT.MONTH_END + 60)
-    assert set(a._rows()) == {"codex_a"}
-    b = CXD.CodexSessionAuth(tmp_path / "home2", creds=FakeCodexCreds(("codex",)),
-                             cooldowns=Cooldowns(tmp_path / "cool2.json"), now=lambda: RT.MONTH_END + 60)
-    assert b._rows() == {} and b.next_free_at() is None
-    seen = {}
-    from model_accounts import codexpool as CXP
-
-    def fake_pick(**kw):
-        seen.update(kw)
-        return CXP.Wait(until=None, reasons={})
-    monkeypatch.setattr(CXP, "pick", fake_pick)
-    b._custom_creds = False                         # production path: only retired accounts left → empty list, ⛔ None would let the pool discover accounts
-    assert b.pick() is None and seen["accounts"] == []
+def test_codex_session_auth_gives_only_what_the_pool_gives(tmp_path):
+    # Red if: an account the pool did not give (retired / cooling) is treated as usable locally, or precheck still says "there is an account" with only retired ones left; guessing accounts locally when the pool is unreachable (retirement is the pool's call)
+    pool = FakeCodexPool(tmp_path, names=("codex_a", "codex_b"), tokens=("k", "t"))      # pool gave no primary codex account (retired)
+    a = _auth(tmp_path, pool)
+    assert a.pick() is not None and a.account == "codex_a" and pool.picks[-1][0] == "gideon/codex-dev"
+    assert a.next_free_at() is not None
+    none_left = FakeCodexPool(tmp_path / "x", names=(), tokens=())
+    b = _auth(tmp_path, none_left, "home2")
+    assert b.pick() is None and b.next_free_at() is None and b.account == ""
+    down = FakeCodexPool(tmp_path / "y")
+    down.error = "pool did not reply: PoolUnreachable"
+    c = _auth(tmp_path, down, "home3")
+    assert c.pick() is None and c.next_free_at() is None
 
 
-def test_codex_session_auth_writes_managed_auth_and_switches(tmp_path):
-    # Red if: token in env / argv instead of a 0600 managed auth.json; refresh token included (would invalidate dev-harness's copy); no switch on rate limit; not deleted after the run
+def test_codex_session_auth_links_pool_auth_and_switches(tmp_path):
+    # Red if: token in env / argv or copied into Gideon's own auth.json (should be a symlink to the pool-delivered one); rate limit not reported to the pool / no switch; symlink not removed after the run
+    pool = FakeCodexPool(tmp_path)
     home = tmp_path / "home"
-    a = CXD.CodexSessionAuth(home, creds=FakeCodexCreds(), cooldowns=Cooldowns(tmp_path / "cool.json"))
+    a = _auth(tmp_path, pool)
     add = a.pick()
-    assert add == {"CODEX_HOME": str(home), "CODEX_REFRESH_TOKEN_URL_OVERRIDE": CXD.CX.DEAD_REFRESH_URL}
+    # subscription account: the empty values in the pool env = drop the inherited API key (⛔ keeping the key would override the subscription login)
+    assert add == {"CODEX_HOME": str(home), "CODEX_REFRESH_TOKEN_URL_OVERRIDE": CXD.CX.DEAD_REFRESH_URL,
+                   "CODEX_API_KEY": "", "OPENAI_API_KEY": ""}
     assert not (home / "auth.json").exists()                  # pick only (also called while relay waits for an account): nothing on disk
     a.materialize()
-    auth = json.loads((home / "auth.json").read_text())
-    assert a.account == "codex" and auth["tokens"]["refresh_token"] == "" and auth["tokens"]["access_token"] == "tok-codex"
-    assert stat.S_IMODE((home / "auth.json").stat().st_mode) == 0o600
-    a.limited(time.time() + 3600, "usage limit")
-    assert a.pick() is not None and a.account == "codex_a"
+    link = home / "auth.json"
+    assert a.account == "codex" and link.is_symlink() and os.readlink(link) == str(pool.homes["codex"] / "auth.json")
+    assert json.loads(link.read_text())["tokens"]["access_token"] == "acc-1"
+    until = time.time() + 3600
+    a.limited(until, "usage limit")
+    assert pool.reports[-1]["outcome"] == "limited" and pool.reports[-1]["account"] == "codex:codex" and pool.reports[-1]["until"] >= until
     a.after_run()
-    assert not (home / "auth.json").exists()
-    a.limited(time.time() + 3600)
+    assert not link.exists() and not link.is_symlink() and (pool.homes["codex"] / "auth.json").exists()
+    assert a.pick() is not None and a.account == "codex_a"
+    a.auth_failed()
+    assert pool.reports[-1] == {"account": "codex:codex_a", "outcome": "auth_failed", "reason": "session auth failed", "until": None}
+    pool.wait = (time.time() + 3600, {"codex": "rate limited"})
     assert a.pick() is None and a.next_free_at() > time.time() + 3000
+    a.succeeded()                                            # no account chosen = report nothing
+    assert pool.reports[-1]["outcome"] == "auth_failed"
+
+
+def test_codex_session_auth_skips_accounts_whose_auth_file_has_not_arrived(tmp_path):
+    # Red if: the pool-delivered auth.json has not reached this host and Gideon makes its own / starts codex without credentials (after 401 the account is reported bad);
+    # one undelivered account judged as "no account" (the others are usable)
+    pool = FakeCodexPool(tmp_path)
+    (pool.homes["codex"] / "auth.json").unlink()
+    a = _auth(tmp_path, pool)
+    assert a.pick() is not None and a.account == "codex_a" and pool.picks[1][1] == ("codex:codex",)
+    assert a.next_free_at() is not None
+    a.materialize()
+    link = tmp_path / "home" / "auth.json"
+    assert link.is_symlink() and json.loads(link.read_text())["tokens"]["access_token"] == "acc-2"
+    assert pool.reports == []                                    # delivery problem on this host ⛔ not reported to the pool
+    (pool.homes["codex_a"] / "auth.json").unlink()
+    b = _auth(tmp_path, pool, "home2")
+    assert b.pick() is None and b.next_free_at() is None
+
+
+def test_codex_session_auth_materialize_raises_instead_of_starting_without_credentials(tmp_path):
+    # Red if: symlinking fails (auth.json swapped out by the pool after pick / directory not writable), only logged, codex starts: 401 → auth_failed reported, a healthy account cooled down
+    pool = FakeCodexPool(tmp_path, names=("codex",), tokens=("a",))
+    a = _auth(tmp_path, pool)
+    assert a.pick() is not None
+    (pool.homes["codex"] / "auth.json").unlink()
+    with pytest.raises(OSError, match="did not get the pool-delivered credentials"):
+        a.materialize()
+    assert not (tmp_path / "home" / "auth.json").is_symlink() and pool.reports == []
 
 
 # ---------------- devengine: Claude weekly quota → engine ----------------
 
-def _usage(**pcts) -> dict:
-    now = time.time()
-    return {a: {"rate_limits": {"seven_day": {"used_percentage": p, "resets_at": now + 86400,
-                                              "captured_at_epoch": now - 60}}} for a, p in pcts.items()}
+def _usage(now: float | None = None, **pcts) -> dict:
+    t = time.time() if now is None else now
+    return {a: {"rate_limits": {"seven_day": {"used_percentage": p, "resets_at": t + 86400,
+                                              "captured_at_epoch": t - 60}}} for a, p in pcts.items()}
 
 
-def test_engine_choice_auto_by_claude_weekly_quota():
-    # Red if: not switching to codex when both Claude accounts are >=90% (still dispatching Claude at 97% / 99%); switching when one has headroom / quota unreadable
-    #           (wasting Codex); switching when codex is not ready; ops tasks switched to codex
+def test_engine_choice_auto_order_agy_codex_claude():
+    # Red if: after the Claude-first window the choice is not agy→codex→claude; before month end claude is not chosen first;
+    #           ops items switch to codex (codex has no --agent); a named engine is not honored; Claude weekly quota affects the decision again (switch only when full)
+    from gideon.agents import enginepref as EP
+    after, before = EP.claude_first_until() + 60.0, EP.claude_first_until() - 60.0
 
-    def ready():
+    def ok():
         return True, ""
-    accts = ["claude_all", "claude"]
-    c = DE.choose("auto", ops=False, usage=_usage(claude_all=97, claude=99), accounts=accts, claude_has_account=True,
-                  codex_ready=ready)
-    assert c.engine == DE.CODEX and "90" in c.why and c.facts["claude_week_pct"] == {"claude_all": 97.0, "claude": 99.0}
-    assert DE.choose("auto", ops=False, usage=_usage(claude_all=97, claude=2), accounts=accts, claude_has_account=True,
-                     codex_ready=ready).engine == DE.CLAUDE
-    assert DE.choose("auto", ops=False, usage=_usage(claude_all=97), accounts=accts, claude_has_account=True,
-                     codex_ready=ready).engine == DE.CLAUDE                        # account without data = assume headroom
-    assert DE.choose("auto", ops=False, usage={}, accounts=accts, claude_has_account=False,
-                     codex_ready=ready).engine == DE.CODEX                         # all Claude accounts cooling down
-    no = DE.choose("auto", ops=False, usage=_usage(claude_all=97, claude=99), accounts=accts, claude_has_account=True,
-                   codex_ready=lambda: (False, "codex not found"))
-    assert no.engine == DE.CLAUDE and "codex not found" in no.why
-    assert DE.choose("codex", ops=True, usage={}, accounts=accts, claude_has_account=True,
-                     codex_ready=ready).engine == DE.CLAUDE
-    assert DE.choose("codex", ops=False, usage={}, accounts=accts, claude_has_account=True,
-                     codex_ready=lambda: (False, "x")).engine == DE.CODEX              # explicit choice is honored
+
+    def no(why):
+        return lambda: (False, why)
+    full = _usage(now=after, claude_all=97, claude=99)
+    # after the window: agy main → codex → claude
+    c = DE.choose("auto", ops=False, usage=full, accounts=["claude_all", "claude"], agy_ready=ok, codex_ready=ok, now=after)
+    assert c.engine == DE.AGY and c.facts["claude_week_pct"] == {"claude_all": 97.0, "claude": 99.0}
+    low = DE.choose("auto", ops=False, usage=_usage(now=after, claude_all=2, claude=2), accounts=["claude_all", "claude"],
+                    agy_ready=ok, codex_ready=ok, now=after)
+    assert low.engine == DE.AGY                                                   # after month end Claude is not used first even with headroom
+    c = DE.choose("auto", ops=False, agy_ready=no("pool Wait"), codex_ready=ok, now=after)
+    assert c.engine == DE.CODEX and "pool Wait" in c.why
+    c = DE.choose("auto", ops=False, agy_ready=no("pool Wait"), codex_ready=no("codex not found"), now=after)
+    assert c.engine == DE.CLAUDE and "pool Wait" in c.why and "codex not found" in c.why and "last tier" in c.why
+    assert DE.choose("auto", ops=True, agy_ready=ok, codex_ready=ok, now=after).engine == DE.AGY
+    ops = DE.choose("auto", ops=True, agy_ready=no("x"), codex_ready=ok, now=after)
+    assert ops.engine == DE.CLAUDE                                                # ops never uses codex
+    assert DE.choose("codex", ops=True, agy_ready=ok, codex_ready=ok, now=after).engine == DE.AGY   # ops naming codex follows the ops order
+    # before month end: Claude first → agy → codex
+    assert DE.choose("auto", ops=False, agy_ready=ok, codex_ready=ok, now=before).engine == DE.CLAUDE
+    assert DE.choose("auto", ops=False, claude_has_account=False, agy_ready=ok, codex_ready=ok, now=before).engine == DE.AGY
+    assert DE.choose("auto", ops=False, claude_has_account=False, agy_ready=no("Wait"), codex_ready=ok, now=before).engine == DE.CODEX
+    assert DE.choose("codex", ops=False, codex_ready=no("x")).engine == DE.CODEX     # explicit choice is honored
+    assert DE.choose("agy", ops=False, agy_ready=no("x")).engine == DE.AGY
+    assert DE.choose("claude", ops=False, agy_ready=ok).engine == DE.CLAUDE
 
 
 def test_weekly_pct_reset_stale_and_env_default(monkeypatch):
@@ -669,7 +817,7 @@ p = pathlib.Path(os.getcwd()) / os.environ["FAKE_ITEM_FILE"]
 s = p.read_text()
 for old in ("open", "doing"):
     s = s.replace('status = "%s"' % old, 'status = "done"')
-s = s.replace('evidence = ""', 'evidence = "tests/test_x.py 绿;实测:假 codex 会话在 worktree 跑过;知识: 无新知识 — 测试夹具里的假会话没有可沉淀内容"')
+s = s.replace('evidence = ""', 'evidence = "tests/test_x.py green;实测:a fake codex session ran in the worktree;知识: 无新知识 — the fake session in the test fixture has nothing to record"')
 p.write_text(s)
 sd = pathlib.Path(os.environ["GIDEON_STATE_DIR"]) / "relay" / os.environ["GIDEON_DISPATCH_SESSION"]
 sd.mkdir(parents=True, exist_ok=True)
@@ -711,23 +859,25 @@ def test_dispatch_codex_engine_end_to_end(env, tmp_path, monkeypatch):
     assert choice and choice[-1]["engine"] == DE.CODEX and choice[-1]["why"] == "codex requested explicitly"
 
 
-def test_dispatch_auto_switches_to_codex_when_claude_week_full_and_logs(env, tmp_path, monkeypatch):
-    # Red if: under auto with both Claude accounts >=90% weekly it still dispatches Claude / switches without logging why; switches when there is headroom
+def test_dispatch_auto_uses_codex_when_agy_unavailable_and_logs(env, tmp_path, monkeypatch):
+    # Red if: after the Claude-first window, under auto with agy unusable (pool Wait) Claude is still dispatched / switched without logging; agy not used first when usable
+    from gideon.agents import enginepref as EP
+    after_dt = datetime.fromtimestamp(EP.claude_first_until() + 60.0, timezone.utc)
     monkeypatch.setenv("FAKE_CODEX_CALLS", str(tmp_path / "codex-calls.jsonl"))
-    it = env.bl.add("quota full, switch to codex", auto=True)
+    it = env.bl.add("agy unavailable, switch to codex", auto=True)
     monkeypatch.setenv("FAKE_ITEM_FILE", item_file(env, it))
-    full = _usage(claude_all=97, claude=99)
     monkeypatch.setattr(D.Dispatcher, "_codex_worktree_problem", lambda self, cwd: "")
     d = env.dispatcher(FakeGit(), engine=DE.AUTO, codex_bin=fake_codex(tmp_path), codex_tier=lambda: ("m", ""),
-                       codex_auth_factory=FakeAuth, claude_usage=lambda: full)
+                       codex_auth_factory=FakeAuth, clock=lambda: after_dt)
     monkeypatch.setattr(D.Dispatcher, "codex_ready", lambda self: (True, ""))
+    monkeypatch.setattr(D.Dispatcher, "agy_ready", lambda self: (False, "pool Wait: agy:google quota used up"))
     [out] = d.run(it.id)
     assert out.result == D.VERIFIED and out.engine == DE.CODEX, out
     ev = [json.loads(x) for x in (D.state_dir() / "events.jsonl").read_text().splitlines()]
     choice = [e for e in ev if e.get("event") == "engine_choice"][-1]
-    assert "90" in choice["why"] and choice["claude_week_pct"] == {"claude_all": 97.0, "claude": 99.0}
-    low = env.dispatcher(FakeGit(), engine=DE.AUTO, claude_usage=lambda: _usage(claude_all=97, claude=2))
-    assert low.pick_engine(False).engine == DE.CLAUDE
+    assert "pool Wait" in choice["why"]
+    monkeypatch.setattr(D.Dispatcher, "agy_ready", lambda self: (True, ""))
+    assert env.dispatcher(FakeGit(), engine=DE.AUTO, clock=lambda: after_dt).pick_engine(False).engine == DE.AGY
 
 
 def test_tick_and_preflight_do_not_wait_for_claude_when_auto_can_use_codex(env, monkeypatch):
@@ -751,6 +901,7 @@ def test_tick_and_preflight_do_not_wait_for_claude_when_auto_can_use_codex(env, 
     d = env.dispatcher(FakeGit(), auth=Cooling(), engine=DE.CLAUDE)
     assert "cooling" in D.tick(3, spawn, d)[1] and spawned == []
     monkeypatch.setattr(D.Dispatcher, "codex_ready", lambda self: (True, ""))
+    monkeypatch.setattr(D.Dispatcher, "agy_ready", lambda self: (False, "test: agy unavailable"))
     d = env.dispatcher(FakeGit(), auth=Cooling(), engine=DE.AUTO, sleep=lambda s: pytest.fail("should not sleep waiting for Claude"))
     assert D.tick(3, spawn, d)[0] == 0 and spawned
     assert d._preflight(None) == ""
@@ -763,7 +914,7 @@ def test_cli_dispatch_accepts_engine_flag(monkeypatch):
     spawned = []
     monkeypatch.setattr(R, "spawn_detached", lambda argv, log: spawned.append(argv) or 1)
     monkeypatch.setattr(D, "running", lambda: False)
-    monkeypatch.setenv("GIDEON_HOST_ID", "server")              # dispatch only runs on the dispatch host
+    monkeypatch.setenv("GIDEON_HOST_ID", D.dispatch_host())     # dispatch only runs on the dispatch host
     assert DCLI.main(["dispatch", "start", "bl-x", "--engine", "codex"]) == 0
     assert spawned and spawned[0][-2:] == ["--engine", "codex"]
 
@@ -839,9 +990,117 @@ def test_first_codex_run_switches_account_when_limited_before_rollout(tmp_path, 
     assert cs.thread_id == TID and not (home / "auth.json").exists()
 
 
+class ThreeAccounts(TwoAccounts):
+    """codex rate limited → codex_a (symlink fails) → codex_b (usable); pick no longer gives an account after mark_unusable."""
+
+    def __init__(self, home, broken=("codex_a",)):
+        super().__init__(home)
+        self.broken, self.unusable, self.limits = set(broken), set(), []
+
+    def pick(self):
+        self.calls.append("pick")
+        for a in ("codex", "codex_a", "codex_b"):
+            if a not in self.cool and a not in self.unusable:
+                self.account = a
+                return {"CODEX_HOME": str(self.home)}
+        self.account = ""
+        return None
+
+    def materialize(self):
+        if self.account in self.broken:
+            self.calls.append(f"materialize_fail:{self.account}")
+            raise OSError("codex session did not get the pool-delivered credentials: not delivered")
+        super().materialize()
+
+    def mark_unusable(self):
+        self.unusable.add(self.account)
+
+    def limited(self, until, reason=""):
+        self.limits.append(self.account)
+        super().limited(until, reason)
+
+    def auth_failed(self):
+        self.limits.append(f"auth:{self.account}")
+
+
+def test_first_codex_run_skips_stale_output_when_next_account_cred_fails(tmp_path, monkeypatch):
+    # Red if: after switching, materialize raises OSError and run_round does not run, run-000.json still holds the previous account's rate-limit output
+    #           → read by capture_thread / run_failure, the never-started account is reported limited and recorded in fault; the account lacking material is not avoided either
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    home = tmp_path / "home"
+    ran = []
+
+    def fake_round(argv, prompt, env, cwd, out_path, timeout, popen=None):
+        ran.append(1)
+        if len(ran) == 1:
+            out_path.write_text(json.dumps({"type": "turn.failed", "error": {"message": "You've hit your usage limit"}}) + "\n")
+            return 1
+        out_path.write_text(json.dumps({"type": "thread.started", "thread_id": TID}) + "\n")
+        _rollout(home, TID, {"type": "task_started"}, {"type": "task_complete"})
+        return 0
+    monkeypatch.setattr(CXD, "run_round", fake_round)
+    auth = ThreeAccounts(home)
+    cs = CXD.CodexSession(home=home, worktree=wt, model="m", sdir=R.session_dir("rs-cred"), auth=auth)
+    rl = R.Relay(session_id="rs-cred", cwd=wt, config_dir=tmp_path, codex=cs, auth=auth, sleep=lambda s: None)
+    rc = D.Dispatcher(root=tmp_path)._first_run_codex(rl, "do it", wt)
+    assert rc == 0 and len(ran) == 2 and auth.limits == ["codex"]          # codex_a with the failed symlink not reported limited / auth failed
+    assert auth.unusable == {"codex_a"} and auth.account == "codex_b" and not rl.fault
+    assert "materialize_fail:codex_a" in auth.calls and not (home / "auth.json").exists()
+    assert cs.thread_id == TID
+
+
+def test_first_codex_run_cred_failure_with_no_other_account_does_not_blame_account(tmp_path, monkeypatch):
+    # Red if: when none of the remaining accounts can be linked, the previous rate-limit output gets them recorded as limited / written to last; should stop (no account) without reporting to the pool
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    home = tmp_path / "home"
+    n = []
+
+    def fake_round(argv, prompt, env, cwd, out_path, timeout, popen=None):
+        n.append(1)
+        out_path.write_text(json.dumps({"type": "turn.failed", "error": {"message": "usage limit"}}) + "\n")
+        return 1
+    monkeypatch.setattr(CXD, "run_round", fake_round)
+    auth = ThreeAccounts(home, broken=("codex_a", "codex_b"))
+    cs = CXD.CodexSession(home=home, worktree=wt, model="m", sdir=R.session_dir("rs-cred"), auth=auth)
+    rl = R.Relay(session_id="rs-cred", cwd=wt, config_dir=tmp_path, codex=cs, auth=auth, sleep=lambda s: None)
+    assert D.Dispatcher(root=tmp_path)._first_run_codex(rl, "do it", wt) == -3
+    assert len(n) == 1 and auth.limits == ["codex"] and rl.fault["account"] == "codex"   # the recorded fault is the account that really hit the limit
+
+
+def test_first_codex_run_only_materialize_oserror_counts_as_cred_unavailable(tmp_path, monkeypatch):
+    # Red if: OSError wraps run_round, so other OSErrors (disk / permission) are recorded as credentials not delivered and treated as account problems
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    home = tmp_path / "home"
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(CXD, "run_round", boom)
+    auth = ThreeAccounts(home, broken=())
+    cs = CXD.CodexSession(home=home, worktree=wt, model="m", sdir=R.session_dir("rs-cred3"), auth=auth)
+    rl = R.Relay(session_id="rs-cred3", cwd=wt, config_dir=tmp_path, codex=cs, auth=auth, sleep=lambda s: None)
+    with pytest.raises(OSError, match="disk full"):
+        D.Dispatcher(root=tmp_path)._first_run_codex(rl, "do it", wt)
+    assert auth.unusable == set() and not (home / "auth.json").exists()
+
+
+def test_codex_session_auth_mark_unusable_avoids_account_until_linked(tmp_path):
+    # Red if: after materialize fails, pick returns the same account again; still avoided forever after a successful link
+    pool = FakeCodexPool(tmp_path, names=("codex_a", "codex_b"), tokens=("k", "t"))
+    a = _auth(tmp_path, pool)
+    assert a.pick() is not None and a.account == "codex_a"
+    a.mark_unusable()
+    assert a.pick() is not None and a.account == "codex_b" and pool.reports == []
+    a.materialize()
+    assert a._unusable == []
+
+
 def test_needs_claude_is_ops_aware(env, monkeypatch):
     # Red if: under auto, usable Codex skips the Claude account check and a following Claude-only ops task is still started (holding the lock while waiting / recorded as failure)
     monkeypatch.setattr(D.Dispatcher, "codex_ready", lambda self: (True, ""))
+    monkeypatch.setattr(D.Dispatcher, "agy_ready", lambda self: (False, "test: agy unavailable"))
     d = env.dispatcher(FakeGit(), engine=DE.AUTO)
     feat, ops = env.bl.add("write code", auto=True), env.bl.add("investigate", auto=True, kind="ops", expert="gideon-ha")
     assert d.needs_claude(feat) is False and d.needs_claude(ops) is True
@@ -890,8 +1149,11 @@ class SimpleCodex:
     def state(self, sf, run_out=None):
         return self.st
 
-    def resume_argv(self):
+    def resume_argv(self, prompt=""):
         return ["codex", "exec", "resume", TID, "-"]
+
+    def run_round(self, *a, **k):
+        return CXD.run_round(*a, **k)
 
     def env(self, base):
         return dict(base)
@@ -927,7 +1189,8 @@ def test_run_round_timeout_kills_grandchildren(tmp_path):
                       f"open({str(pidf)!r}, 'w').write(str(p.pid))\n"
                       "time.sleep(60)\n")
     import sys
-    rc = CXD.run_round([sys.executable, str(script)], "x", dict(os.environ), tmp_path, tmp_path / "out.json", 2)
+    # allow enough time for the child to start and write the pid (under load, python cold start + another child may take >2s: killed before the pid file is written)
+    rc = CXD.run_round([sys.executable, str(script)], "x", dict(os.environ), tmp_path, tmp_path / "out.json", 8)
     assert rc == -9
     gc = int(pidf.read_text())
     import psutil
@@ -983,20 +1246,19 @@ def test_receipts_concurrent_marks_do_not_drop_each_other(tmp_path):
 
 def test_codex_state_empty_rollout_uses_run_output_and_token_expiry(tmp_path):
     # Red if: with an empty / unrecognized rollout, even this round's explicit auth failure is dropped as EMPTY (relay just polls, holding the queue);
-    #           an account whose token has expired by thaw time still reports "an account will be available"
+    #           the session still thinks it has an account after the pool cooled down the only one
     home, run = tmp_path / "home", tmp_path / "run-000.json"
     f = home / "sessions/x.jsonl"
     f.parent.mkdir(parents=True)
     f.write_text("not json\n")
     _run(run, T, T + 1, {"type": "turn.failed", "error": {"message": "401 Unauthorized"}})
     assert CXD.session_state(f, run).state == Q.AUTH
-    creds = FakeCodexCreds(("codex",))
-    creds.rows["codex"]["access_exp"] = time.time() + 2 * 3600
-    a = CXD.CodexSessionAuth(home, creds=creds, cooldowns=Cooldowns(tmp_path / "cool.json"))
+    pool = FakeCodexPool(tmp_path, names=("codex",), tokens=("t",))
+    a = CXD.CodexSessionAuth(home, pick_fn=pool.pick, report_fn=pool.report)
     assert a.next_free_at() is not None
     a.pick()
-    a.limited(time.time() + 5 * 3600)                                   # cool down past token expiry
-    assert a.next_free_at() is None
+    a.limited(time.time() + 5 * 3600)                                   # pool cooled down the only account: none on the next ask
+    assert pool.reports[-1]["outcome"] == "limited" and a.pick() is None
 
 
 def test_relay_lost_cred_blocks_instead_of_cooling_accounts(tmp_path, monkeypatch):
@@ -1052,3 +1314,135 @@ def test_conftest_clears_outer_cli_session_vars():
     #           (codex) id, so "nearest session id" tests depend on where they run
     for k in ("CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID", "GIDEON_SESSION"):
         assert k not in os.environ, k
+
+
+# ---------------- hook-trust read-back fails in a dispatch session ----------------
+
+def test_dispatch_skips_codex_when_session_hook_trust_fails(env, tmp_path, monkeypatch):
+    # Red if: codex started although the session dir read-back is not all trusted (ungated session) / engine switched without a reason (silent downgrade) / no codex_hook_trust event
+    from gideon.dev import codexhooks as CH
+    it = env.bl.add("trust fails", auto=True)
+    env.set_plan(session=True, backlog="done", marker="done", item_file=item_file(env, it))
+    monkeypatch.setattr(D.Dispatcher, "_codex_worktree_problem", lambda self, cwd: "")
+    bad = CH.HookEntry("k", "preToolUse", "c", None, "sha256:x", "untrusted", "/elsewhere/.codex/hooks.json")
+    monkeypatch.setattr(CXD, "default_hook_query", lambda cwd, **kw: CH.QueryResult(ok=True, entries=(bad,)))
+    d = env.dispatcher(FakeGit(), engine=DE.CODEX, codex_bin=fake_codex(tmp_path), codex_auth_factory=FakeAuth)
+    [out] = d.run(it.id)
+    assert out.engine == DE.CLAUDE and env.calls(), out                   # codex not started, claude used instead
+    ev = [json.loads(x) for x in (D.state_dir() / "events.jsonl").read_text().splitlines()]
+    choice = [e for e in ev if e.get("event") == "engine_choice"][-1]
+    assert "preToolUse=untrusted" in choice["why"] and "using claude instead" in choice["why"]
+    trust = [e for e in ev if e.get("event") == "codex_hook_trust"][-1]
+    assert trust["status"] == "mixed:untrusted=1" and "untrusted" in trust["problem"]
+
+
+def test_dispatch_codex_session_home_has_trusted_hooks(env, tmp_path, monkeypatch):
+    # Red if: the really started codex session dir config.toml lacks the 4 trusted_hash (trusted at engine choice, overwritten by the template at start)
+    import tomllib
+    from tests import codexhooksim as SIM
+    monkeypatch.setenv("FAKE_CODEX_CALLS", str(tmp_path / "codex-calls.jsonl"))
+    it = env.bl.add("trust passes", auto=True)
+    monkeypatch.setenv("FAKE_ITEM_FILE", item_file(env, it))
+    monkeypatch.setattr(D.Dispatcher, "_codex_worktree_problem", lambda self, cwd: "")
+    d = env.dispatcher(FakeGit(), engine=DE.CODEX, codex_bin=fake_codex(tmp_path), codex_tier=lambda: ("m", ""),
+                       codex_auth_factory=FakeAuth)
+    [out] = d.run(it.id)
+    assert out.engine == DE.CODEX and out.result == D.VERIFIED, out
+    home = D.state_dir() / "codex-home" / SID
+    assert len(tomllib.loads((home / "config.toml").read_text())["hooks"]["state"]) == 4
+    wt = D.worktree_dir(it.id)
+    got = SIM.query(str(wt), env={"CODEX_HOME": str(home)})
+    assert {e.trust_status for e in got.entries} == {"trusted"}
+
+
+def test_relay_codex_resume_blocks_when_hook_trust_fails(tmp_path, monkeypatch):
+    # Red if: codex started without rechecking hook trust before resume (main clone hooks changed between rounds / session dir edited)
+    from gideon.dev import codexhooks as CH
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    ran = []
+    monkeypatch.setattr(CXD, "run_round", lambda *a, **k: ran.append(1) or 0)
+    cs = CXD.CodexSession(home=tmp_path / "home", worktree=wt, model="m", sdir=R.session_dir("rs-t"), thread_id=TID,
+                          hook_query=lambda cwd, **kw: CH.QueryResult(ok=False, error="timeout"))
+    rl = R.Relay(session_id="rs-t", cwd=wt, config_dir=tmp_path / "cfg", codex=cs, auth=FakeAuth(tmp_path / "home"),
+                 sleep=lambda s: None)
+    assert rl.resume("test") == -1 and ran == []
+    mk = R.marker(R.session_dir("rs-t"))
+    assert mk and mk[0] == R.BLOCKED and "hook-trust recheck" in mk[1]
+
+
+# ---------------- review round 1 ----------------
+
+def test_trust_retries_once_when_unreadable(tmp_path):
+    # Red if: one flaky hooks/list read (timeout / app-server crash) fails the check → resume goes straight to terminal BLOCKED; or retries forever
+    from gideon.dev import codexhooks as CH
+    from tests import codexhooksim as SIM
+    calls = []
+
+    def flaky(cwd, **kw):
+        calls.append(kw.get("timeout"))
+        return CH.QueryResult(ok=False, error="timeout") if len(calls) == 1 else SIM.query(cwd, **kw)
+    cs = _hook_session(tmp_path, flaky)
+    cs.hook_timeout = 7
+    assert cs.prepare() == "" and len(calls) == 3 and set(calls) == {7}
+    calls.clear()
+    dead = _hook_session(tmp_path, lambda cwd, **kw: calls.append(1) or CH.QueryResult(ok=False, error="timeout"))
+    assert "cannot read" in dead.prepare() and len(calls) == 2
+
+
+def test_switchable_next_skips_codex_when_hook_trust_fails(env, monkeypatch):
+    # Red if: the leg-switch check looks only at the worktree, not session-dir hook trust — switching to codex on quota is then refused, and the whole item is BLOCKED when Claude is retired
+    from gideon.agents import enginepref as EP
+    from gideon.agents import poolclient as PC
+    from gideon.dev import codexhooks as CH
+    after = EP.claude_first_until() + 60.0
+    d = env.dispatcher(FakeGit(), engine=DE.AUTO, codex_bin="/bin/sh",
+                       clock=lambda: datetime.fromtimestamp(after, timezone.utc))
+    monkeypatch.setattr(D.Dispatcher, "_codex_worktree_problem", lambda self, cwd: "")
+    monkeypatch.setattr(PC, "usable_names", lambda family, **kw: frozenset() if family == "claude" else None)   # pool says Claude has no account
+    order = DE.order_for(ops=False, now=after)
+    assert order.index(DE.AGY) < order.index(DE.CODEX)
+    assert d._has_switchable_next(DE.AGY, env.root, frozenset())
+    monkeypatch.setattr(CXD, "default_hook_query", lambda cwd, **kw: CH.QueryResult(ok=False, error="timeout"))
+    assert not d._has_switchable_next(DE.AGY, env.root, frozenset())
+    seen = []
+    monkeypatch.setattr(CXD, "probe_trust", lambda *a, **kw: seen.append(kw.get("timeout")) or ("trusted", ""))
+    assert d._has_switchable_next(DE.AGY, env.root, frozenset()) and seen == [10]    # probed at every session start: short timeout
+
+
+def test_first_codex_run_rechecks_hook_trust_before_launch(tmp_path, monkeypatch):
+    # Red if: codex started without rechecking trust after a long first-round wait for an account (hook hash changed meanwhile) / started despite a failed check / recorded as account fault (trips the breaker)
+    from gideon.dev import codexhooks as CH
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    ran = []
+    monkeypatch.setattr(CXD, "run_round", lambda *a, **k: ran.append(1) or 0)
+    home = tmp_path / "home"
+    auth = TwoAccounts(home)
+    cs = CXD.CodexSession(home=home, worktree=wt, model="m", sdir=R.session_dir("rs-h"), auth=auth,
+                          hook_query=lambda cwd, **kw: CH.QueryResult(ok=True))
+    rl = R.Relay(session_id="rs-h", cwd=wt, config_dir=tmp_path, codex=cs, auth=auth, sleep=lambda s: None)
+    assert D.Dispatcher(root=tmp_path)._first_run_codex(rl, "do it", wt) == D.HOOKS_RC and ran == []
+    assert rl.fault is None and "loaded no hooks" in rl.hooks_problem       # leg-switch reason states the real cause, ⛔ not "no usable slot"
+    rl.leg_switch_s = 60
+    assert D.Dispatcher(root=tmp_path)._first_run_codex(rl, "do it", wt) == D.LEG_RC and ran == []
+    rl.leg_switch_s = 0
+
+    def broken():
+        raise PermissionError("read-only")
+    monkeypatch.setattr(cs, "trust_hooks", broken)                       # writing the session dir fails: ⛔ must not escape _drive
+    assert D.Dispatcher(root=tmp_path)._first_run_codex(rl, "do it", wt) == D.HOOKS_RC and ran == []
+    assert "writing the Codex session dir failed" in rl.hooks_problem
+
+
+def test_probe_trust_sweeps_stale_probe_dirs(tmp_path):
+    # Red if: probe-* left by a probe killed by ssh timeout is never removed / removal hits other directories or a fresh probe
+    base = tmp_path / "probe"
+    stale, fresh, other = base / "probe-old", base / "probe-new", base / "keep"
+    for d in (stale, fresh, other):
+        d.mkdir(parents=True)
+    old = time.time() - CXD.PROBE_STALE_S - 10
+    for d in (stale, other):
+        os.utime(d, (old, old))
+    CXD.probe_trust(tmp_path, "codex", base)
+    assert not stale.exists() and fresh.is_dir() and other.is_dir()

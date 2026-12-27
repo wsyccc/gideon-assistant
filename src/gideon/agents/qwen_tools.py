@@ -17,7 +17,13 @@ from .creds import scrub
 MAX_STEPS = 16            # default request cap (incl. Pi auto-retries)
 TOOL_OUT = 8000           # cap (chars) on one tool result fed back to the model
 TOTAL_OUT = 48000         # cap on all tool results in this run
-SEARCH_MAX_TOKENS = 2048
+SEARCH_MAX_TOKENS = 2048        # answer cap; with thinking add llm.THINK_TOKENS[level] (thinking tokens count against max_tokens)
+
+
+def _search_max_tokens(llm, prompt: str, think: str) -> int:
+    """max_tokens for the search tier = answer cap + thinking budget (thinking tokens count against max_tokens), shrunk to what is left of the window, never below the answer cap (`LocalLLM.max_tokens_for`)."""
+    fn = getattr(llm, "max_tokens_for", None)
+    return fn([{"role": "user", "content": prompt}], None, think, base=SEARCH_MAX_TOKENS) if fn else SEARCH_MAX_TOKENS
 
 
 def _status(failure: str) -> str:
@@ -40,12 +46,22 @@ def run_tools(llm, task: AgentTask, cwd: Path, name: str = "qwen") -> Attempt | 
         cat = ""
     prompt = (cat + "\n\n" + task.prompt) if cat else task.prompt
     client = llm.client
+    from .runner import THINK_EFFORT
+    want = task.think or THINK_EFFORT        # same as tool-less tier: the call site's think wins (was hard-coded medium, swallowing task.think)
+    if task.tools != "search":
+        from local_llm.agent.pi import loop as PL
+        if task.tools not in PL.TIERS:
+            return Attempt(name, "failed", f"unknown tool tier {task.tools!r}")
+    try:        # thinking is never turned off: the library default thinking=None would, so always pass a level; a server accepting no level ≥ medium = this tier fails (no raise)
+        think = llm.thinking_for(want) if hasattr(llm, "thinking_for") else want
+    except (ValueError, RuntimeError) as e:        # ValueError = unknown level; RuntimeError = LLMUnavailable (server accepts no level ≥ medium)
+        return Attempt(name, "failed", f"thinking level negotiation failed: {type(e).__name__}: {scrub(str(e))}"[:300])
     if task.tools == "search":
         from local_llm.agent import websearch as WS
         from ..connectors.web import SEARCH_BUDGET_S
         try:
-            ans = WS.run(client, [{"role": "user", "content": prompt}], purpose="gideon.agent-search",
-                         max_tokens=SEARCH_MAX_TOKENS, budget_s=kw["budget_s"], priority=task.priority,
+            ans = WS.run(client, [{"role": "user", "content": prompt}], purpose="gideon.agent-search", thinking=think,
+                         max_tokens=_search_max_tokens(llm, prompt, think), budget_s=kw["budget_s"], priority=task.priority,
                          max_steps=max(2, task.max_steps or MAX_STEPS), search_budget_s=SEARCH_BUDGET_S)
         except Exception as e:  # noqa: BLE001
             return Attempt(name, "failed", f"{type(e).__name__}: {scrub(str(e))}"[:300])
@@ -55,9 +71,6 @@ def run_tools(llm, task: AgentTask, cwd: Path, name: str = "qwen") -> Attempt | 
     from local_llm.agent.pi import loop as PL
     if task.tools not in PL.TIERS:
         return Attempt(name, "failed", f"unknown tool tier {task.tools!r}")
-    from .runner import THINK_EFFORT
-    want = task.think or THINK_EFFORT        # same as tool-less tier: the call site's think wins (was hard-coded medium, swallowing task.think)
-    think = llm.thinking_for(want) if hasattr(llm, "thinking_for") else want
     with tempfile.TemporaryDirectory(prefix="pi-run-") as wd:
         try:
             out = PL.run(client, prompt=prompt, tools=PL.TIERS[task.tools], cwd=str(cwd),

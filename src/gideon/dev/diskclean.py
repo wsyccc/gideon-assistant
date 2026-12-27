@@ -4,7 +4,8 @@
 Three kinds; only Gideon's own stuff is deleted:
 1. **Dispatch worktrees** (`<state dir>/worktrees/bl-*`): backlog item done / dropped for `grace_days`, a registered git worktree,
    `git status --porcelain --ignored=matching` shows only rebuildable caches (`REGENERABLE`), and `HEAD` has no commits missing from every remote branch → `git worktree remove` (⛔ never --force) + delete the
-   `dispatch/<id>` branch already merged into origin/main + `git worktree prune`. open / doing / blocked, or unreadable backlog → untouched.
+   `dispatch/<id>` branch already merged into origin/main + `git worktree prune`. open / doing / blocked, or unreadable backlog → untouched (blocked ones are reported as "blocked: <blocker>").
+   Unpushed commits of a dropped item count as abandoned: record their ids in a backlog note and read it back before deleting; can't record → keep; an unmerged branch isn't deleted.
 2. **Allow-listed sweeps** (`config/diskclean.toml [[sweep]]`): only **first-level** entries of the listed dirs, whose name matches `match` and whose newest mtime in the whole tree
    is older than `days`; the dir must be under `ALLOWED_ROOTS` and ⛔ never inside `FORBIDDEN_DIRS`; entries with `PROTECTED_NAMES` in them or their subtree
    (credentials / databases) → not deleted. Symlinks are neither followed nor deleted.
@@ -53,6 +54,7 @@ RSYNC_SSH = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR"
 
 Git = Callable[..., tuple[int, str]]                 # git(cwd, *args) -> (rc, combined output)
 RemoteSizes = Callable[[str], dict[str, int]]        # service id -> {file name: bytes}; raises RuntimeError if listing fails
+NoteItem = Callable[[str, str], str]                 # (backlog id, note) -> problem (empty = recorded in the backlog DB and read back)
 
 
 # ---------------------------------------------------------------- Config
@@ -364,8 +366,8 @@ def _age_days(iso: str, now: float) -> float | None:
         return None
 
 
-def _clean_and_pushed(git: Git, d: Path, refs: tuple[str, ...]) -> str:
-    """Worktree clean and every HEAD commit reachable from refs (--remotes / --branches) → empty string; otherwise the reason to keep it."""
+def _dirty(git: Git, d: Path) -> str:
+    """Uncommitted changes / ignored non-cache files in the worktree → reason; clean → empty string."""
     rc, out = git(d, "status", "--porcelain", "--ignored=matching")
     if rc != 0:
         return f"git status failed: {out[:80]}"
@@ -375,11 +377,52 @@ def _clean_and_pushed(git: Git, d: Path, refs: tuple[str, ...]) -> str:
     odd = [ln[3:] for ln in lines if not _regenerable(ln[3:])]
     if odd:                                     # git worktree remove deletes ignored files too: only rebuildable caches pass
         return f"has ignored non-cache files {odd[:3]}"
-    rc, out = git(d, "rev-list", "--count", "HEAD", "--not", *refs)
-    n = out.strip()
-    if rc != 0 or not n.isdigit():
-        return f"can't tell whether there are unpushed commits: {out[:80]}"
-    return f"has {n} unpushed commits" if int(n) else ""
+    return ""
+
+
+def _unpushed(git: Git, d: Path, refs: tuple[str, ...]) -> tuple[list[str] | None, str]:
+    """(commit ids on HEAD not reachable from refs, newest first; None and reason if it can't be judged)."""
+    rc, out = git(d, "rev-list", "HEAD", "--not", *refs)
+    shas = out.split()
+    if rc != 0 or any(len(x) != 40 or any(ch not in "0123456789abcdef" for ch in x) for x in shas):
+        return None, f"can't tell whether there are unpushed commits: {out[:80]}"
+    return shas, ""
+
+
+def _clean_and_pushed(git: Git, d: Path, refs: tuple[str, ...], abandon: list[str] | None = None) -> str:
+    """Worktree clean and every HEAD commit reachable from refs (--remotes / --branches) → empty string; otherwise the reason to keep it.
+    abandon = a dropped item's unpushed commits treated as abandoned: the unpushed ones must be exactly these (more appeared after listing → keep)."""
+    if why := _dirty(git, d):
+        return why
+    shas, why = _unpushed(git, d, refs)
+    if shas is None:
+        return why
+    if abandon is not None:
+        if shas != abandon:
+            return f"unpushed commits changed since listing (now {len(shas)})"
+        loose, why = _unpushed(git, d, (*refs, "--branches"))
+        if loose is None:
+            return why
+        # abandoned commits must still hang on a local branch: removing the worktree drops HEAD's reflog too and detached commits get gc'd ("recoverable" would be false)
+        return f"{len(loose)} abandoned commits are on no local branch (unrecoverable if deleted, check by hand)" if loose else ""
+    return f"has {len(shas)} unpushed commits" if shas else ""
+
+
+def abandon_note(item_id: str, shas: list[str]) -> str:
+    """Backlog note recorded before deleting a dropped item's worktree (full ids, so they can still be found in the branch / reflog)."""
+    return (f"[abandoned commits] disk clean is deleting this dropped item's worktree; recorded first: {len(shas)} commits not on origin/main: "
+            f"{' '.join(shas)} (local branch dispatch/{item_id} isn't merged into main and is kept)")
+
+
+def kept_why(it) -> str:
+    """Why a not done / dropped worktree is kept: blocked gives "blocked: <blocker>" (first sentence of the last block reason),
+    others "in progress" — the report's blocked list holds only really blocked ones."""
+    status = getattr(it, "status", "") or "?"
+    if status != "blocked":
+        return f"in progress ({status})"
+    from .unblock import last_block, point_of
+    lb = last_block(it) if getattr(it, "log", None) else None
+    return "blocked: " + (point_of(lb[2]) if lb else "reason not recorded")
 
 
 #: Things in a worktree ignored by .gitignore but rebuildable / with their source of truth elsewhere (git worktree remove deletes them too)
@@ -392,6 +435,15 @@ def _regenerable(rel: str) -> bool:
     if rel.endswith(".pyc") or rel.endswith(".egg-info/"):
         return True
     return any(rel == r or rel.endswith("/" + r) for r in REGENERABLE[:3]) or rel in REGENERABLE[3:]
+
+
+def final_at(it) -> str:
+    """Time of the item's last done / drop (from the log); else updated. ⛔ Using updated directly: the abandon note recorded before deletion refreshes it,
+    and a failed delete would wait another grace period."""
+    for e in reversed(getattr(it, "log", None) or []):
+        if str(e.get("text", "")).startswith(("done", "drop")):
+            return str(e.get("at", ""))
+    return getattr(it, "updated", "")
 
 
 def _only_rules_gate(d: Path) -> bool:
@@ -442,9 +494,9 @@ def plan_worktrees(conf: Conf, rep: Report, base: Path, repo: Path, git: Git, re
             continue
         status = getattr(it, "status", "")
         if status not in FINAL:
-            keep(f"backlog item {status or '?'}")
+            keep(kept_why(it))
             continue
-        age = _age_days(getattr(it, "updated", ""), now)
+        age = _age_days(final_at(it), now)
         if age is None or age < conf.grace_days:
             keep(f"backlog item {status} for less than {conf.grace_days} days")
             continue
@@ -455,12 +507,15 @@ def plan_worktrees(conf: Conf, rep: Report, base: Path, repo: Path, git: Git, re
             else:
                 keep("not a registered git worktree (needs a human)")
             continue
-        why = _clean_and_pushed(git, d, ("--remotes",))
+        abandon: list[str] | None = None
+        if status == "dropped":                # dropped item: unpushed commits weren't meant to be pushed, delete as abandoned (noted in the backlog first)
+            abandon, _ = _unpushed(git, d, ("--remotes",))
+        why = _clean_and_pushed(git, d, ("--remotes",), abandon or None)
         if why:
             keep(why)
             continue
         rep.candidates.append({"kind": "worktree", "id": d.name, "path": str(d), "age_days": round(age, 1),
-                               "bytes": _du(d)})
+                               "bytes": _du(d), **({"abandon": abandon} if abandon else {})})
 
 
 def _du(p: Path) -> int:
@@ -584,7 +639,7 @@ def run_once(*, conf: Conf | None = None, home: Path | None = None, repo: Path |
              get_item: Callable[[str], object] | None = None, logs: dict[str, Path] | None = None,
              offsets: dict | None = None, stage: Path | None = None, remote: RemoteSizes | None = None,
              opened: Callable[[], OpenFiles | None] = open_files, now: float | None = None, execute: bool = False,
-             record: bool = True) -> Report:
+             record: bool = True, note_item: NoteItem | None = None) -> Report:
     """One round: build the list → log it → (really delete) item by item → read back. Every dependency is injectable; defaults use production locations."""
     conf = conf or load_conf()
     home = home or Path.home()
@@ -596,12 +651,15 @@ def run_once(*, conf: Conf | None = None, home: Path | None = None, repo: Path |
     if execute and not conf.armed:
         rep.note = "real deletion not authorized (config/diskclean.toml armed = false): dry run only this round"
     if worktree_base is None:
-        from .dispatch import worktree_dir
-        worktree_base = worktree_dir("x").parent
+        from .dispatch import worktree_bases
+        bases = worktree_bases()          # old location + the ones on the external drive (machines with a registered location)
+    else:
+        bases = [worktree_base]
     if get_item is None:
         from .backlog import Backlog
         bl = Backlog(repo)
         get_item = bl.get
+        note_item = note_item or backlog_noter(bl)
     prunable: list[str] = []
     try:
         reg, prunable = registered_worktrees(git, repo)
@@ -609,7 +667,13 @@ def run_once(*, conf: Conf | None = None, home: Path | None = None, repo: Path |
         rep.errors.append(f"worktree: {e}")
         reg = None
     if reg is not None:
-        plan_worktrees(conf, rep, worktree_base, repo, git, reg, get_item, now)
+        from . import scratch as SC
+        legacy = bases[0]
+        for base in bases:
+            if base != legacy and SC.listdir_guard(base) is None:    # external drive unreadable (hung): skip this dir, ⛔ letting cleanup get stuck in it
+                rep.errors.append(f"worktree: {base} on the external drive is unreadable (hung / not mounted), skipped this round")
+                continue
+            plan_worktrees(conf, rep, base, repo, git, reg, get_item, now)
     plan_sweeps(conf, rep, home, now, git if reg is not None else None, reg or set())
     if logs is None:
         from . import logship as L
@@ -627,11 +691,27 @@ def run_once(*, conf: Conf | None = None, home: Path | None = None, repo: Path |
         (d / "last-plan.json").write_text(json.dumps(rep.__dict__, ensure_ascii=False, indent=1), encoding="utf-8")
         _log_line("plan", rep, {"candidates": rep.candidates, "kept": len(rep.kept), "errors": rep.errors})
     if real:
-        _execute(rep, repo, git, opened, had_prunable=bool(prunable), get_item=get_item)
+        _execute(rep, repo, git, opened, had_prunable=bool(prunable), get_item=get_item, note_item=note_item)
     if record:
         _log_line("result", rep, {"deleted": rep.deleted, "freed": rep.freed(), "errors": rep.errors,
                                   "note": rep.note})
     return rep
+
+
+def backlog_noter(bl) -> NoteItem:
+    """Record a note on the backlog item and read it back from the source of truth (in outbox but not DB = not recorded). Identical note already there → not recorded again."""
+    def note(item_id: str, text: str) -> str:
+        def landed(rb) -> bool:
+            return rb is not None and any(str(e.get("text", "")) == "note:" + text for e in rb.log)
+        try:
+            if landed(bl.read_back(item_id)):
+                return ""
+            bl.transition(item_id, "note", text)
+            rb = bl.read_back(item_id)
+        except Exception as e:                 # broad on purpose — can't record = don't delete, reason goes to errors
+            return str(e)[:160]
+        return "" if landed(rb) else "backlog DB didn't read back this note"
+    return note
 
 
 def recheck(c: dict, git: Git, opened: Callable[[], OpenFiles | None],
@@ -643,10 +723,10 @@ def recheck(c: dict, git: Git, opened: Callable[[], OpenFiles | None],
             st = getattr(get_item(p.name), "status", "") if get_item else ""
         except Exception as e:                 # backlog unreadable (DB down / no such item) = unjudgeable
             return f"backlog item unreadable: {str(e)[:80]}"
-        if st not in FINAL:
+        if st not in FINAL or (c.get("abandon") and st != "dropped"):
             return f"backlog item became {st or '?'}"
     if c["kind"] == "worktree":
-        return _clean_and_pushed(git, p, tuple(c.get("refs", ("--remotes",))))
+        return _clean_and_pushed(git, p, tuple(c.get("refs", ("--remotes",))), c.get("abandon"))
     if c["kind"] == "log":
         try:
             st = p.lstat()
@@ -675,7 +755,8 @@ def recheck(c: dict, git: Git, opened: Callable[[], OpenFiles | None],
 
 
 def _execute(rep: Report, repo: Path, git: Git, opened: Callable[[], OpenFiles | None] = open_files,
-             had_prunable: bool = False, get_item: Callable[[str], object] | None = None) -> None:
+             had_prunable: bool = False, get_item: Callable[[str], object] | None = None,
+             note_item: NoteItem | None = None) -> None:
     touched_git = had_prunable                 # prune prunable entries that were already in the registry (dirs deleted long ago) too
     failed: set[str] = set()
 
@@ -691,6 +772,11 @@ def _execute(rep: Report, repo: Path, git: Git, opened: Callable[[], OpenFiles |
             rep.kept.append({"kind": c["kind"], "path": c["path"], "why": "pre-delete recheck: " + why})
             continue
         if c["kind"] == "worktree":
+            if c.get("abandon"):               # record the abandoned commit ids in the backlog and read back first; can't record → don't delete (nobody would know what was lost)
+                prob = note_item(c["id"], abandon_note(c["id"], c["abandon"])) if note_item else "no way to record a backlog note"
+                if prob:
+                    fail(c, f"abandoned commits not recorded in the backlog, not deleted: {prob[:120]}")
+                    continue
             touched_git = True
             prob = remove_worktree(git, repo, p)
             if prob:
@@ -710,7 +796,11 @@ def _execute(rep: Report, repo: Path, git: Git, opened: Callable[[], OpenFiles |
             remove_path(p)
         except OSError as e:
             fail(c, f"error deleting {p}: {e}")
-    if touched_git:
+    from . import scratch as SC
+    pruned = SC.safe_to_prune()
+    if touched_git and not pruned:
+        rep.errors.append("external drive not mounted: skipping git worktree prune (registrations of worktrees on it would be removed as stale, orphaning them when it returns)")
+    elif touched_git:
         rc, out = git(repo, "worktree", "prune")
         if rc != 0:
             rep.errors.append(f"git worktree prune failed: {out[:160]}")
@@ -718,7 +808,7 @@ def _execute(rep: Report, repo: Path, git: Git, opened: Callable[[], OpenFiles |
     reg: set[str] = set()
     try:
         reg, prunable = registered_worktrees(git, repo)
-        if prunable:
+        if prunable and pruned:
             rep.errors.append(f"git worktree list still has prunable entries: {prunable[:3]}")
     except RuntimeError as e:
         if touched_git:
@@ -742,8 +832,20 @@ def summarize(rep: Report) -> str:
     for k, cs in by.items():
         lines.append(f"  {k}: {len(cs)} items {sum(c['bytes'] for c in cs) / 1e6:.1f} MB")
     wk = [k for k in rep.kept if k["kind"] == "worktree"]
-    if wk:
-        lines.append(f"  {len(wk)} worktrees kept: " + "; ".join(f"{Path(k['path']).name} {k['why']}" for k in wk[:12]))
+    stuck = [k for k in wk if k["why"].startswith("blocked: ")]
+    if stuck:                                  # only really blocked items, each with its blocker
+        lines.append(f"  {len(stuck)} blocked: " + "; ".join(f"{Path(k['path']).name} {k['why'][9:]}" for k in stuck[:12]))
+    busy = [k for k in wk if k["why"].startswith("in progress")]
+    other = [k for k in wk if k not in stuck and k not in busy]
+    if busy:
+        lines.append(f"  {len(busy)} worktrees in progress (untouched)")
+    if other:
+        lines.append(f"  {len(other)} worktrees kept: " + "; ".join(f"{Path(k['path']).name} {k['why']}" for k in other[:12]))
+    ab = [c for c in rep.candidates if c.get("abandon")]
+    if ab:
+        lines.append("  dropped items deleted as abandoned: " + "; ".join(
+            f"{c['id']} {len(c['abandon'])} commits not on main" + (" recorded in the backlog note" if c["path"] in rep.deleted else " (recorded in the backlog note before deletion)")
+            for c in ab))
     lines += [f"  error: {e}" for e in rep.errors]
     if rep.note:
         lines.append("  " + rep.note)

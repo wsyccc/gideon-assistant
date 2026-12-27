@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Tier 2: Codex (`codex exec`), fully on the pool's `model_accounts.codexpool.pick` / `report`.
+"""Tier 2: Codex (`codex exec`); picking accounts / reporting outcomes all go through the pool interface `pick_family` / `report_outcome` (`poolcodex`).
 
-- Account switching / zero-token quota reads / real server-side reset cooldowns / paid slots (`CODEX_API_KEY` + dedicated CODEX_HOME) all belong to `codexpool`;
-  no more `DEFAULT_ACCOUNTS` and no more fixed 1-hour cooldowns from `agents/cooldown.py`.
-- Subscription slots still build a throwaway 0700 CODEX_HOME per call + managed `auth.json` (refresh token always empty) + a dead refresh URL + Gideon's read-only sandbox `config.toml`;
-  paid slots use `CODEX_API_KEY` from `Choice.full_env()` + the dedicated `Choice.home`.
-- Every cloud reasoning tier is permanently capped at `high` (no xhigh / max); codex max `gpt-6.2-sol high` (chores `gpt-6-luna`); `astra` is never used.
+- Which account, switching, cooldowns, paid slots (API key) are all decided by the pool; Gideon only starts the process, judges output and reports back.
+  No `DEFAULT_ACCOUNTS`, no fetching tokens from the NAS DB, no generating / caching auth.json: credential files are pushed to this machine by the pool
+  (friday fleet-push); each call builds a throwaway 0700 CODEX_HOME and only symlinks the pool-delivered `auth.json` into it (`poolcodex.link_auth`)
+  + a dead refresh URL + Gideon's read-only sandbox `config.toml`; paid slots use the env given by the pool (`CODEX_API_KEY`).
+- Every cloud reasoning tier is permanently capped at `high` (no xhigh / max), `astra` is never used; which model to use comes only from the tier table (`modeltiers`).
 """
 from __future__ import annotations
 
@@ -19,15 +19,21 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import codexbin as CB
+from . import codexfault as CF
 from . import modeltiers as MT
-from . import poolhost as PH
+from . import poolclient as PC
+from . import poolcodex as PX
 from .base import AgentTask, Attempt, Run, agents_dir, clean_env, default_run, which, write_private
-from .creds import Creds, fingerprint
+from .creds import purge_legacy_copies
 
-#: If codex ever tries to refresh, the request goes here (local discard port, nobody listening)
-DEAD_REFRESH_URL = "http://127.0.0.1:9/gideon-never-refresh"
-#: Minimum remaining lifetime of an access_token before use (plus the task timeout)
-MIN_LEFT_S = 30 * 60
+#: If codex ever tries to refresh, the request goes here (local discard port, nobody listening; the pool-delivered auth.json has no refresh token)
+DEAD_REFRESH_URL = PX.DEAD_REFRESH_URL
+#: Internal state of `_once`: the pool-delivered credential file hasn't arrived here / can't be symlinked (a local delivery problem: don't report
+#: to the pool, don't treat the account as broken), try the next account
+NO_CRED = "no_cred"
+#: Max account picks per run (rate limit / auth failure / missing local credential = avoid it and pick again; usually three per vendor, with margin)
+MAX_PICKS = 8
 READ_PROFILE = "gideon_read"
 #: Extensions disabled for read-only / tool-less tasks (codex ignores unknown names, no error)
 OFF_FEATURES = ("apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "computer_use",
@@ -35,6 +41,12 @@ OFF_FEATURES = ("apps", "browser_use", "browser_use_external", "browser_use_full
                 "multi_agent", "multi_agent_v2", "hooks", "skill_mcp_dependency_install", "tool_suggest",
                 "skill_search", "memories", "realtime_conversation", "worktrees")
 NO_SHELL = ("shell_tool", "unified_exec")
+#: Internal state of `_once`: the local codex binary crashed (SIGILL), not the account's fault (`codexbin`)
+BROKEN = CB.BROKEN
+#: Internal state of `_once`: the local sandbox / execution environment won't start (`codexfault`), not the account's fault either
+LOCAL_FAULT = "local_fault"
+#: Tool tiers that can be rerun as is after self-healing a crash (no side effects)
+RETRY_SAFE_TOOLS = ("none", "read", "search")
 #: Owner PID recorded in each throwaway CODEX_HOME; if the owner is kill -9 / SIGTERMed the finally block never runs, so the next call cleans up from this
 OWNER_FILE = "gideon-owner.pid"
 #: How long a leftover dir without an owner record lives before it counts as dead
@@ -102,6 +114,18 @@ def install_dir(exe: str) -> str:
     return str(d)
 
 
+def launch_path(exe: str, task: AgentTask) -> str:
+    """Path used to start codex. Read-only tiers use the **real path**: codex's fs sandbox helper re-executes "its own path" under `sandbox-exec`; via symlinks
+    (`~/.local/bin/codex` → `current` → `releases/…`) the seatbelt read allowlist (`:minimal` + install dir + cwd) lacks the symlink's dir,
+    execvp is denied and codex never starts; the real binary is inside the allowed install dir. Don't work around it by widening read access."""
+    if exe and task.read_only:
+        try:
+            return str(Path(exe).resolve())
+        except OSError:
+            return exe
+    return exe
+
+
 def config_toml(task: AgentTask, cwd: Path, codex_dir: str) -> str:
     cwd_s = str(Path(cwd).resolve())
     web = "live" if task.web and task.tools == "none" else "disabled"
@@ -134,15 +158,6 @@ def config_toml(task: AgentTask, cwd: Path, codex_dir: str) -> str:
                     lines.append(f'{_q(str(p.resolve()))} = "deny"')
         lines += ["", f"[permissions.{READ_PROFILE}.network]", "enabled = false"]
     return "\n".join(lines) + "\n"
-
-
-def managed_auth(row: dict, now: float) -> dict:
-    """Managed auth.json: refresh token always empty; last_refresh is a fixed instant."""
-    last = row.get("last_refresh") or datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    return {"auth_mode": "chatgptAuthTokens", "OPENAI_API_KEY": None,
-            "tokens": {"id_token": row.get("id_token", ""), "access_token": row["access_token"],
-                       "refresh_token": "", "account_id": row["account_id"]},
-            "last_refresh": last}
 
 
 def parse_jsonl(stdout: str) -> tuple[list[str], str, bool]:
@@ -189,17 +204,13 @@ def parse_usage(stdout: str) -> dict[str, int] | None:
 
 
 def classify(text: str, *, account: str = "codex:codex") -> str:
-    """Classify codex failure text (reuses the pool's `model_accounts.codexpool.classify`) -> rate_limited / auth / failed."""
-    PH.ensure_installed()
-    from model_accounts import codexpool as CXP
-    kind = CXP.classify(account, text or "")
-    if kind == "limited":
-        return "rate_limited"
-    if kind == "auth_failed":
-        return "auth"
-    # Account-level failures the pool vocabulary misses (revoked / org restriction codex_byok_restricted / out of credit): single vocabulary source `acctfault`
-    from .acctfault import AUTH, LIMITED, account_fault
-    return {LIMITED: "rate_limited", AUTH: "auth"}.get(account_fault(text), "failed")
+    """Classify codex failure text -> rate_limited / auth / failed / unknown. Judged entirely by the pool's full-text classifier (`classify_text` family=codex,
+    `poolclient.judge_text`), no local word list; org restriction / revoked / out of credit count as auth (needs a human), pool unreachable → unknown
+    (the runner escalates, no falling back to local rules). `account` is kept only for old callers and not used."""
+    v = PC.judge_text(text, "codex", "full", org_as="auth")
+    if v.unknown:
+        return PC.UNKNOWN
+    return {"limited": "rate_limited", "auth": "auth"}.get(v.fault, "failed")
 
 
 def _fmt(ts: float | None) -> str:
@@ -208,79 +219,51 @@ def _fmt(ts: float | None) -> str:
     return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
-class _PoolAccount:
-    """Account duck-type for `model_accounts.codexpool.pick` (name / home / logged_in); availability judged from Gideon-managed credentials."""
-    __slots__ = ("name", "home", "logged_in")
-
-    def __init__(self, name: str, home: str, logged_in: bool):
-        self.name = name
-        self.home = home
-        self.logged_in = logged_in
 
 
-def _pool_accounts_from_rows(rows: dict, now: float, need_s: float):
-    """Turn Gideon creds codex rows into the pool account list (drops near-expiry access_tokens; retired accounts are never handed out, see `retire.py`)."""
-    from .retire import keep
-    rows = keep("codex", rows, now)
-    PH.ensure_installed()
-    from model_accounts import codexauto as CA
-    names_env = os.environ.get("GIDEON_CODEX_ACCOUNTS", "")
-    preferred = [n.strip() for n in names_env.split(",") if n.strip()]
-    if not preferred:
-        preferred = [a.name for a in CA.parse_accounts()]
-    order = [n for n in preferred if n in rows] + [n for n in sorted(rows) if n not in preferred]
-    out = []
-    for name in order:
-        row = rows[name]
-        exp = float(row.get("access_exp") or 0)
-        usable = bool(row.get("access_token")) and (exp - now >= need_s)
-        out.append(_PoolAccount(name=name, home=str(agents_dir() / "codex-slot" / name), logged_in=usable))
+def list_models(run: Run = default_run, exe: str = "") -> list[dict]:
+    """Model catalog reported by the codex CLI (`codex debug models`) → `[{id, label, efforts, vision, context}]`; only what the CLI lists for users."""
+    exe = exe or which("codex", "GIDEON_CODEX_BIN")
+    if not exe:
+        raise ValueError("Codex 模型清单取不到:本机没有 codex")   # Chinese by design: shown in the model panel
+    try:
+        p = run([exe, "debug", "models"], capture_output=True, text=True, timeout=60, env=clean_env())
+        rows = json.loads(p.stdout)["models"] if p.returncode == 0 else []
+        out = [{"id": str(m["slug"]), "label": str(m.get("display_name") or m["slug"]),
+                "efforts": [str(e.get("effort")) for e in m.get("supported_reasoning_levels") or []
+                            if e.get("effort") in MT.EFFORTS["codex"]],
+                "vision": "image" in m["input_modalities"] if m.get("input_modalities") else None,
+                "context": m.get("context_window")}
+               for m in rows if m.get("visibility") == "list"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise ValueError(f"Codex 模型清单取不到({type(e).__name__})") from None
+    if not out:
+        raise ValueError("Codex 模型清单取不到:CLI 没给出任何模型")
     return out
 
 
 class CodexBackend:
     name = "codex"
 
-    def __init__(self, run: Run = default_run, creds: Creds | None = None, cooldowns=None,
-                 now=time.time, *, allow_paid: bool = True, snapshot_fn=None, health_path: Path | None = None):
+    def __init__(self, run: Run = default_run, now=time.time, *, allow_paid: bool = True, heal_fn=None,
+                 pick_fn=None, report_fn=None, fault_fn=None, ok_fn=None):
         self.run_ = run
-        self._custom_creds = creds is not None
-        self.creds = creds or Creds(run=run, now=now)
+        #: self-heal on SIGILL (roll back to a version that runs; tests inject a fake)→ `codexbin.HealResult` or None
+        self.heal_fn = heal_fn or (lambda: CB.heal_quietly())
         self.now = now
         self.allow_paid = allow_paid
-        self.snapshot_fn = snapshot_fn
-        self.health_path = health_path
+        #: pick / report: the pool interface by default (`poolcodex`); tests inject fakes
+        self.pick_fn = pick_fn or PX.pick
+        self.report_fn = report_fn or PX.report
+        #: counting / alerting when the local sandbox fails to start, reset on success (tests inject fakes)
+        self.fault_fn = fault_fn or CF.note_fault
+        self.ok_fn = ok_fn or CF.note_success
 
-    def _load_health(self) -> dict:
-        PH.ensure_installed()
-        from model_accounts import codexauto as CA
-        if self.health_path is not None:
-            return CA.load_health(str(self.health_path))
-        return CA.load_health()
+    def _report(self, pick: PX.Pick, outcome: str, *, reason: str = "") -> None:
+        self.report_fn(pick.account, outcome, reason=reason, key_sha=pick.key_sha)
 
-    def _report(self, choice, outcome: str, *, reason: str = "") -> None:
-        PH.ensure_installed()
-        from model_accounts import codexpool as CXP
-        if self.health_path is not None:
-            # isolate the cooldown ledger in tests
-            from model_accounts import codexauto as CA
-            if choice.tier == CXP.TIER_SUB and outcome in ("limited", "auth_failed"):
-                CA.mark_limited(choice.name, until=self.now() + CXP.COOLDOWN_S, reason=reason,
-                                health_path=str(self.health_path), now=self.now())
-                return
-            if choice.tier == CXP.TIER_SUB and outcome == "ok":
-                CA.clear_limited(choice.name, health_path=str(self.health_path))
-                return
-        kw: dict = {"text": reason, "now": self.now()}
-        if choice.key_sha:
-            kw["key_sha"] = choice.key_sha
-        if self._custom_creds:
-            # no real zero-token network reads in tests
-            kw["reader"] = lambda _home: {"state": "unknown", "reason": "test"}
-        CXP.report(choice.account, outcome, **kw)
-
-    def _once(self, exe: str, task: AgentTask, cwd: Path, *, row: dict | None,
-              choice, model: str, effort: str) -> tuple[Attempt, str]:
+    def _once(self, exe: str, task: AgentTask, cwd: Path, *, pick: PX.Pick, model: str, effort: str) -> tuple[Attempt, str]:
+        purge_legacy_copies()                       # credential copies cached by older versions: credentials live only in the pool, delete on sight
         root = agents_dir() / "codex-run"
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(root, 0o700)
@@ -290,22 +273,11 @@ class CodexBackend:
         try:
             (home / OWNER_FILE).write_text(str(os.getpid()), encoding="utf-8")
             write_private(home / "config.toml", config_toml(task, cwd, install_dir(exe)))
-            env = clean_env()
-            auth_text = ""
-            if getattr(choice, "tier", "subscription") == "paid":
-                # paid slot: CODEX_API_KEY from the pool Choice.full_env() + dedicated dir (never writes a subscription auth.json)
-                for k, v in choice.full_env().items():
-                    if v:
-                        env[k] = str(v)
-                    else:
-                        env.pop(k, None)
-                # keep the throwaway CODEX_HOME holding the read-only config.toml, or write into Choice.home
-                env["CODEX_HOME"] = str(home)
-            else:
-                auth_text = json.dumps(managed_auth(row, self.now()))
-                write_private(home / "auth.json", auth_text)
-                env["CODEX_HOME"] = str(home)
-                env["CODEX_REFRESH_TOKEN_URL_OVERRIDE"] = DEAD_REFRESH_URL
+            why_not = PX.link_auth(pick, home)         # subscription slot: symlink the pool-delivered auth.json (never copy); paid slots use the key in env
+            if why_not:
+                return Attempt(self.name, NO_CRED, why_not[:300]), ""
+            stamp = PX.source_stamp(pick)
+            env = PX.child_env(pick, home, clean_env())
 
             argv = [exe, "exec", "-C", str(cwd), "--skip-git-repo-check", "--ephemeral", "--ignore-rules"]
             argv += ["-m", model]
@@ -322,23 +294,30 @@ class CodexBackend:
                 return Attempt(self.name, "timeout", f"exceeded {task.timeout_sec}s"), ""
             msgs, fails, done = parse_jsonl(p.stdout or "")
             note = ""
-            if auth_text:
-                try:
-                    if fingerprint((home / "auth.json").read_text(encoding="utf-8")) != fingerprint(auth_text):
-                        note = "; ⚠ codex rewrote auth.json (it held no refresh token; the source of truth is unaffected)"
-                except OSError:
-                    pass
+            auth = home / "auth.json"
+            if not pick.paid and auth.exists() and not auth.is_symlink():
+                note = "; ⚠ codex replaced the auth.json symlink with a real file (deleted with the throwaway dir; the pool-delivered copy is unaffected)"
+            elif stamp is not None and PX.source_stamp(pick) != stamp:
+                note = "; ⚠ the pool-delivered auth.json changed during this run (the pool just pushed a new one, or codex wrote through the symlink)"
             if p.returncode == 0 and msgs:
                 return Attempt(self.name, "ok", note), "\n".join(msgs)
             why = (fails + "\n" + (p.stderr or "")).strip()
+            if CB.is_sigill(p.returncode):        # only the exit signal counts: "Illegal instruction" quoted in failure text does not
+                # the binary can't run on this CPU: blame the program on this machine, not the account
+                return Attempt(self.name, BROKEN, f"rc={p.returncode} local codex binary crashed (Illegal instruction)"
+                                                  + (f";{why[-200:]}" if why else "")), ""
+            sig = CF.signature(why)
+            if sig:                               # sandbox / execution environment won't start here (e.g. execvp denied): blame the machine, not the account
+                return Attempt(self.name, LOCAL_FAULT, sig + (f"\n{why[-200:]}" if why else "")), ""
             return Attempt(self.name, classify(why), why[-300:] + note), ""
         finally:
             shutil.rmtree(home, ignore_errors=True)
 
     def run(self, task: AgentTask, *, cwd: Path, **_):
-        PH.ensure_installed()
-        from model_accounts import codexpool as CXP
         exe = which("codex", "GIDEON_CODEX_BIN")
+        if exe:                                   # pinned to a rolled-back bad release: switch to current
+            exe = CB.usable_exe(exe)
+        exe = launch_path(exe, task)
         if not exe:
             return Attempt(self.name, "unavailable", "codex not found")
         if task.read_only and not install_dir(exe):
@@ -355,77 +334,68 @@ class CodexBackend:
         if bad:
             return Attempt(self.name, "unavailable", bad)
 
-        rows = self.creds.get().get("codex") or {}
-        if not rows and self._custom_creds:
-            return Attempt(self.name, "unavailable", "no usable Codex account in the source of truth" + (f" ({self.creds.note})"
-                                                                              if self.creds.note else ""))
-        need = max(MIN_LEFT_S, task.timeout_sec + 15 * 60)
         avoid: list[str] = []
         notes: list[str] = []
         limited = False
-        refreshed = False
+        healed = False
 
-        for _ in range(max(len(rows), 1) + 3):
-            accounts = _pool_accounts_from_rows(rows, self.now(), need) if rows else None
-            snap_fn = self.snapshot_fn
-            if snap_fn is None and self._custom_creds:
-                # unit tests with injected creds skip the real zero-token read
-                snap_fn = lambda live: {n: {"state": "unknown", "reason": "test"} for n, _h in live}
-            picked = CXP.pick(
-                caller=f"gideon/runner/{task.name}",
-                allow_paid=self.allow_paid and not self._custom_creds,
-                avoid=avoid,
-                no_keys=not (self.allow_paid and not self._custom_creds),
-                now=self.now(),
-                accounts=accounts,
-                snapshot_fn=snap_fn,
-                health=self._load_health(),
-            )
-            if isinstance(picked, CXP.Wait):
+        for _ in range(MAX_PICKS):
+            picked = self.pick_fn(f"gideon/runner/{task.name}", allow_paid=self.allow_paid, avoid=list(avoid))
+            if picked.kind == PX.WAIT:
                 reasons = "; ".join(f"{k}:{v}" for k, v in (picked.reasons or {}).items())[:300]
                 msg = f"pool Wait (earliest {_fmt(picked.until)}): {reasons}"
                 if notes:
                     msg = ";".join(notes) + " | " + msg
                 return Attempt(self.name, "rate_limited" if (limited or picked.until) else "unavailable", msg)
-
-            acct = picked.name
-            row = rows.get(acct) if picked.tier == CXP.TIER_SUB else None
-            if picked.tier == CXP.TIER_SUB and not row:
+            if picked.kind != PX.CHOICE:
+                # pool silent / unrecognized reply: no account for now (never guess one locally), let the runner escalate
+                return Attempt(self.name, "unavailable", ";".join(notes + [picked.why or "pool gave no account"])[:300])
+            acct = picked.name or picked.account
+            why_not = PX.ready(picked)
+            if why_not:                          # local delivery problem: avoid this account, try the next from the pool (don't report it)
                 avoid.append(picked.account)
-                notes.append(f"{acct}: missing credential row")
+                notes.append(f"{acct}: unusable here ({why_not[:80]})")
                 continue
 
-            att, text = self._once(exe, task, cwd, row=row, choice=picked, model=model, effort=effort)
+            att, text = self._once(exe, task, cwd, pick=picked, model=model, effort=effort)
+            if att.status == BROKEN:
+                # don't report, don't switch accounts (would crash too): roll back to a working version and retry the same one; can't → tier unavailable, next tier.
+                # rerun only side-effect-free tiers (none / read / search): write / device may have crashed after the tool already wrote
+                fixed = self.heal_fn() if not healed else None
+                healed = True
+                if fixed is not None and fixed.fixed and task.tools in RETRY_SAFE_TOOLS:
+                    notes.append(f"local codex crashed, {fixed.action} → {CB.version_of(fixed.current)}")
+                    exe = launch_path(CB.usable_exe(which("codex", "GIDEON_CODEX_BIN") or exe), task)
+                    att, text = self._once(exe, task, cwd, pick=picked, model=model, effort=effort)
+                if att.status == BROKEN:
+                    why = f"{att.detail}" + (f"; self-heal: {fixed.line()}" if fixed is not None else "")
+                    return Attempt(self.name, "unavailable", why[:400])
+            if att.status == LOCAL_FAULT:
+                # don't report, switch accounts or silently change tier: count it, alert once on repeats, tier unavailable → next tier (reason in detail)
+                st = self.fault_fn(att.detail.split("\n", 1)[0])
+                n = st.get("n", 1) if isinstance(st, dict) else 1
+                return Attempt(self.name, "unavailable",
+                               f"codex won't start on this machine (sandbox / execution env fault, {n} in a row, not the account): {att.detail.replace(chr(10), ';')}"[:400])
+            if att.status == NO_CRED:             # credential gone / unlinkable on first run or self-heal rerun: next account
+                avoid.append(picked.account)
+                notes.append(f"{acct}:{att.detail[:80]}")
+                continue
             if att.status == "ok":
-                try:
-                    self._report(picked, "ok")
-                except (OSError, RuntimeError, ValueError, LookupError, TypeError):
-                    pass
+                self._report(picked, "ok")
+                self.ok_fn()
                 att.detail = f"account={acct} tier={picked.tier} model={model}/{effort or 'default'}" + att.detail
                 return att, text
 
             if att.status == "rate_limited":
                 limited = True
-                try:
-                    self._report(picked, "limited", reason=att.detail[:200])
-                except (OSError, RuntimeError, ValueError, LookupError, TypeError):
-                    pass
+                self._report(picked, "limited", reason=att.detail[:200])
                 avoid.append(picked.account)
                 notes.append(f"{acct}: rate limited")
                 continue
 
             if att.status == "auth":
-                if picked.tier == CXP.TIER_SUB and not refreshed:
-                    refreshed = True
-                    new_rows = self.creds.get(force=True).get("codex") or {}
-                    new = new_rows.get(acct)
-                    if new and row and new.get("fp") != row.get("fp"):
-                        rows = new_rows
-                        continue
-                try:
-                    self._report(picked, "auth_failed", reason=att.detail[:200])
-                except (OSError, RuntimeError, ValueError, LookupError, TypeError):
-                    pass
+                # auth failure only gets reported (the pool decides expiry / reauthorization and re-delivers); never re-pull or refresh tokens here
+                self._report(picked, "auth_failed", reason=att.detail[:200])
                 avoid.append(picked.account)
                 notes.append(f"{acct}: auth failed")
                 continue
@@ -436,25 +406,16 @@ class CodexBackend:
         return Attempt(self.name, "rate_limited" if limited else "unavailable", "; ".join(notes) or "no usable account")
 
     def status(self) -> list[dict]:
-        PH.ensure_installed()
-        from model_accounts import codexauto as CA
-        data = self.creds.get()
-        rows = data.get("codex") or {}
-        health = self._load_health()
-        accts = (health.get("accounts") or {}) if isinstance(health, dict) else {}
+        """Which accounts are usable right now (pool `account_list`; no credentials, only the first 8 chars of the fingerprint). Pool unreadable → one error row."""
+        try:
+            rows = PC.account_list("codex")
+        except (PC.PoolError, OSError) as e:
+            return [{"account": "?", "state": f"号池读不到:{type(e).__name__}"}]
         # Status values stay Chinese: a data contract parsed by services/android_checkin (alex_agent.chain_usable).
         out = []
-        for acct in sorted(rows):
-            row = rows[acct]
-            h = accts.get(acct) if isinstance(accts.get(acct), dict) else {}
-            until = float(h.get("limited_until") or 0)
-            left = float(row.get("access_exp") or 0) - self.now()
-            out.append({
-                "account": acct,
-                "fp": str(row.get("fp") or "")[:8],
-                "access_left_days": round(left / 86400, 1),
-                "refresh_state(真源)": row.get("refresh_state", ""),
-                "state": (f"冷却到 {_fmt(until)}({str(h.get('reason') or '')[:60]})" if until > self.now()
-                          else "可用" if left > MIN_LEFT_S else "access_token 快过期"),
-            })
+        for r in rows:
+            login = r.get("login") if isinstance(r.get("login"), dict) else {}
+            out.append({"account": r.get("name", ""), "fp": str(login.get("fp8") or ""),
+                        "state": ("已停用" if not r.get("enabled", True)
+                                  else "可用" if r.get("usable") else f"号池说不可用({str(login.get('reason') or '')[:60]})")})
         return out

@@ -46,6 +46,11 @@ class Capability:
     note: str = ""
     runs_on: tuple[str, ...] = ()       # machines allowed to execute it (hard-enforced by the executor using the local identity)
     params: tuple[Param, ...] = ()
+    # write-graph read-back (core/writeflow.py): max minutes to wait, from execution, when read-back itself fails before judging unknown (default 60;
+    # 0 = no wait, for capabilities like ha.say_room where a late read-back is meaningless); done_phrase / check_hint = the "sent" wording / "how to check yourself" for the delayed message to the owner
+    readback_window_min: int | None = None
+    done_phrase: str = ""
+    check_hint: str = ""
 
     @property
     def enabled(self) -> bool:
@@ -53,6 +58,10 @@ class Capability:
 
     def param(self, name: str) -> Param | None:
         return next((p for p in self.params if p.name == name), None)
+
+
+#: read-back window cap (minutes): longer is no longer "slow read-back" but needs a manual check
+MAX_READBACK_WINDOW_MIN = 24 * 60
 
 
 @dataclass(frozen=True)
@@ -80,6 +89,7 @@ class Machine:
     usage_metrics: bool = False    # the usage exporter collects this host's metrics over ssh (hosts.<id>)
     dev_clone: bool = False        # this machine has a Gideon dev clone (~/Personal/Gideon) -- fleet.py probes by this
     dispatcher: bool = False       # the gideon-dev dispatcher runs here (exactly one machine; dispatch.server_gate / managed accounts / tick all use it)
+    scratch_root: str = ""         # external-disk root (absolute path, dev/scratch.py) on "main disk is for software only" machines: worktrees / TMPDIR / caches derive from it, empty = unrestricted
 
 
 @dataclass(frozen=True)
@@ -89,6 +99,18 @@ class Actor:
     role: str
     aliases: tuple[str, ...] = ()
     can_invoke: bool = False
+    profile: str = ""          # read-only family member profile id; someone with it must have can_invoke false
+
+
+@dataclass(frozen=True)
+class Profile:
+    """Read-only family member profile: such a person may only call kind=read capabilities listed in capabilities, and may @Elsa in groups;
+    the family calendar gives only titles of events related to child. Rules in `readonly.py`."""
+    id: str
+    child: str = ""
+    capabilities: tuple[str, ...] = ()
+    groups: tuple[str, ...] = ()
+    event_keywords: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -98,7 +120,10 @@ class Principal:
     actor: str
 
 
-ACCOUNT_KINDS = ("email",)
+#: account kinds: email / wechat (the WeChat account logged in on a device) / klasso (parent account) / klasso_person (a person id in Klasso) /
+#: lark_bot (Gideon's Feishu bot conversation).
+#: a non-email account id is a stable name for "which login on which machine" (real ids stay out of the repo); the unified message table identifies owners by it
+ACCOUNT_KINDS = ("email", "wechat", "klasso", "klasso_person", "lark_bot")
 
 
 @dataclass(frozen=True)
@@ -129,6 +154,10 @@ class Registry:
     actors: tuple[Actor, ...]
     principals: tuple[Principal, ...] = field(default=())
     accounts: tuple[Account, ...] = field(default=())
+    profiles: tuple[Profile, ...] = field(default=())
+
+    def profile(self, profile_id: str) -> Profile | None:
+        return next((p for p in self.profiles if p.id == profile_id), None)
 
     def capability(self, cap_id: str) -> Capability | None:
         return next((c for c in self.capabilities if c.id == cap_id), None)
@@ -292,7 +321,8 @@ def load(d: Path | None = None, *, check_handlers: bool = True) -> Registry:
 
 def _people(act: dict) -> tuple[tuple[Actor, ...], tuple[Principal, ...], tuple[Account, ...]]:
     actors = tuple(Actor(id=a["id"], name=a.get("name", a["id"]), role=a.get("role", ""),
-                         aliases=_tup(a.get("aliases", ())), can_invoke=a.get("can_invoke", False))
+                         aliases=_tup(a.get("aliases", ())), can_invoke=a.get("can_invoke", False),
+                         profile=a.get("profile", ""))
                    for a in act.get("actor", []))
     principals = tuple(Principal(kind=p["kind"], id=str(p["id"]), actor=p["actor"]) for p in act.get("principal", []))
     accounts = tuple(Account(kind=a["kind"], id=a["id"].strip().lower() if isinstance(a["id"], str) else a["id"],
@@ -300,13 +330,21 @@ def _people(act: dict) -> tuple[tuple[Actor, ...], tuple[Principal, ...], tuple[
     return actors, principals, accounts
 
 
+def _profiles(act: dict) -> tuple[Profile, ...]:
+    return tuple(Profile(id=p["id"], child=p.get("child", ""), capabilities=_tup(p.get("capabilities", ())),
+                         groups=_tup(p.get("groups", ())), event_keywords=_tup(p.get("event_keywords", ())))
+                 for p in act.get("profile", []))
+
+
 def load_people(d: Path | None = None) -> Registry:
     """Read only actors.toml (people / principals / accounts) + the same validation, with empty experts / capabilities / machines (deciding
     "whose mailbox is this" must not degrade because an unrelated capability entry is broken). Unreadable / invalid -> ConfigError."""
     d = d or config_dir()
     try:
-        actors, principals, accounts = _people(_read(d, "actors.toml"))
-        reg = Registry(experts=(), capabilities=(), machines=(), actors=actors, principals=principals, accounts=accounts)
+        act = _read(d, "actors.toml")
+        actors, principals, accounts = _people(act)
+        reg = Registry(experts=(), capabilities=(), machines=(), actors=actors, principals=principals, accounts=accounts,
+                       profiles=_profiles(act))
         validate(reg, check_handlers=False)
         return reg
     except ConfigError:
@@ -325,6 +363,7 @@ def _load(d: Path, check_handlers: bool) -> Registry:
                              roles=_tup(m.get("roles", ())), ssh=m.get("ssh", ""),
                              probe_ports=_tup(m.get("probe_ports", ())),
                              dev_clone=m.get("dev_clone", False), dispatcher=m.get("dispatcher", False),
+                             scratch_root=str(m.get("scratch_root", "")),
                              usage_metrics=m.get("usage_metrics", False)) for m in mach)
     experts = _experts(ex)
     actors, principals, accounts = _people(act)
@@ -333,9 +372,11 @@ def _load(d: Path, check_handlers: bool) -> Registry:
                                     status=c["status"], handler=c.get("handler", ""), verify=c.get("verify", ""),
                                     verified=c.get("verified", ""), note=c.get("note", ""),
                                     runs_on=_tup(c.get("runs_on", ())),
-                                    params=_params(c["id"], c.get("params", {}), machines)) for c in caps)
+                                    params=_params(c["id"], c.get("params", {}), machines),
+                                    readback_window_min=c.get("readback_window_min"),
+                                    done_phrase=c.get("done_phrase", ""), check_hint=c.get("check_hint", "")) for c in caps)
     reg = Registry(experts=experts, capabilities=capabilities, machines=machines, actors=actors, principals=principals,
-                   accounts=accounts)
+                   accounts=accounts, profiles=_profiles(act))
     validate(reg, check_handlers=check_handlers)
     return reg
 
@@ -344,12 +385,12 @@ def validate(reg: Registry, *, check_handlers: bool = True) -> None:
     errs: list[str] = []
     for kind, items in (("expert", reg.experts), ("capability", reg.capabilities), ("machine", reg.machines),
                         ("actor", reg.actors), ("principal", reg.principals), ("account", reg.accounts),
-                        ("param", [p for c in reg.capabilities for p in c.params])):
+                        ("profile", reg.profiles), ("param", [p for c in reg.capabilities for p in c.params])):
         errs += type_problems(kind, items)
     if errs:                    # with wrong types the comparisons / sorting below may raise bare errors, so report first
         raise ConfigError("config validation failed:\n  - " + "\n  - ".join(errs))
     for kind, items in (("expert", reg.experts), ("capability", reg.capabilities),
-                        ("machine", reg.machines), ("actor", reg.actors)):
+                        ("machine", reg.machines), ("actor", reg.actors), ("profile", reg.profiles)):
         ids = [i.id for i in items]
         dup = {i for i in ids if ids.count(i) > 1}
         if dup:
@@ -376,6 +417,10 @@ def validate(reg: Registry, *, check_handlers: bool = True) -> None:
             errs.append(f"{c.id}: enabled requires verified (on-device acceptance evidence)")
         if c.kind == "write" and c.status != "proposed" and not c.verify:
             errs.append(f"{c.id}: write capabilities must have verify (read-back)")
+        if c.readback_window_min is not None and (c.kind != "write" or not 0 <= c.readback_window_min <= MAX_READBACK_WINDOW_MIN):
+            errs.append(f"{c.id}: readback_window_min is for write capabilities only, 0..{MAX_READBACK_WINDOW_MIN} minutes")
+        if (c.done_phrase or c.check_hint) and c.kind != "write":
+            errs.append(f"{c.id}: done_phrase / check_hint are for write capabilities only")
         if check_handlers:
             for h in (c.handler, c.verify):
                 if h:
@@ -387,6 +432,18 @@ def validate(reg: Registry, *, check_handlers: bool = True) -> None:
     for p in reg.principals:
         if p.actor not in actor_ids:
             errs.append(f"principal {p.kind}:{p.id} points to an unregistered actor {p.actor}")
+    for a in reg.actors:                     # read-only profiles: only for people who cannot give orders, ⛔ never point to a missing profile
+        if a.profile and reg.profile(a.profile) is None:
+            errs.append(f"actor {a.id}: profile {a.profile} is not registered")
+        if a.profile and a.can_invoke:
+            errs.append(f"actor {a.id}: someone with a read-only profile must have can_invoke false")
+    for p in reg.profiles:
+        if p.child and p.child not in actor_ids:
+            errs.append(f"profile {p.id}: child {p.child} is not registered")
+        for cid in p.capabilities:           # write capabilities cannot enter a read-only profile; a misspelled name = not granted (checked by tests on the real repo)
+            c = reg.capability(cid)
+            if c is not None and c.kind != "read":
+                errs.append(f"profile {p.id}: {cid} is a {c.kind} capability, read-only profiles may only hold kind=read")
     seen_acc: set[tuple[str, str]] = set()
     for a in reg.accounts:                   # one owner per account: two entries pointing to different people would silently resolve to the first
         if a.actor not in actor_ids:
@@ -406,4 +463,9 @@ def validate(reg: Registry, *, check_handlers: bool = True) -> None:
 
 @lru_cache(maxsize=1)
 def registry() -> Registry:
-    return load()
+    """The repository's registry plus the owner of this installation (`site.toml`, see site.py)."""
+    from . import demo, site
+    try:
+        return demo.owner(load(), site.load())
+    except site.SiteError as e:
+        raise ConfigError(str(e)) from None

@@ -41,23 +41,25 @@ gate; "required reading" would only be a request in the task text. Expert defini
 - **When the queue stops**: after `MAX_CONSECUTIVE_FAILS` consecutive non-verified items (usually a broken environment such as fetch / login); one Bark push.
 - At the end (queue finished or stopped) a quiet Bark push goes to the owner.
 
-## Always-on server (design decision: a laptop that sleeps cannot host the queue)
+## Always-on dispatch machine (a laptop that sleeps cannot host the queue; now friday, `dispatchhost.py`)
 - **Cross-host single flight**: besides the local flock, take an advisory lock in the NAS gideon DB (`dblock.py`; DB mode only); not acquired = another host is dispatching -> refused
   with the holder; DB unreachable -> refused (never fall back to a local-only lock). Before each item confirm the lock is still held (connection lost = lock released -> stop the queue).
-- **Scheduled start**: the server's `dispatch-queue` service (config/services.toml) runs `dispatch tick`: drained / running / no auto items / low memory /
+- **Scheduled start**: both server (cron) and friday (launchd) install `dispatch-queue*` (config/services.toml) running `dispatch tick`; a non-dispatch machine skips with rc 0; drained / running / no auto items / low memory /
   all accounts cooling / cross-host lock taken -> log one line and exit; otherwise start `dispatch queue` in the background.
 - **Managed accounts** (`MANAGED_AUTH_HOSTS`): sessions use the Claude setup-token from the NAS source of truth (`agents.claude.SessionAuth`, same source /
   cooldown / order as runner tier 3), fixed config dir `claude-home/dispatch`; on rate limit relay cools the current account, switches, or sleeps until the earliest thaw; if all are cooling the queue sleeps before dispatching.
-- **Memory guard**: before each item, free memory < `MIN_FREE_MB` -> defer (logged to `dispatch/events.jsonl`; the queue ends there, not a failure; next tick retries).
+- **Memory guard**: before each item, free memory < `dispatchhost.host_mem_need()` (server = `MIN_FREE_MB`; friday depends on how many dev-harness items are running) -> defer (logged to `dispatch/events.jsonl`; the queue ends there, not a failure; next tick retries).
 - **Reload after pulling new code**: the queue process is long-lived, so after `src/gideon/` changes it still runs old code in memory.
   When autosync pulls commits that touch dispatch's dependencies (`deploy.dispatch_code_changed`) -> `request_reload()`:
   if the queue is busy it only does `set_drain(True, RELOAD_NOTE)` (never kills the running session); the queue exits after the current item; at the start of `tick()`
   `_release_reload_if_idle()` sees the drain carries this note and the queue has exited -> clears it and resumes (a fresh process, so new code).
   Queue not running -> nothing to do. A manual `dispatch drain` does not carry this note and is never touched by this logic.
 
-## Engine (rule: `devengine.choose`; see docs/design/codex-dev.md)
-- `--engine auto|claude|codex` (CLI / tick default auto; env `GIDEON_DEV_ENGINE`): auto = every managed Claude account at >= 90% of its weekly quota
-  or all cooling -> codex (codex not ready -> still claude); ops items always use claude; each item records `engine_choice`, and `history.jsonl` carries `engine`.
+## Engine (rule: `devengine.choose`; see docs/design/agy-dev.md, codex-dev.md)
+- `--engine auto|agy|codex|claude` (CLI / tick default auto; env `GIDEON_DEV_ENGINE`): auto = agy -> codex -> claude (agy is the main one), ops items agy -> claude;
+  each item records `engine_choice`, and `history.jsonl` carries `engine`. In auto, if a session hits quota and the wait is too long (relay `leg_switch_s`) -> the same item
+  continues on the next engine (leg switch in `_dispatch`, result `LEG`); engines already exhausted are not picked again.
+- agy: `agydev.AgySession` (`agy --agent … -p`, resume with `--conversation`) + pool agy slot (`AgySessionAuth`) + dev credential.
 - codex: `codexdev.CodexSession` (own CODEX_HOME, managed accounts, `codex exec` / `exec resume`) + a one-time dev credential
   (`devcred.py`, which hooks use to recognize a dev session); relay watches it with the same rules (`Relay.codex`).
 
@@ -69,6 +71,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -86,14 +89,20 @@ from typing import Callable
 from .. import config as C
 from . import backlog as B
 from . import backlogdb as BD
+from . import backlogdedup as DD
 from . import dblock as DL
+from . import dispatchdb as DS
+from . import dispatchhost as DH
 from . import devengine as DE
 from . import devmode as DM
+from . import extrepo as EX
 from . import knowledgereceipt as KR
 from . import landcheck as LC
 from . import pushgate as P
 from . import quota as Q
 from . import relay as R
+from . import rebaserecovery as RR
+from . import scratch as SC
 from . import selfheal as SH
 
 AGENT = B.DEV_EXPERT             # single source of truth in backlog.py (also the default of Item.expert)
@@ -103,8 +112,8 @@ DEV_TIER = "dev"                  # tier claude.dev: which model dispatch sessio
 
 
 def dev_session_tier() -> tuple[str, str]:
-    """(`--model`, `--effort`) for dispatch sessions = tier table claude.dev (DB -> local cache -> seed; warns on stderr when the DB is unreadable;
-    effort is xhigh, not max). Tier missing (seed row deleted) -> two empty strings = pass neither, with a warning; never refuse to dispatch because of it."""
+    """(`--model`, `--effort`) for dispatch sessions = tier table claude.dev (DB -> local snapshot; warns on stderr when the DB is unreadable;
+    effort is xhigh, not max). Tier unreadable -> two empty strings = pass neither, with a warning; never refuse to dispatch because of it."""
     from ..agents.modeltiers import ModelTierError, resolve
     try:
         t = resolve("claude", DEV_TIER)
@@ -118,8 +127,22 @@ def dev_session_model() -> str:
     return dev_session_tier()[0]
 
 
+def agy_session_tier() -> tuple[str, str]:
+    """(`--model`, effort) for agy dev sessions = tier agy.dev (the model name carries the tier, effort empty);
+    missing → agy.default; both missing → empty string (agy uses its own default model) with a warning."""
+    from ..agents.modeltiers import ModelTierError, resolve
+    for purpose in (DEV_TIER, "default"):
+        try:
+            t = resolve("agy", purpose)
+            if t.model:
+                return t.model, t.effort
+        except ModelTierError as e:
+            print(f"⚠ dispatch:{e}", file=sys.stderr)
+    return "", ""
+
+
 def codex_session_tier() -> tuple[str, str]:
-    """(`-m`, effort) for Codex dev sessions = tier table codex.dev (seed gpt-6.2-sol / xhigh).
+    """(`-m`, effort) for Codex dev sessions = tier table codex.dev.
     Tier missing -> fall back to codex.default with a warning; codex always passes -m explicitly, so only both missing yields empty strings."""
     from ..agents.modeltiers import ModelTierError, resolve
     for purpose in (DEV_TIER, "default"):
@@ -134,6 +157,26 @@ def codex_session_tier() -> tuple[str, str]:
 
 #: Codex dev credential lifetime = per-round cap + this much (renewed before each round; no codex process between rounds, so expiry then is harmless)
 CRED_SLACK_S = 3600
+#: In auto, if the quota wait is longer than this, switch to the next engine (seconds; relay.leg_switch_s)
+LEG_SWITCH_S = 20 * 60
+#: _first_run return code: in auto there was no usable slot on the first round. ⛔ Not -1…-64 (return codes of a signal-killed child: -5 = SIGTRAP)
+LEG_RC = -1005
+#: _first_run_codex return code: hook trust read-back failed before really starting (codex not started; non-auto records "session did not start" for self-heal)
+HOOKS_RC = -1006
+#: result of a leg switch (not terminal: `_dispatch` starts another round with the next engine)
+LEG = "leg_switch"
+LEG_NOTE = """
+
+## Relay (the previous leg {engine} stopped halfway on quota)
+The previous session ({engine}) hit its quota midway: the worktree may already hold its changes / local commits. First check `git status`, `git log --oneline origin/main..HEAD`,
+`bin/gideon-dev backlog show {id}` to see how far it got, then continue; ⛔ do not redo side effects already done (pushed commits, written backlog notes, sent notifications)."""
+AGY_NOTE = """
+
+## You are running inside agy (engine agy)
+- Reading required files: `read_file` without StartLine / EndLine reads the whole file, or `bin/gideon-dev rules read --session "$ANTIGRAVITY_CONVERSATION_ID" <files…>` /
+  `bin/gideon-dev context --session "$ANTIGRAVITY_CONVERSATION_ID" --files <files to change…>`.
+- ⛔ No `run_command(IsDaemon=true)` / finishing with background tasks left (a headless session exits when it ends; the background-work gate blocks it).
+- Close out as usual with the relay done / block given above (--session is the session id above, ⛔ not ANTIGRAVITY_CONVERSATION_ID)."""
 #: Extra instructions for Codex sessions (PROMPT is identical for every expert; engine differences are only added here)
 CODEX_NOTE = """
 
@@ -149,6 +192,8 @@ def agent_for(it: B.Item, cards=None) -> str:
     OPS_PROMPT); other kinds: item expert is a domain expert that owns every attached feature card -> it writes its own domain code (dev session);
     expert is gideon-dev / cards owned by others are attached (cross-domain, shared code) / cards unrecognized -> gideon-dev. `backlog.validate`
     already requires `expert` to be registered, and ops items may not leave expert as gideon-dev."""
+    if EX.routes_external(it):            # external-repo expert: the item's expert is that repo's expert, code lives elsewhere, Gideon feature cards don't apply
+        return it.expert
     return DM.agent_for_item(it, cards)
 
 
@@ -162,9 +207,9 @@ def knowledge_expert(it: B.Item) -> str:
 VERIFIED, UNVERIFIED, BLOCKED, REFUSED, DEFERRED = "verified", "unverified", "blocked", "refused", "deferred"
 LOCK = "dispatch.lock"
 DRAIN = "drain"                 # this file in the state dir = drain: the queue stops after the current item, tick does not start it
-MIN_FREE_MB = 800               # minimum free memory before starting a session (server has 3.8G; one claude session + full pre-push needs a few hundred MB)
+MIN_FREE_MB = 800               # minimum free memory before starting a session (server has 3.8G; one claude session + full pre-push needs a few hundred MB); friday etc. see dispatchhost.HOST_MEM
 #: On these hosts sessions use managed accounts from the NAS source of truth (SessionAuth); other hosts use the account logged in under config_dir
-MANAGED_AUTH_HOSTS = frozenset({"server"})
+MANAGED_AUTH_HOSTS = frozenset({"server", "friday"})   # friday: dispatch moved in, also uses managed accounts from the NAS source of truth
 MAX_REPAIRS = 2                 # max rounds of resuming the same session to repair a failed verification
 MAX_CONSECUTIVE_FAILS = 3       # the queue stops after this many consecutive non-verified items
 #: Account / engine broken (relay `fault`): re-dispatch the same item with another account / engine at most this many times; exhausted = no usable account right now,
@@ -190,9 +235,9 @@ KIND_LABEL = {NOT_DONE: "未 done", NO_EVIDENCE: "缺实测", NO_KNOWLEDGE: "缺
 
 
 FIX_HINT = {
-    NOT_DONE: "Once it is really done: `bin/gideon-dev backlog done {id} --evidence '…'`, then commit and push",
+    NOT_DONE: "Once it is really done, first commit and push (`bin/gideon-dev landed HEAD` rc 0), then `bin/gideon-dev backlog done {id} --evidence '<pushed commit id>…'`",
     NO_EVIDENCE: ("The evidence needs a 「实测:」 (live test) section (result of running it where it really runs; if a live test is truly impossible write 「实测: n/a — <reason>」): "
-                  "`bin/gideon-dev backlog reopen {id}` then `backlog done {id} --evidence '…;实测:…'`, then commit and push"),
+                  "`bin/gideon-dev backlog reopen {id}` then `backlog done {id} --evidence '<pushed commit id>;实测:…'`"),
     NO_KNOWLEDGE: ("The evidence needs a 「知识:」 (knowledge) receipt (write / update a card under knowledge/<expert>/, or 「知识: 无新知识 — <reason>」): "
                    "write the card first, then `bin/gideon-dev backlog reopen {id}` + `backlog done {id} --evidence '…;实测:…;知识:…'`"),
     DIRTY: "Commit the changes you want (revert the ones you do not), then push",
@@ -204,7 +249,7 @@ FIX_HINT = {
 OPS_FIX_HINT = {
     NO_KNOWLEDGE: ("The evidence needs a 「知识:」 (knowledge) receipt (write / update a card under knowledge/<expert>/, or 「知识: 无新知识 — <reason>」): "
                    "write the card first, then `bin/gideon-dev backlog reopen {id}` + `backlog done {id} --evidence '…;实测:…;知识:…'`"),
-    NOT_DONE: "Once it is really done: `bin/gideon-dev backlog done {id} --evidence '…'`",
+    NOT_DONE: "Once it is really done: `bin/gideon-dev backlog done {id} --evidence 'no code commit;…'`",
     NO_EVIDENCE: ("The evidence needs a 「实测:」 (live test) section (result of running it where it really runs; if a live test is truly impossible write 「实测: n/a — <reason>」): "
                   "`bin/gideon-dev backlog reopen {id}` then `backlog done {id} --evidence '…;实测:…'`"),
 }
@@ -218,7 +263,7 @@ CONTINUE_PROMPT = (
     "[gideon-dev dispatch auto-resume] You are working on backlog item {id} (separate worktree; push with git push origin HEAD:main). "
     "The previous round stopped (rate limit / interruption / no closing marker written). "
     "First check progress (git status, `bin/gideon-dev backlog show {id}`), then finish; do not repeat side effects that already happened. "
-    "When done: `bin/gideon-dev backlog done {id} --evidence '…'`, commit and push, then run: {done_cmd}\n"
+    "When done: commit and push (`bin/gideon-dev landed HEAD` rc 0), then `bin/gideon-dev backlog done {id} --evidence '<pushed commit id>…'`, then run: {done_cmd}\n"
     "Needs the owner: `bin/gideon-dev backlog block {id} --text '…'`, commit and push, then run: {block_cmd}"
 )
 
@@ -270,7 +315,8 @@ PROCESS_HINT = {
                       "`bin/gideon-dev backlog add` as a follow-up item"),
     "backlog defer 被拒": ("`bin/gideon-dev backlog defer <follow-up id> --blocker <index|all>` (without --blocker it lists indexes); "
                          "if the refusal says rounds are missing / the follow-up is wrong, fix that; the item's section in progress.md must name every follow-up id"),
-    "done 闸不放": "Supply what the `backlog done` refusal asks for (live test section, knowledge receipt, review clearance, follow-up ids in progress.md), then done",
+    "done 闸不放": ("Supply what the `backlog done` refusal asks for (live test section, knowledge receipt, review clearance, follow-up ids in progress.md, "
+                   "commit ids / HEAD pushed to origin/main first, write 「no code commit」 if no code changed), then done"),
     SH.NOT_PUSHED: ("`git pull --rebase origin main` then `git push origin HEAD:main`; whether it landed is decided only by "
                     "`bin/gideon-dev landed HEAD` (rc 0 = on origin/main; rc 1 = not pushed, push it; rc 2 = undecidable, never re-push); "
                     "rc 75 = pre-push lock wait timed out, push again later"),
@@ -330,13 +376,14 @@ Recent log:
 
 ## How to work
 1. First `bin/gideon-dev backlog start {id}` (the backlog lives in the NAS DB; backlog commands write the DB directly, nothing to commit). Read the dev discipline `docs/dev/dev-discipline.md` first (shared by gideon-dev and every domain expert), then follow the start-up order in AGENTS.md (progress.md, REVIEW_GUIDE.md, `bin/gideon-dev rules context --files …`, knowledge recall).
+   {flow_step}
 2. {domain_step}You write the code, tests and docs. When starting a sub-agent, pass `"run_in_background": false` explicitly in the Agent input and wait for it synchronously (background dispatch is blocked in headless mode). Any code that uses a model goes through gideon.agents.runner.
 3. Close out per the definition of done in REVIEW_GUIDE: tests, docs, required on-device verification and deployment, progress.md, commit and push (pre-push green).
    **Size**: if you expect to touch >40 files, split first: `backlog add` several follow-up items, do only the first chunk here, and list the rest in the close-out.
    **dev-review at most 3 rounds**: issues still open after round 3 are not fixed in this item; record each with `backlog add` as a follow-up and list those ids in the done evidence.
    Dev-process gates (round counting / defer / done gate / push / pre-push) failing are not Alex's problem: follow the proper path in the refusal text (if still stuck, block and name the gate; dispatch re-dispatches automatically with the original text).
-4. When done: `bin/gideon-dev backlog done {id} --evidence '<test names / commits>;实测:<result of running it where it really runs>;知识:knowledge/{expert}/<slug>.md'` (without a 「实测」 section verification fails; if a live test is truly impossible write 「实测: n/a — <reason>」;
-   **always capture knowledge**: write / update one knowledge card for {expert} and point 「知识:」 at it; if there is truly nothing new write 「知识: 无新知识 — <reason>」; missing it fails verification), commit and push, then run
+4. When done: first commit and push (`bin/gideon-dev landed HEAD` rc 0), then `bin/gideon-dev backlog done {id} --evidence '<test names / pushed commit ids>;实测:<result of running it where it really runs>;知识:knowledge/{expert}/<slug>.md'` (without a 「实测」 section verification fails; if a live test is truly impossible write 「实测: n/a — <reason>」;
+   **always capture knowledge**: write / update one knowledge card for {expert} and point 「知识:」 at it; if there is truly nothing new write 「知识: 无新知识 — <reason>」; missing it fails verification; done checks that the commit ids in evidence and HEAD are all on origin/main and refuses otherwise, a pure check with no code change writes 「no code commit」), then run
    {done_cmd}
 5. If it needs Alex to decide or be present (it would notify Sam, changes production config irreversibly, needs him to tap something on a device), or it cannot be fixed:
    `bin/gideon-dev backlog block {id} --text '<where it is stuck, what he needs to do>'`, commit and push, then run
@@ -352,7 +399,7 @@ OPS_CONTINUE_PROMPT = (
     "[gideon-dev dispatch auto-resume] You are {expert}, working on ops item {id} (no separate worktree; read-only repo + capability calls). "
     "The previous round stopped (rate limit / interruption / no closing marker written). "
     "First check progress (`bin/gideon-dev backlog show {id}`), then finish; do not repeat side effects that already happened (write capabilities already called, notifications already sent). "
-    "When done: `bin/gideon-dev backlog done {id} --evidence '…'`, then run: {done_cmd}\n"
+    "When done: `bin/gideon-dev backlog done {id} --evidence 'no code commit;…'`, then run: {done_cmd}\n"
     "Needs Alex: `bin/gideon-dev backlog block {id} --text '…'`, then run: {block_cmd}"
 )
 
@@ -387,8 +434,8 @@ Recent log:
 ## How to work
 1. First `bin/gideon-dev backlog start {id}`. Read your own expert card and knowledge cards (`bin/gideon-dev knowledge recall <keywords> --expert {expert}`),
    then inspect state and call capabilities as needed for the investigation / operation.
-2. When done: `bin/gideon-dev backlog done {id} --evidence '<how you checked / which capabilities you called>;实测:<what you really ran and saw>;知识:knowledge/{expert}/<slug>.md'`
-   (without a 「实测」 section verification fails; if a live test is truly impossible write 「实测: n/a — <reason>」; **always capture knowledge**: write newly verified facts into a knowledge card for {expert} and point 「知识:」 at it;
+2. When done: `bin/gideon-dev backlog done {id} --evidence 'no code commit;<how you checked / which capabilities you called>;实测:<what you really ran and saw>;知识:knowledge/{expert}/<slug>.md'`
+   (ops writes no code, so evidence needs 「no code commit」 for done to pass; without a 「实测」 section verification fails; if a live test is truly impossible write 「实测: n/a — <reason>」; **always capture knowledge**: write newly verified facts into a knowledge card for {expert} and point 「知识:」 at it;
    if there is nothing new write 「知识: 无新知识 — <reason>」; missing it fails verification), then run
    {done_cmd}
 3. If this item actually needs code changes (repo src/services/tests/bin/githooks; the write gate will stop you from editing directly):
@@ -464,23 +511,71 @@ def order_file() -> Path:
     return state_dir() / "order.txt"
 
 
-def order_ids() -> list[str]:
-    """Human-set dispatch order (replaces the main session's q_runner.sh / queue.txt): one item id per line, # starts a comment. Unreadable = empty."""
+# ---- dispatch state source of truth (docs/design/dispatch-state-db.md) ----
+#: repo root → (Store, imported?, when checked); imported = DB forever (no re-check), a "not imported" verdict is re-checked after ACTIVE_TTL_S
+_STATE: dict[str, tuple] = {}
+
+
+def state_store(root: Path | None = None, *, fresh: bool = False) -> DS.Store | None:
+    """Dispatch state moved into the DB (`dispatch_mode` has a row) → Store; file mode / not imported yet → None (read and write the old files).
+    In DB mode, unreachable / no connection registered on this machine / DB refuses → `DS.StateDown` (callers stop dispatching and alert, ⛔ no fallback to local files).
+    "Not imported" is cached for ACTIVE_TTL_S; write paths pass fresh=True to check live (right after an import ⛔ don't write into a file about to be obsolete)."""
+    root = root or C.REPO_ROOT
+    key = _state_key(root)
+    hit = _STATE.get(key)
+    if hit and (hit[1] or (not fresh and time.monotonic() - hit[2] < DS.ACTIVE_TTL_S)):
+        return hit[0] if hit[1] else None
     try:
-        lines = order_file().read_text(encoding="utf-8").splitlines()
+        st = DS.for_root(root)
+    except DS.StateDown:
+        raise
+    except BD.DbError as e:
+        raise DS.StateDown(str(e)) from e
+    if st is None:
+        return None
+    try:
+        active = st.active()
+    except DS.StateDown:
+        raise
+    except BD.DbError as e:                 # permissions / broken function: also no real state → stop dispatching, ⛔ don't treat as not in the DB
+        raise DS.StateDown(f"dispatch-state DB refused: {str(e)[:200]}") from e
+    _STATE[key] = (st, active, time.monotonic())
+    return st if active else None
+
+
+def _state_key(root: Path) -> str:
+    """Cache key: repo root + store-mode env + state dir (tests / temp dirs differing in any of these never mix)."""
+    return f"{root}|{os.environ.get(BD.STORE_ENV, '')}|{os.environ.get('GIDEON_STATE_DIR', '')}"
+
+
+class OrderConflict(RuntimeError):
+    """The queue was changed elsewhere (another machine) after this read-modify-write's read: nothing written, re-read and retry."""
+
+
+def order_ids() -> list[str]:
+    """Human-set dispatch order (replaces the main session's q_runner.sh / queue.txt): the DB (once imported) or order.txt (one item id per line, # starts a comment).
+    File unreadable = empty; DB unreachable → DS.StateDown. What is read inside `order_lock()` is remembered, `set_order` compares against it."""
+    held = bool(getattr(_ORDER_HELD, "n", 0))
+    st = state_store(fresh=held)                  # reading inside the lock (read-modify-write) checks the mode live: ⛔ don't read the obsolete file off a cached "not imported"
+    if st is not None:
+        ids = st.order()
+        if held:
+            _ORDER_HELD.seen = list(ids)
+        return ids
+    try:
+        return DS.parse_order(order_file().read_text(encoding="utf-8"))
     except OSError:
         return []
-    ids = [ln.split("#")[0].strip() for ln in lines]
-    return [i for i in ids if re.fullmatch(r"bl-[0-9a-f]{8}", i)]
 
 
-_ORDER_HELD = threading.local()      # how many times this thread already holds order.lock (re-entrant within a thread, no self-deadlock)
+_ORDER_HELD = threading.local()      # how many times this thread already holds order.lock (re-entrant within a thread, no self-deadlock); seen = the DB queue read inside the lock
 
 
 @contextmanager
 def order_lock():
-    """Cross-process mutex for read-modify-write of order.txt (flock on order.lock). Every queue writer shares this one lock:
-    `set_order` (dispatch order CLI) takes it itself; `coord.ops.queue_add` wraps its whole read-modify-write; re-entrant within a thread."""
+    """Mutex for read-modify-write of the queue. Every queue writer shares this one lock: `set_order` (dispatch order CLI)
+    takes it itself, `coord.ops.queue_add` wraps its whole read-modify-write; re-entrant within a thread. File mode = flock on order.lock; DB mode adds compare-and-write
+    (what was read in the lock != what the DB holds at write time → `OrderConflict`, another machine's read-modify-write is never silently overwritten)."""
     depth = getattr(_ORDER_HELD, "n", 0)
     if depth:
         _ORDER_HELD.n = depth + 1
@@ -493,16 +588,28 @@ def order_lock():
     with (state_dir() / "order.lock").open("w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         _ORDER_HELD.n = 1
+        _ORDER_HELD.seen = None
         try:
             yield
         finally:
             _ORDER_HELD.n = 0
+            _ORDER_HELD.seen = None
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def set_order(ids: list[str]) -> None:
-    """Rewrite order.txt as a whole: take order_lock, temp file + atomic rename (lock-free readers never see a partial file)."""
+    """Write the whole queue: take order_lock. DB: one transaction replaces the table (read in the lock first → compare against it); file: temp file + atomic rename."""
+    outer = bool(getattr(_ORDER_HELD, "n", 0))   # caller holds the lock itself = read-modify-write (order_ids first, then write)
     with order_lock():
+        st = state_store(fresh=True)
+        if st is not None:
+            base = getattr(_ORDER_HELD, "seen", None)
+            if outer and base is None:              # the read inside the lock read the file (not in the DB yet then): ⛔ don't overwrite the DB table with it
+                raise OrderConflict("dispatch state just switched to the DB, this read came from the old file; nothing written, re-read and retry")
+            if not st.set_order(list(ids), base):
+                raise OrderConflict("the dispatch queue changed elsewhere after this read, nothing written; re-read and retry")
+            _ORDER_HELD.seen = list(dict.fromkeys(ids))
+            return
         f = order_file()
         f.parent.mkdir(parents=True, exist_ok=True)
         tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
@@ -528,31 +635,117 @@ def send_daily_summary(ledger: SH.Ledger, *, hour_utc_min: int = 0) -> bool:
         return True
 
 
-def flush_unsent(ledger: SH.Ledger) -> int:
-    """Resend "needs Alex" notices that failed to push on the previous tick (marked reported only on success); -> number resent."""
+UNSENT_LINE_MAX = 110          # max chars per item line in the digest (push body capped at 900, ⛔ no half sentences)
+UNSENT_LINES_MAX = 6           # max items listed in the digest, the rest only counted
+
+
+def _latest_block_text(it: B.Item) -> str:
+    for e in reversed(it.log or []):
+        if str(e.get("text", "")).startswith("block:"):
+            return str(e["text"])
+    return ""
+
+
+def unsent_stale(row: dict, backlog) -> str:
+    """Before resending, check that this "needs Alex" still holds → why it doesn't (empty = send). Item no longer blocked / doing (done / dropped / reopened),
+    or the blocker is waiting on another item / repo (not Alex's business) → don't push; item unreadable → send (better over-report, ⛔ not treated as nothing to report)."""
+    try:
+        it = backlog.read_back(row["item"])
+    except (B.BacklogError, BD.DbError, OSError, KeyError):
+        return ""
+    if it is None:
+        return "item not in the DB"
+    if it.status not in ("blocked", "doing"):          # doing = parked item whose verification failed before the session could block it, still stuck
+        return f"item is now {it.status}, no longer stuck"
+    if dep := SH.waiting_on(_latest_block_text(it)):
+        return f"waiting on a prerequisite ({dep}), not something Alex has to do"
+    return ""
+
+
+# Chinese by design: push text the owner reads; "要你做什么:" matches the selfheal push body.
+def _unsent_line(row: dict, title: str) -> str:
+    ask = next((ln.split(":", 1)[1].strip() for ln in str(row.get("body", "")).split("\n") if ln.startswith("要你做什么:")), "")
+    one = f"{row['item']}「{title[:28]}」" + (f":{ask}" if ask else "")
+    return one if len(one) <= UNSENT_LINE_MAX else one[:UNSENT_LINE_MAX - 1] + "…"
+
+
+def unsent_digest(rows: list[dict], titles: dict[str, str]) -> tuple[str, str]:
+    """Several undelivered reminders → one digest (⛔ no one-by-one flood): total first, one line per item (id + title + what to do), the rest only counted."""
+    head = f"Gideon 派活:有 {len(rows)} 单卡着要你看(之前的提醒没送出,现在一并补上)"
+    lines = [_unsent_line(r, titles.get(r["item"], "")) for r in rows[:UNSENT_LINES_MAX]]
+    if len(rows) > UNSENT_LINES_MAX:
+        lines.append(f"…另有 {len(rows) - UNSENT_LINES_MAX} 单,看 `bin/gideon-dev dispatch status`")
+    return head, "\n".join(f"• {ln}" for ln in lines)
+
+
+def flush_unsent(ledger: SH.Ledger, backlog=None) -> int:
+    """Resend "needs Alex" notices that failed to push on the previous tick (marked reported only on success); -> number of items resent.
+    Tidy first (backlog of rejected pushes from friday): keep only the newest per item; drop items no longer stuck / waiting on a prerequisite;
+    ≥2 remaining are merged into one digest (⛔ no one-by-one flood), 1 is sent as is. If the push fails, the tidied rows stay for the next tick."""
     with ledger.lock("unsent") as got:
         if not got:
             return 0
-        left, sent = [], 0
+        if backlog is None:
+            backlog = B.Backlog()
+        latest: dict[str, dict] = {}
         for r in ledger.unsent_all():
-            if R.push_passive(r["head"], r["body"], category="dispatch"):
-                left.append(r)
-            else:
-                sent += 1
-                if r.get("fid"):
-                    ledger.mark_reported(r["fid"])
-        if sent:
-            ledger.unsent_set(left)
-        return sent
+            latest[r["item"]] = r
+        keep, titles = [], {}
+        for r in latest.values():
+            if why := unsent_stale(r, backlog):
+                log_event("unsent_dropped", item=r["item"], why=why)
+                continue
+            keep.append(r)
+            try:
+                titles[r["item"]] = backlog.get(r["item"]).title
+            except (B.BacklogError, BD.DbError, OSError, KeyError):
+                titles[r["item"]] = ""
+        if not keep:
+            ledger.unsent_set([])
+            return 0
+        head, body = (keep[0]["head"], keep[0]["body"]) if len(keep) == 1 else unsent_digest(keep, titles)
+        if err := R.push_passive(head, body, category="dispatch"):
+            log_event("unsent_flush_failed", items=[r["item"] for r in keep], error=str(err)[:160])
+            ledger.unsent_set(keep)                      # keep the tidied rows (dropped ones no longer occupy a slot), resend next tick
+            return 0
+        for r in keep:
+            if r.get("fid"):
+                ledger.mark_reported(r["fid"])
+        ledger.unsent_set([])
+        return len(keep)
 
 
 def state_dir() -> Path:
     return R.state_root().parent / "dispatch"
 
 
+def legacy_worktrees() -> Path:
+    return R.state_root().parent / "worktrees"
+
+
 def worktree_dir(item_id: str) -> Path:
-    """Outside the repo: Claude Code finds project config by the start directory, and a worktree outside the repo still loads this repo's .claude/ (it is checked out)."""
-    return R.state_root().parent / "worktrees" / item_id
+    """Outside the repo: Claude Code finds project config by the start directory, and a worktree outside the repo still loads this repo's .claude/ (it is checked out).
+    Machines with an external-disk root registered (friday): new items go to `<root>/worktrees/<id>`; an old worktree still on the main disk
+    (don't interrupt a running dispatch) keeps its old location until removed at close-out."""
+    legacy = legacy_worktrees() / item_id
+    new = _scratch_worktrees()
+    if new is None or legacy.exists():
+        return legacy
+    return new / item_id
+
+
+def _scratch_worktrees() -> Path | None:
+    """Worktree dir on the external disk; machine registry unreadable = "none" (don't crash read-only / cleanup paths, dispatch is refused by `_scratch_problem`)."""
+    try:
+        return SC.worktrees_dir()
+    except SC.ScratchConfigError:
+        return None
+
+
+def worktree_bases() -> list[Path]:
+    """Directories that may hold worktrees now (old location + external disk); diskclean / status check each."""
+    new = _scratch_worktrees()
+    return [legacy_worktrees()] + ([new] if new is not None else [])
 
 
 def branch_of(item_id: str) -> str:
@@ -820,6 +1013,8 @@ class Dispatcher:
     #: cross-host lock: () -> DbLock | None (None = file mode, no cross-host lock); built from the repo's config/backlog.toml by default
     xlock_factory: Callable[[], object | None] | None = None
     mem_probe: Callable[[], int | None] = lambda: available_mb()     # test injection
+    #: external-disk gate: () → why unusable, empty = go; None = the real gate (`scratch.gate`: probe + one alert); test injection
+    scratch_gate: Callable[[], str] | None = None
     sleep: Callable[[float], None] = time.sleep                      # test injection
     service_gate: Callable[..., str] | None = None                   # test injection; None = service_version_problem
     heal: bool = True                                                # self-heal when stuck; False = old behaviour: always park + push
@@ -832,18 +1027,28 @@ class Dispatcher:
     clock: Callable[[], datetime] = SH.now                           # test injection
     #: plain-language rewrite of summary notices: None = shared runner (Qwen -> Codex -> Claude); tests inject a fake
     notice_rewrite: Callable | None = None
-    #: which CLI starts sessions (rule: devengine.choose): auto / claude / codex. Python default claude (old behaviour);
+    #: which CLI starts sessions (rule: devengine.choose): auto / agy / codex / claude. Python default claude
+    #: (old behaviour);
     #: CLI / tick go through make_dispatcher, default auto (overridable via env GIDEON_DEV_ENGINE)
     engine: str = DE.CLAUDE
     codex_bin: str = "codex"
-    claude_usage: Callable[[], dict] = lambda: DE.read_usage()               # test injection
+    agy_bin: str = "agy"
     codex_tier: Callable[[], tuple[str, str]] = lambda: codex_session_tier()  # test injection
+    agy_tier: Callable[[], tuple[str, str]] = lambda: agy_session_tier()      # test injection
+    #: (task name) → agy account object (same interface as SessionAuth); None = agydev.AgySessionAuth (pool agy slot)
+    agy_auth_factory: Callable[[str], object] | None = None
     #: (CODEX_HOME) -> account object (same interface as SessionAuth); None = codexdev.CodexSessionAuth (NAS source of truth)
     codex_auth_factory: Callable[[Path], object] | None = None
     #: domain dev gate backstop: object with snapshot(where) / problem(where, expert, snap); None = landcheck.Checker() (real git)
     land_check: object | None = None
+    #: external repos (`extrepo.py`): repo id → main clone path (test injection; default expands ~ in the checkout from config/extrepos.toml)
+    ext_roots: dict = field(default_factory=dict)
+    #: environment setup of a new external-repo worktree (`devtools/setup-dev`): (worktree) → problem text, empty = fine; None = extrepo.setup_problem for real (test injection)
+    ext_setup: Callable[[Path], str] | None = None
+    _ext_wts: set = field(default_factory=set, init=False, repr=False)   # worktree paths of external-repo items (file-mode backlog reads don't come from them)
     _lands: dict = field(default_factory=dict, init=False, repr=False)   # item id -> (domain expert, snapshot at start); only domain dev sessions have one
     _last_kinds: tuple = field(default=(), init=False, repr=False)   # problem kinds of the latest verification (for classification)
+    _stalled_rebase: RR.Conflict | None = field(default=None, init=False, repr=False)
     _own_reopens: dict = field(default_factory=dict, init=False, repr=False)   # how many times self-heal reopened it itself (for this round's skip)
     #: items handed to the main session this round that do not count as consecutive failures: stuck on the egress network (Cloudflare) / domain dev gate backstop hit (the stop-queue summary pushes the owner)
     _edge: set = field(default_factory=set, init=False, repr=False)
@@ -855,6 +1060,11 @@ class Dispatcher:
     _tripped: dict | None = field(default=None, init=False, repr=False)   # this item self-healed to a human fault with the same identity as the previous item: {sig, decision}
     _queue_mode: bool = field(default=False, init=False, repr=False)      # dispatching from the queue (the breaker compares with the previous item only in the queue, not for named dispatch)
     _avoid: dict = field(default_factory=dict, init=False, repr=False)    # item id -> engine whose account broke last round (re-dispatch uses the other one)
+    _xl: object | None = field(default=None, init=False, repr=False)      # cross-host lock held by run() (lets a claim take over a leftover current item)
+    _halt: str = field(default="", init=False, repr=False)                # non-empty = queue must not take the next item (state DB unreachable / claim refused)
+    _stopped: bool = field(default=False, init=False, repr=False)         # queue stopped this round on consecutive failures (for the summary title)
+    _claim_skip: set = field(default_factory=set, init=False, repr=False)  # items whose status had changed at claim time (dropped etc.): not a failure
+    _fresh: str = field(default="", init=False, repr=False)               # item the queue just picked, not yet claimed (only it is blocked by drain)
 
     @property
     def backlog(self) -> B.Backlog:
@@ -863,7 +1073,21 @@ class Dispatcher:
     def backlog_at(self, where: Path | None) -> B.Backlog:
         """The backlog lives in the DB -> every worktree reads the same source of truth; only file mode reads the copy in the worktree."""
         bl = self.backlog
-        return bl if where is None or bl.db is not None else B.Backlog(where)
+        return bl if where is None or bl.db is not None or str(where) in self._ext_wts else B.Backlog(where)
+
+    # ---- external repos ----
+    def _ext(self, it_or_id) -> EX.ExtRepo | None:
+        """Which external repo this item goes to (None = Gideon's own item). Given an id, reads the item; unreadable → None."""
+        it = it_or_id if not isinstance(it_or_id, str) else self._peek(it_or_id)
+        return EX.for_item(it) if it is not None else None
+
+    def _ext_root(self, spec: EX.ExtRepo) -> Path:
+        return Path(self.ext_roots[spec.id]) if spec.id in self.ext_roots else EX.checkout_path(spec)
+
+    def _git_root(self, item_id: str) -> Path:
+        """Which repo this item's worktree is cut from: external-repo item = that repo's main clone, else the Gideon repo root."""
+        spec = self._ext(item_id)
+        return self._ext_root(spec) if spec is not None else self.root
 
     # ---- choosing ----
     def next_item(self, skip: set[str] | frozenset | dict[str, int] = frozenset()) -> B.Item | None:
@@ -912,6 +1136,8 @@ class Dispatcher:
                 continue                              # dependency is dead, this item cannot be selected (writing blocked is a separate step)
             if not all(dep_ready(d) for d in it.depends_on):
                 continue                               # dependency not really done yet (or done but not pushed); not its turn
+            if DE.claude_gone() and EX.for_item(it) is not None:
+                continue                               # external-repo items only run on Claude: with Claude gone don't let them block the queue head for items other engines can do
             return it
         return None
 
@@ -968,8 +1194,8 @@ class Dispatcher:
         return f"dependencies not ready, cannot dispatch: {'; '.join(bad)}" if bad else ""
 
     # ---- read-back before start / after finish ----
-    def fetch_problem(self) -> str:
-        rc, out = self.git(self.root, "fetch", "-q", "origin")
+    def fetch_problem(self, root: Path | None = None) -> str:
+        rc, out = self.git(root or self.root, "fetch", "-q", "origin")
         return "" if rc == 0 else f"git fetch failed: {out[:200]}"
 
     def tree_problems(self, fetch: bool, where: Path | None = None) -> list[Problem]:
@@ -1003,34 +1229,73 @@ class Dispatcher:
     def prepare_worktree(self, item_id: str) -> tuple[Path, str, bool]:
         """Create (or reuse) this item's worktree -> (path, problem, newly created?); non-empty problem = refuse to dispatch. Caller has already fetched."""
         wt, br = worktree_dir(item_id), branch_of(item_id)
-        self.git(self.root, "worktree", "prune")
+        root = self._git_root(item_id)      # external-repo item: cut from that repo's main clone (worktree still under <external root>/worktrees/<id>)
+        if SC.safe_to_prune():       # with the external disk unmounted, prune would delete the registrations of worktrees on it as leftovers
+            self.git(root, "worktree", "prune")
         if wt.exists():
             rc, out = self.git(wt, "rev-parse", "--abbrev-ref", "HEAD")
             if rc == 0 and out.strip() == br:
+                if bad := self._wt_repo_problem(wt, root):
+                    return wt, bad, False   # item reassigned to another repo (incl. back to Gideon): the old worktree can't be reused
                 return wt, "", False      # left over from a failed verification: reuse it; the session checks git status itself
+            if RR.branch(wt) == f"refs/heads/{br}":
+                if bad := self._wt_repo_problem(wt, root):
+                    return wt, bad, False
+                return wt, "", False      # detached only for a rebase, still this item's worktree
             return wt, f"{wt} exists but is not a worktree of branch {br}; inspect it manually before deleting", False
-        rc, _ = self.git(self.root, "rev-parse", "--verify", "-q", f"refs/heads/{br}")
+        rc, _ = self.git(root, "rev-parse", "--verify", "-q", f"refs/heads/{br}")
         if rc == 0:
-            rc, _ = self.git(self.root, "merge-base", "--is-ancestor", br, "origin/main")
+            rc, _ = self.git(root, "merge-base", "--is-ancestor", br, "origin/main")
             if rc != 0:
                 return wt, f"branch {br} has commits not merged into origin/main (worktree is gone); never overwritten; inspect, then delete the branch manually", False
+        if not SC.safe_to_prune():       # external disk not mounted: ⛔ don't create a same-named empty dir under /Volumes and build on the main disk
+            return wt, "external disk not mounted (or registry unreadable), not creating a worktree; ⛔ no fallback to the main disk", False
         wt.parent.mkdir(parents=True, exist_ok=True)
-        rc, out = self.git(self.root, "worktree", "add", "-q", "-B", br, str(wt), "origin/main")
+        rc, out = self.git(root, "worktree", "add", "-q", "-B", br, str(wt), "origin/main")
         if rc != 0:
             return wt, f"git worktree add failed: {out[:200]}", False
         return wt, "", True
+
+    @staticmethod
+    def _wt_owner_root(wt: Path) -> Path | None:
+        """Main repo root the worktree's own `.git` file (`gitdir: <main>/.git/worktrees/<name>`) points to; not a worktree / unreadable → None. Filesystem only, no git."""
+        try:
+            f = Path(wt) / ".git"
+            if not f.is_file():
+                return None
+            line = f.read_text(encoding="utf-8").strip()
+            if not line.startswith("gitdir:"):
+                return None
+            common = Path(line[len("gitdir:"):].strip()).parent.parent       # <main>/.git
+            return common.parent if common.name == ".git" else None
+        except OSError:
+            return None
+
+    def _wt_repo_problem(self, wt: Path, root: Path) -> str:
+        """Was the worktree cut from the repo `root` (per the main repo its `.git` file names); mismatch → reason (the old worktree can't be used after an item was reassigned).
+        Undecidable (no `.git` file / root not a regular repo) → don't block."""
+        owner = self._wt_owner_root(wt)
+        if owner is None or not (Path(root) / ".git").is_dir():
+            return ""
+        if owner.resolve() != Path(root).resolve():
+            return f"{wt} is a worktree of repo {owner}, not of {root} (item reassigned?); inspect it manually before deleting"
+        return ""
 
     def cleanup(self, item_id: str) -> str:
         """After verification passes: remove the worktree and branch (already on origin/main), fast-forward the main worktree if it is on main. Returns notes."""
         wt, br = worktree_dir(item_id), branch_of(item_id)
         notes = []
-        rc, out = self.git(self.root, "worktree", "remove", str(wt))
+        root = self._wt_owner_root(wt) or self._git_root(item_id)      # go by the main repo the worktree itself names (expert is unreliable after reassignment)
+        rc, out = self.git(root, "worktree", "remove", str(wt))
         if rc != 0:
             notes.append(f"worktree not removed: {out[:120]}")
         else:
-            rc, out = self.git(self.root, "branch", "-D", br)
+            rc, out = self.git(root, "branch", "-D", br)
             if rc != 0:
                 notes.append(f"branch {br} not deleted: {out[:120]}")
+        if Path(root).resolve() != Path(self.root).resolve():      # an external repo's main clone may be the code a service is running (local_llm): ⛔ don't fast-forward it, the service's own timer pulls
+            self._ext_wts.discard(str(wt))
+            return ";".join(notes)
         rc, out = self.git(self.root, "rev-parse", "--abbrev-ref", "HEAD")
         if rc == 0 and out.strip() == "main":
             rc, out = self.git(self.root, "merge", "--ff-only", "-q", "origin/main")
@@ -1088,23 +1353,25 @@ class Dispatcher:
             extra = ";".join(p.text for p in tree)
             return Verdict(BLOCKED, why + (f"(另:{extra})" if extra else ""), tree)
         problems: list[Problem] = []
+        ext = EX.for_item(it) is not None      # external-repo item: knowledge receipt checks that repo's files; Gideon's service-version / dev-review gates don't apply
         if it.status != "done":
             problems.append(Problem(NOT_DONE, f"排期状态是 {it.status},不是 done"))
         elif bad := B.live_test_problem(it.evidence):
             problems.append(Problem(NO_EVIDENCE, f"排期 done 了但实测不合格:{bad}"))
-        elif bad := KR.receipt_problem(it.evidence, knowledge_expert(it), where or self.root):
+        elif bad := (EX.receipt_problem(it.evidence, where or self.root) if ext
+                     else KR.receipt_problem(it.evidence, knowledge_expert(it), where or self.root)):
             problems.append(Problem(NO_KNOWLEDGE, f"排期 done 了但{bad}"))
-        if not ops and not problems:
+        if not ops and not ext and not problems:
             if bad := (self.service_gate or service_version_problem)(self.root, sleep=self.sleep):
                 problems.append(Problem(NO_DEPLOY, bad))
-        if not ops and not problems:
+        if not ops and not ext and not problems:
             from . import review as RV
             if bad := RV.gate_problem(where or self.root):
                 problems.append(Problem(NO_REVIEW, bad))
         problems += tree
         if problems:
             return Verdict(UNVERIFIED, ";".join(p.line() for p in problems), problems)
-        suffix = "" if ops else self._review_debt_suffix(where)
+        suffix = "" if ops or ext else self._review_debt_suffix(where)
         return Verdict(VERIFIED, it.evidence[:300] + suffix)
 
     def _review_debt_suffix(self, where: Path | None) -> str:
@@ -1128,17 +1395,21 @@ class Dispatcher:
     # ---- dispatching one item ----
     def prompt(self, it: B.Item, rl: R.Relay, wt: Path | None = None) -> str:
         bullets = "\n".join(f"- {a}" for a in it.acceptance) or "- (none written; decide from the title and notes, and record it in the evidence)"
-        log = "\n".join(f"- {e['at']} {e['text']}" for e in it.log[-5:]) or "- (none)"
+        log = "\n".join(f"- {e['at']} {e['text']}" for e in DD.prompt_log(it)) or "- (none)"
         kw = dict(id=it.id, priority=it.priority, kind=it.kind, expert=it.expert, title=it.title,
                  acceptance=bullets, notes=it.notes or "(none)", log=log,
                  done_cmd=rl.gideon_dev_cmd("done"), block_cmd=rl.gideon_dev_cmd("block"))
         if it.kind == OPS_KIND:
             return OPS_PROMPT.format(root=self.root, **kw)
+        if (spec := EX.for_item(it)) is not None:
+            return EX.prompt(spec, worktree=wt or self._ext_root(spec), branch=branch_of(it.id), gideon_root=self.root, it=it,
+                             done_cmd=kw["done_cmd"], block_cmd=kw["block_cmd"])
         agent = agent_for(it)
         kw["expert"] = knowledge_expert(it)   # written by the domain expert itself: knowledge card / domain step follow it (item expert may be the default gideon-dev)
         step = DOMAIN_STEP["dev" if agent == AGENT else "domain"].format(expert=kw["expert"])
+        from . import flowcheck as FC        # graph check at start + shared-component index, same as langgraph-start.md
         return PROMPT.format(worktree=wt or self.root, branch=branch_of(it.id), root=self.root, agent=agent,
-                             domain_step=step, **kw)
+                             domain_step=step, flow_step=FC.start_step(), **kw)
 
     def dispatch_one(self, item_id: str) -> Outcome:
         try:
@@ -1161,12 +1432,28 @@ class Dispatcher:
                                agent=agent)
             unpark(it.id)                  # named re-dispatch = a human has looked at it; only now are we really dispatching (see the same note below)
             return self._dispatch(it, agent, wt=None, ops=True)
-        problem = self.fetch_problem()
+        if problem := EX.unresolved_problem(it):      # external-repo expert but registry missing / unreadable: ⛔ don't fall back to dispatching as a Gideon item
+            return Outcome(it.id, REFUSED, problem, agent=agent)
+        spec = EX.for_item(it)
+        if spec is not None and (problem := EX.approval_problem(it, spec)):
+            return Outcome(it.id, REFUSED, problem, agent=agent)
+        problem = self._ext_precheck(spec) if spec is not None else ""
+        if not problem:
+            problem = self.fetch_problem(self._ext_root(spec) if spec is not None else None)
+        if not problem and spec is not None:       # check dev-harness in-flight work after fetch (a stale local origin/main would read merged work as unpushed)
+            problem = EX.inflight_problem(spec, self._ext_root(spec), self.git)
         wt, fresh = None, False
         if not problem:
             wt, problem, fresh = self.prepare_worktree(it.id)
+        if not problem and spec is not None:
+            problem = self._ext_ready(spec, wt, fresh)
+            if problem and fresh:         # delete only a freshly created, untouched one; a reused one stays
+                self.git(self._ext_root(spec), "worktree", "remove", "--force", str(wt))
+                self.git(self._ext_root(spec), "branch", "-D", branch_of(it.id))
         if problem:
             return Outcome(it.id, REFUSED, problem, agent=agent)
+        if spec is not None:
+            self._ext_wts.add(str(wt))
         try:                              # the session sees the item copy in the worktree (= origin/main), not the main worktree's
             it = self.backlog_at(wt).get(it.id)
             why = "" if it.status in ("open", "doing") else f"on origin/main this item is already {it.status} (main worktree behind?)"
@@ -1174,8 +1461,9 @@ class Dispatcher:
             why = "this item has not been pushed to origin/main yet (only in the main worktree): commit and push the item first"
         if why:
             if fresh:                     # delete only a freshly created, untouched worktree; a reused one stays
-                self.git(self.root, "worktree", "remove", str(wt))
-                self.git(self.root, "branch", "-D", branch_of(it.id))
+                root = self._git_root(it.id)
+                self.git(root, "worktree", "remove", str(wt))
+                self.git(root, "branch", "-D", branch_of(it.id))
             return Outcome(it.id, REFUSED, why, agent=agent)
         # Named re-dispatch = a human has looked at it, and the queue never picks parked items -- but unpark only once we have really
         # decided to dispatch (status / dependencies / worktree / fetch / really pushed to origin/main all passed). Unparking on entry
@@ -1184,102 +1472,306 @@ class Dispatcher:
         unpark(it.id)
         return self._dispatch(it, agent, wt=wt, ops=False)
 
-    def _session(self, it: B.Item, agent: str, *, wt: Path | None, ops: bool, extra: str = "") -> Outcome:
+    def _ext_precheck(self, spec: EX.ExtRepo) -> str:
+        """Before dispatching to an external repo (before fetch): main clone present on this machine and a git repo. Problem text, empty = go. The transitional dev-harness in-flight check comes after fetch."""
+        root = self._ext_root(spec)
+        if not (root / ".git").exists():
+            return f"main clone {root} of repo {spec.id} is not on this machine (it lives on {spec.host}; the dispatcher must run there)"
+        if (got := EX.remote_slug(root)) != spec.remote:       # clone's origin changed / registry wrong: fetch, setup and session would all hit the wrong repo
+            return f"origin of main clone {root} of repo {spec.id} is {got or 'unreadable'}, registered {spec.remote}: not dispatching"
+        return ""
+
+    def _ext_ready(self, spec: EX.ExtRepo, wt: Path, fresh: bool) -> str:
+        """After creating an external-repo worktree: repo contract (AGENTS.md / REVIEW_GUIDE.md / repo marker) complete; also run the repo's own `devtools/setup-dev`."""
+        if bad := EX.contract_problem(spec, wt):
+            return bad
+        if bad := (self.ext_setup or EX.setup_problem)(wt):      # idempotent: a reused old worktree (setup never ran last time) needs it too
+            return f"worktree environment of repo {spec.id} not ready: {bad}"
+        if bad := EX.hooks_problem(wt, self.git):         # push gate not wired = an unattended session could push ungated (checked for new and reused)
+            return f"push gate of repo {spec.id} worktree not in place: {bad}"
+        return ""
+
+    def _session(self, it: B.Item, agent: str, *, wt: Path | None, ops: bool, extra: str = "",
+                 skip: frozenset = frozenset()) -> Outcome:
         """Start a session, watch it to the end, verify (one round); ops=True (no worktree) and code items (with worktree) share this path;
         they differ only in cwd, prompt template, and whether verification checks the git tree (`verify(ops=...)`)."""
+        self._last_kinds = ()
+        self._stalled_rebase = None
         cwd = wt if wt is not None else self.root
         cprompt = (OPS_CONTINUE_PROMPT if ops else CONTINUE_PROMPT).replace("{id}", it.id)
         if ops:
             cprompt = cprompt.replace("{expert}", agent)
         sid = self.new_session_id()
-        choice = self.pick_engine(ops, avoid=self._avoid.pop(it.id, ""))
-        if choice.engine == DE.CODEX and (bad := self._codex_worktree_problem(cwd)):
-            choice = DE.Choice(DE.CLAUDE, f"{choice.why}; but {bad}, using claude instead", choice.facts)
+        avoid = self._avoid.pop(it.id, "")
+        spec = None if ops else EX.for_item(it)
+        if spec is not None:        # external-repo session: bin/gideon-dev in the prompt becomes the Gideon repo's absolute path (not in the worktree); public repos don't push by default
+            cprompt = EX.adapt_prompt(cprompt, spec, self.root)
+        # external repos only run on Claude: their hooks are wired in .claude/settings.json, codex / agy would start without that gate
+        choice = (DE.Choice(DE.CLAUDE, "external-repo sessions only run on Claude (repo hooks are wired for Claude only)", {}) if spec is not None
+                  else self.pick_engine(ops, skip, avoid=avoid))
+        tried = frozenset(skip)
+        tiers: dict[str, tuple[str, str]] = {}    # engine → (model, effort): read once per item, checks and session start use the same copy
+        no_model = ""
+        if spec is not None and (why := self._model_problem(choice.engine, tiers)):    # external repos only run on Claude, nothing to switch to
+            return Outcome(it.id, DEFERRED, why, sid, agent=agent, engine=choice.engine)
+        # codex must also trust this repo's hooks in this session's CODEX_HOME and read them back; failing = no gate, switch to the next engine for that reason (written into why)
+        while bad := ((missing := self._model_problem(choice.engine, tiers))
+                      or self._engine_worktree_problem(choice.engine, cwd)
+                      or (self._codex_hook_problem(cwd, sid) if choice.engine == DE.CODEX else "")):
+            # this engine can't start in this worktree: auto moves to the next in order (⛔ not straight to claude: needs_claude decided not to wait for a Claude account
+            # because codex was usable, falling back to Claude here would fail dispatchable items when Claude has no account); alternatives exhausted and Claude gone / skipped → BLOCKED
+            tried = tried | {choice.engine}
+            no_model = no_model or missing
+            nxt = self.pick_engine(ops, tried, avoid=avoid) if self.engine == DE.AUTO else None
+            if nxt is None or nxt.engine in tried:
+                gone = DE.claude_gone()                      # ask once (the pool may change between two calls and condition and reason would disagree)
+                dropped = self.engine == DE.AUTO and DE.CLAUDE not in DE.order_for(ops=ops, now=self._now())   # removed by the online order
+                if DE.CLAUDE in tried or gone or dropped:
+                    reason = "Claude is retired" if gone else "Claude was removed from the order" if dropped else "Claude already skipped for this item"
+                    why = f"{choice.why}; but {bad}, and {reason}"
+                    if no_model:                      # unreadable model is temporary: defer, ⛔ don't record as blocked
+                        return Outcome(it.id, DEFERRED, f"{why}; {no_model}", sid, agent=agent, engine=choice.engine)
+                    log_event("engine_choice", item=it.id, session=sid, engine=choice.engine, why=why, **choice.facts)
+                    out = Outcome(it.id, BLOCKED, why, sid, agent=agent, engine=choice.engine)
+                    self._record("history", out.__dict__)
+                    return out
+                nxt = DE.Choice(DE.CLAUDE, "", choice.facts)
+            choice = DE.Choice(nxt.engine, f"{choice.why}; but {bad}, using {nxt.engine} instead", {**choice.facts, **nxt.facts})
         log_event("engine_choice", item=it.id, session=sid, engine=choice.engine, why=choice.why, **choice.facts)
+        # claim: current item + backlog open → doing in one transaction; not claimed = no session (no resources to clean up)
+        if why := self._claim(it, sid, {"agent": agent, "ops": ops, "engine": choice.engine,
+                                        **({} if ops else {"worktree": str(wt)}), "started": R.now_utc().isoformat()}):
+            return Outcome(it.id, DEFERRED, why, sid, agent=agent, engine=choice.engine)
+        hist: dict | None = None
+        try:                                       # any step raising after the claim (account / relay / snapshot / wrap-up) must release the current item
+            out = self._claimed_session(it, agent, sid, choice, cwd=cwd, wt=wt, ops=ops, extra=extra, skip=skip,
+                                        cprompt=cprompt, tier=tiers[choice.engine])
+            hist = out.__dict__
+            return out
+        finally:
+            self._release(it.id, sid, hist)        # clear current item + write history (same transaction in the DB); no history on a crash
+
+    def _model_problem(self, engine: str, tiers: dict[str, tuple[str, str]]) -> str:
+        """This engine's dev session has no readable model (NAS unreadable and no local snapshot) → reason; ⛔ starting would let the CLI use its own default model / effort (bypassing the tier table and the high cap).
+        The (model, effort) read goes into `tiers`; session start uses only that copy."""
+        if engine not in tiers:
+            tiers[engine] = {DE.CODEX: self.codex_tier, DE.AGY: self.agy_tier}.get(engine, self.dev_tier)()
+        return "" if tiers[engine][0] else f"cannot read the model for {engine} dev sessions (NAS unreadable and no local snapshot), retry later"
+
+    def _claimed_session(self, it: B.Item, agent: str, sid: str, choice, *, cwd: Path, wt: Path | None, ops: bool,
+                         extra: str, skip: frozenset, cprompt: str, tier: tuple[str, str]) -> Outcome:
+        """The part of `_session` after the claim: assign account / start relay / watch / verify → Outcome (caller releases the current item)."""
         env = {R.DISPATCH_ENV: sid, **({} if ops else {DM.DEV_ENV: sid})}
         kw: dict = {"auth": self.auth} if self.auth is not None else {}
         token, codex = "", None
         if choice.engine == DE.CODEX:      # Codex dev session: own CODEX_HOME + managed account + one-time dev credential
             from . import codexdev as CXD
-            model, effort = self.codex_tier()
+            model, effort = tier
             homes = state_dir() / "codex-home"
             CXD.sweep_auth(homes, lambda s: R.lock_held(R.session_dir(s)))   # auth.json left behind when other sessions were stopped / killed -9
             home = homes / sid
             cauth = (self.codex_auth_factory or CXD.CodexSessionAuth)(home)
+            # CODEX_HOME's config.toml (with hook trust) was written and read back by `_codex_hook_problem` during engine choice, not rewritten here
             codex = CXD.CodexSession(home=home, worktree=cwd, model=model, effort=effort, codex_bin=self.codex_bin,
                                      sdir=R.session_dir(sid), auth=cauth)
-            codex.prepare()
             kw = {"auth": cauth, "codex": codex}
+        elif choice.engine == DE.AGY:      # agy dev session: pool agy slot + --agent identity + one-time dev credential
+            from . import agydev as AD
+            model, effort = tier
+            aauth = (self.agy_auth_factory or (lambda task: AD.AgySessionAuth(task=task)))(it.id)
+            codex = AD.AgySession(worktree=cwd, agent=agent, model=model, effort=effort, agy_bin=self.agy_bin,
+                                  sdir=R.session_dir(sid), auth=aauth, fallback_model=self.agy_fallback())
+            model, effort = codex.model, codex.effort
+            kw = {"auth": aauth, "codex": codex}
         else:
-            model, effort = self.dev_tier()
+            model, effort = tier
+            if hasattr(self.auth, "bind_session"):
+                self.auth.bind_session(sid, task_id=it.id)
+            elif hasattr(self.auth, "task_id"):
+                self.auth.task_id = it.id
+        spec = None if ops else EX.for_item(it)
+        if spec is not None:
+            exp = C.registry().expert(agent)       # an external repo has no Gideon .claude/agents: the expert definition is injected via claude --agents
+            if exp is None:
+                return Outcome(it.id, UNVERIFIED, f"external-repo expert {agent} is not registered in experts.toml", sid, agent=agent, engine=choice.engine)
+            kw["agents_json"] = EX.agents_json(spec, exp)
         rl = self.relay_factory(session_id=sid, cwd=cwd, config_dir=self.config_dir, agent=agent, prompt=cprompt,
                                 model=model, effort=effort, nudge_idle_min=self.nudge_idle_min, max_rounds=self.max_rounds,
                                 claude_bin=self.claude_bin, notify=False, extra_env=env, **kw)
-        if codex is not None:              # lifetime uses the longer per-round cap of first run / resume
+        if codex is not None and not ops:  # lifetime uses the longer per-round cap of first run / resume
             from . import devcred as DC
             ttl = max(self.run_timeout_sec, int(getattr(rl, "run_timeout_sec", 0) or 0)) + CRED_SLACK_S
-            token = DC.issue(item=it.id, expert=agent, worktree=cwd, engine=DE.CODEX, session=sid, ttl_s=ttl)
+            token = DC.issue(item=it.id, expert=agent, worktree=cwd, engine=choice.engine, session=sid, ttl_s=ttl)
             rl.extra_env[DC.CRED_ENV] = token
             rl.before_run = lambda: DC.refresh(token, ttl)
-        R.log_event(rl.sdir, "engine_choice", engine=choice.engine, why=choice.why)
-        self._record("current", {"item": it.id, "session_id": sid, "agent": agent, "ops": ops, "engine": choice.engine,
-                                 **({} if ops else {"worktree": str(wt)}), "started": R.now_utc().isoformat()})
-        if not ops and agent != AGENT and self._lands.get(it.id, ("",))[0] != agent:
+        # auto: if the quota wait is too long, switch to the next engine (one after this in the current order, not skipped / retired, hooks OK in this worktree);
+        # ⛔ no leg switch for ops items: write capabilities may already have run, a new session lacks last round's request_id / read-back and would repeat side effects → sleep on the same engine
+        if self.engine == DE.AUTO and not ops and spec is None and self._has_switchable_next(choice.engine, cwd, skip):
+            rl.leg_switch_s = LEG_SWITCH_S
+        R.log_event(rl.sdir, "engine_choice", engine=choice.engine, why=choice.why, **choice.facts)
+        if not ops and spec is None and agent != AGENT and self._lands.get(it.id, ("",))[0] != agent:
             # Domain dev session: record origin/main before the session starts (verification judges ownership of what lands after it). If this item
             # failed verification in an earlier round in this process (finish-time fetch failed, session record missing...) -> keep that snapshot, so changes pushed
             # last round do not fall before the new base; cleared only on verified / handed to the main session
             self._lands[it.id] = (agent, (self.land_check or LC.Checker()).snapshot(cwd))
+        out = None
         try:
             out = self._drive(it, rl, wt, ops=ops, extra=extra)
             if out.result == VERIFIED:
                 self._lands.pop(it.id, None)
         finally:
-            (state_dir() / "current.json").unlink(missing_ok=True)
             if token:
                 from . import devcred as DC
                 DC.revoke(token)
             if codex is not None and hasattr(codex.auth, "after_run"):
                 codex.auth.after_run()
+            if choice.engine == DE.AGY:    # settle the agy pool ticket: ok if done, failed otherwise, ⛔ don't leave it counted as in flight
+                _close_agy_ticket(getattr(rl, "auth", None), ok=out is not None and out.result == VERIFIED)
+            if hasattr(self.auth, "bind_session"):
+                self.auth.bind_session("")
+            _release_auth(self.auth)       # also return the Claude ticket left by the precheck when codex was used
         fault = getattr(rl, "fault", None) if out.result != VERIFIED else None
         out = replace(out, engine=choice.engine, fault=dict(fault) if isinstance(fault, dict) else None)
-        self._record("history", out.__dict__)
         return out
 
     # ---- engine choice (rule: devengine.choose) ----
+    def _engine_worktree_problem(self, engine: str, cwd: Path) -> str:
+        if engine == DE.CODEX:
+            return self._codex_worktree_problem(cwd)
+        if engine == DE.AGY:
+            return self._agy_worktree_problem(cwd)
+        return ""
+
     def _codex_worktree_problem(self, cwd: Path) -> str:
         from . import codexdev as CXD
         return CXD.worktree_ready(cwd)
 
-    def pick_engine(self, ops: bool, avoid: str = "") -> DE.Choice:
-        """avoid = engine whose account broke last round: if auto still picks it -> switch to the other if usable (in local-login mode a broken Claude account cannot be cooled,
-        so without switching it would keep picking Claude)."""
-        c = self._pick_engine(ops)
+    def _codex_hook_problem(self, cwd: Path, sid: str) -> str:
+        """Set up config in this session's CODEX_HOME, trust this repo's hooks and read back (`CodexSession.prepare`) → problem text; empty = can start.
+        Read-back not all trusted / managed, or no PreToolUse → ⛔ don't start this engine (codex exec silently skips untrusted hooks)."""
+        from . import codexdev as CXD
+        cs = CXD.CodexSession(home=state_dir() / "codex-home" / sid, worktree=cwd, model="", codex_bin=self.codex_bin)
+        try:
+            bad = cs.prepare()
+        except OSError as e:
+            bad = f"writing the Codex session dir failed: {type(e).__name__}: {str(e)[:120]}"
+        log_event("codex_hook_trust", session=sid, status=cs.hook_status, problem=bad[:300])
+        return bad
+
+    def _agy_worktree_problem(self, cwd: Path) -> str:
+        """Does this worktree support an agy dev session: needs `.agents/hooks.json` (agy hooks = gates; without it = starts ungated)."""
+        from . import agydev as AD
+        return AD.hooks_problem(cwd)
+
+    def _now(self) -> float:
+        return self.clock().timestamp()
+
+    def _bin_ready(self, engine: str) -> bool:
+        import shutil
+        raw = {DE.CLAUDE: self.claude_bin, DE.AGY: self.agy_bin, DE.CODEX: self.codex_bin}.get(engine, "")
+        if not raw:
+            return False
+        p = Path(raw)
+        return bool(shutil.which(raw) or (p.is_file() and os.access(p, os.X_OK)))
+
+    def _has_switchable_next(self, engine: str, cwd: Path, skip: frozenset) -> bool:
+        """Is there an engine after `engine` in the current order that isn't skipped or retired, has its executable and passes the hook check in this worktree."""
+        now = self._now()
+        if not DE.can_leg_switch(engine, ops=False, skip=skip, now=now):
+            return False
+        order = DE.order_for(ops=False, now=now)
+        if engine not in order:                  # removed from the order between two reads of the settings (online reorder)
+            return False
+        for eng in order[order.index(engine) + 1:]:
+            if eng in skip or (eng == DE.CLAUDE and DE.claude_gone()):
+                continue
+            if self._bin_ready(eng) and not self._engine_worktree_problem(eng, cwd) \
+                    and not (eng == DE.CODEX and self._codex_hook_probe(cwd)):
+                return True
+        return False
+
+    def _codex_hook_probe(self, cwd: Path) -> str:
+        """For the leg-switch check: trust and read back in a one-off dir the way a session would → problem text; same criterion as `_codex_hook_problem`
+        at real start, ⛔ don't assume codex can take over from the worktree alone (taking over then being refused blocks the item when Claude is gone)."""
+        from . import codexdev as CXD
+        try:
+            return CXD.probe_trust(cwd, self.codex_bin, state_dir() / "codex-hook-probe", timeout=10)[1]
+        except OSError as e:
+            return f"probing the session dir failed: {type(e).__name__}"
+
+    def _claude_probe_state(self) -> tuple[bool | None, str]:
+        if not self._bin_ready(DE.CLAUDE):
+            return False, f"executable {self.claude_bin} not found"
+        if self.auth is None:
+            return None, ""
+        try:
+            ok = _auth_available(self.auth, keep=True)
+        except (OSError, RuntimeError, ValueError, KeyError):   # accounts unreadable = can't tell, treat as "unknown"
+            return None, ""
+        if ok:
+            return True, ""
+        reasons = R.account_wait_reasons(self.auth)
+        note = "; ".join(f"{k}:{v}" for k, v in reasons.items())[:160] if reasons else "all Claude accounts are cooling right now"
+        return False, note
+
+    def pick_engine(self, ops: bool, skip: frozenset = frozenset(), avoid: str = "") -> DE.Choice:
+        """auto order follows the Claude-first window in `config/engine_prefs.toml` (inside it claude → agy → codex, after it agy → codex → claude; `enginepref`);
+        `skip` = engines that hit quota on this item. avoid = engine whose account broke last round: if auto still picks it → switch to another usable one in the current order
+        (switching to claude while its accounts are all cooling → stay on the original engine, no sleeping while holding the lock)."""
+        c = self._pick_engine(ops, skip)
         if not avoid or c.engine != avoid or self.engine != DE.AUTO or ops:
             return c
-        if avoid == DE.CLAUDE:
-            ok, note = self.codex_ready()
-            return DE.Choice(DE.CODEX, f"{c.why}; last round's claude account broke -> codex", c.facts) if ok else c
-        try:                                  # Claude accounts all cooling too: switching would just sleep holding the lock; stay on codex (the pool picks another account / reports none)
-            has = self.auth.pick() is not None if self.auth is not None else True
-        except (OSError, RuntimeError, ValueError, KeyError):
-            has = False
-        return DE.Choice(DE.CLAUDE, f"{c.why}; last round's codex account broke -> claude", c.facts) if has else c
+        now = self._now()
+        probes = {DE.AGY: self.agy_ready, DE.CODEX: self.codex_ready}
+        claude_blocked = False
+        for eng in DE.order_for(ops=False, now=now):
+            if eng in (avoid, *skip):
+                continue
+            if eng == DE.CLAUDE:
+                if DE.claude_gone():
+                    continue
+                has, _ = self._claude_probe_state()
+                if has is not False:
+                    return DE.Choice(DE.CLAUDE, f"{c.why}; last round's {avoid} account broke -> claude", c.facts)
+                claude_blocked = True
+                continue
+            try:
+                ok = probes[eng]()[0]
+            except (OSError, RuntimeError, ValueError, LookupError, TypeError) as e:
+                log_event("engine_probe_failed", engine=eng, error=f"{type(e).__name__}: {str(e)[:120]}")
+                ok = False
+            if ok:
+                return DE.Choice(eng, f"{c.why}; last round's {avoid} account broke -> {eng}", c.facts)
+        return _with_wait_reasons(c, self.auth) if claude_blocked else c
 
-    def _pick_engine(self, ops: bool) -> DE.Choice:
-        usage: dict = {}
-        if self.engine == DE.AUTO and not ops:      # only auto needs quota (explicit engine / ops do not read the state file)
-            try:
-                usage = self.claude_usage() or {}
-            except (OSError, ValueError, TypeError):
-                usage = {}
-        has = None
-        if self.auth is not None and self.engine == DE.AUTO and not ops:
-            try:
-                has = self.auth.pick() is not None
-            except (OSError, RuntimeError, ValueError, KeyError):   # accounts unreadable = undecidable, treat as "unknown" (never switch engines because of it)
-                has = None
-        return DE.choose(self.engine, ops=ops, usage=usage, accounts=DE.claude_accounts(),
-                         claude_has_account=has, codex_ready=self.codex_ready)
+    def _pick_engine(self, ops: bool, skip: frozenset = frozenset()) -> DE.Choice:
+        checked: dict[str, bool | None] = {"has": None}
+
+        def probe_claude() -> tuple[bool, str]:
+            has, note = self._claude_probe_state()
+            checked["has"] = has
+            return (True, "") if has is not False else (False, note)
+
+        choice = DE.choose(self.engine, ops=ops, claude_ready=probe_claude, codex_ready=self.codex_ready,
+                           agy_ready=self.agy_ready, skip=skip, now=self._now())
+        return _with_wait_reasons(choice, self.auth) if checked["has"] is False else choice
+
+    def agy_fallback(self) -> str:
+        """Model to switch to when agy's model group is used up = tier agy.default (gemini); unreadable → no switch."""
+        from ..agents.modeltiers import ModelTierError, resolve
+        try:
+            return resolve("agy", "default").model
+        except ModelTierError:
+            return ""
+
+    def agy_ready(self) -> tuple[bool, str]:
+        """Can agy start a dev session: agy found and the pool can give a slot right now (look only, ⛔ no pick event). Pool error = unavailable."""
+        from . import agydev as AD
+        factory = (lambda: self.agy_auth_factory("_probe")) if self.agy_auth_factory else None
+        try:
+            return AD.ready(self.agy_bin, auth_factory=factory)
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError, ImportError) as e:
+            return False, f"precheck error: {type(e).__name__}: {str(e)[:120]}"
 
     def codex_ready(self) -> tuple[bool, str]:
         """Can codex start a dev session: codex binary found and an account that is not cooling. Read-only (never writes auth.json)."""
@@ -1300,46 +1792,10 @@ class Dispatcher:
         return True, ""
 
     def _dispatch(self, it: B.Item, agent: str, *, wt: Path | None, ops: bool) -> Outcome:
-        """From session start to close; anything not verified is first self-healed by code classification (`_heal`); if healed, dispatch another round;
+        """From session start to close (graph `dispatch-item`): anything not verified is first self-healed by code classification (`_heal`); if healed, dispatch another round;
         only what cannot be healed is pushed to Alex. Per-round details are in `_session`."""
-        extra = ""
-        acct_tries = 0
-        while True:
-            # park's gen = reopen count known when this round's session **started**: a reopen from before the start must not void this round's
-            # failure; an external reopen while it runs may void it (a human decided to redo). Never read it after the session ends
-            start_seen = self._park_seen(it)
-            out = self._session(it, agent, wt=wt, ops=ops, extra=extra)
-            if out.result == VERIFIED:
-                self._clear_faults(it.id)
-                return out
-            if out.result not in (UNVERIFIED, BLOCKED):
-                return out
-            # Account / engine broke: blame the account, not the item -> re-dispatch on another account / engine, never park. Not applicable (ops / foreign landing / human changed the status /
-            # reopen failed) -> None, park + self-heal as usual
-            if out.fault and (got := self._account_fault(it, out, wt, ops, acct_tries + 1)) is not None:
-                acct_tries += 1
-                done, it, extra = got
-                if done is not None:
-                    return done
-                continue
-            self._fault_sig.pop(it.id, None)   # last round's account fault was worked around: this close follows the self-heal verdict
-            park(out, seen=start_seen)
-            if not self.heal:
-                self._notify_human(it.id, out, SH.Decision("human", SH.HUMAN, "自愈关闭"))   # owner-facing note (Chinese)
-                return out
-            extra = self._heal(it, out, wt)
-            if not extra:
-                return out
-            try:                               # another round: unpark and put the item back to open (the session starts it)
-                unpark(it.id)
-                reopened = self._reopen(it.id, wt, "dispatch self-heal: one more round")
-            except (B.BacklogError, BD.DbError, OSError) as e:
-                self._notify_human(it.id, out, SH.Decision("human", SH.HUMAN, f"自愈要重开排期但失败:{str(e)[:120]}"))
-                return out
-            try:                               # next round's snapshot = the real item re-read (read_back from the source of truth): our own / external reopens during the run count as known
-                it = self.backlog_at(wt).read_back(it.id) or (seen_reopened_now(it) if reopened else it)
-            except (B.BacklogError, BD.DbError, OSError):   # unreadable: +1 only if we really reopened (conservative lower bound)
-                it = seen_reopened_now(it) if reopened else it
+        from . import dispatchflow as DF
+        return DF.ItemFlow(self, agent, wt, ops).run(it)
 
     # ---- account / engine broken (see docs/design/relay.md, "broken account") ----
     def _account_fault(self, it: B.Item, out: Outcome, wt: Path | None, ops: bool,
@@ -1367,7 +1823,21 @@ class Dispatcher:
                   cause=f.get("kind", ""), n=n, sig=sig)
         if n < ACCOUNT_RETRY_MAX:
             # re-dispatch: never change the item status (both open / doing can be started by the next session; one write fewer = one window fewer to overwrite a human's fresh decision)
-            self._avoid[it.id] = f.get("engine", "")
+            if f.get("stay_engine"):
+                # short rate limit (≤ leg_switch_s): sleep in slices outside the session until it lifts, re-read the item status, then pick_engine chooses as usual next round (switches across the Claude-first window / pool retirement)
+                wait_until = f.get("wait_until")
+                if isinstance(wait_until, (int, float)):
+                    while (left := wait_until - self._now()) > 0:
+                        self.sleep(min(60.0, left))
+                    try:
+                        cur = self.backlog.read_back(it.id)
+                    except (B.BacklogError, BD.DbError, OSError):
+                        cur = None
+                    if cur is None or cur.status not in ("open", "doing"):
+                        log_event("account_fault_skipped", item=it.id, status=getattr(cur, "status", "?"))
+                        return None
+            else:
+                self._avoid[it.id] = f.get("engine", "")
             why = f"{f.get('engine', '')} account {f.get('account', '') or '?'}: {f.get('kind', '')}"
             return None, cur, ACCOUNT_SWITCH_PROMPT.format(why=why, id=it.id)
         # every account tried and still failing: put the item back to open and leave it (never park), hand to the queue breaker, never push Alex once per item
@@ -1442,96 +1912,44 @@ class Dispatcher:
             pass
 
     def _heal(self, it: B.Item, out: Outcome, wt: Path | None) -> str:
-        """Classify -> self-heal. Non-empty return = dispatch another round (the returned text is appended to the session prompt); empty = this item closes here (reported / backoff scheduled)."""
-        led = self.ledger()
-        head = ""
-        if wt is not None:
-            rc, o = self.git(wt, "rev-parse", "--verify", "-q", "HEAD^{commit}")
-            head = o.strip() if rc == 0 else ""
-        more = self._live_extra(out.detail, wt)            # "awaiting live test" text: re-check the service / review that verify skipped for blocked items
-        if more:
-            out = replace(out, detail=out.detail + "(另:" + ";".join(t for _, t in more) + ")")   # 「(另:」 = "also:", split on by selfheal
-        kinds = tuple(self._last_kinds) + tuple(k for k, _ in more)
-        d = SH.decide(it.id, out.detail, led, problem_kinds=kinds, head=head, human_probe=self.human_probe)
-        log_event("heal_decision", item=it.id, action=d.action, cause=d.kind, note=d.note, fault=d.fid)
-        if d.action == "redispatch":
-            led.daily("healed", item=it.id, what=d.note)
-            if d.kind == SH.REVIEW:
-                return HEAL_REVIEW_PROMPT.format(id=it.id, detail=out.detail[:900])
-            if d.kind == SH.PROCESS:             # include last block text verbatim + each gate's proper path
-                table = PROCESS_HINT if wt is not None else {**PROCESS_HINT, **PROCESS_HINT_SHARED_TREE}
-                hints = "\n".join(f"- {g}:{table[g]}" for g in SH.gates_for(out.detail, kinds) if g in table)
-                return HEAL_PROCESS_PROMPT.format(note=d.note, detail=out.detail[:2000], hints=hints)
-            return HEAL_GENERIC_PROMPT.format(id=it.id, detail=out.detail[:600])
-        if d.action == "deploy":
-            ok, what = self._run_deploy(out.detail, wt)
-            if not ok and what.startswith(DEPLOY_BUSY):   # service busy, not restarted != deploy failure: schedule a delayed retry, never push Alex
-                rec = led.busy_beat(d.fid) if d.fid else {}
-                if "另有要 Alex 做的" in d.note:             # selfheal marker "Alex also has something to do": report human items anyway (never swallowed by the delayed retry); restart after he reopens
-                    d = SH.Decision("human", SH.DEPLOY, d.note, tried=[f"{DEPLOY_BUSY},这次没能重启"], fid=d.fid)
-                elif rec.get("busy", 0) >= DEPLOY_BUSY_MAX:
-                    d = SH.Decision("human", SH.DEPLOY, f"服务连续 {rec['busy']} 次都在忙,一直没能重启",   # owner-facing notes below stay Chinese
-                                    tried=[f"等忙完再重启 {rec['busy']} 次"], fid=d.fid)
-                else:
-                    at = (datetime.now(timezone.utc) + timedelta(minutes=DEPLOY_BUSY_RETRY_MIN)).isoformat(timespec="seconds")
-                    d = SH.Decision("retry_later", SH.DEPLOY, f"{DEPLOY_BUSY},{DEPLOY_BUSY_RETRY_MIN} 分钟后自动重试部署",
-                                    retry_at=at, fid=d.fid)
-            elif not ok:
-                d = SH.Decision("human", SH.DEPLOY, "自动执行部署步骤没过(读回仍不对)", tried=[what], fid=d.fid)
-            elif "另有要 Alex 做的" in d.note:
-                led.daily("healed", item=it.id, what=what)
-                d = SH.Decision("human", SH.DEPLOY, d.note, tried=[what], fid=d.fid)   # deploy done; still report the remaining human asks
-            else:
-                led.daily("healed", item=it.id, what=what)
-                return HEAL_DEPLOY_PROMPT.format(id=it.id, what=what)
-        if d.action == "retry_later":
-            retry_set(it.id, d.retry_at)
-            self._handled.add(it.id)
-            led.daily("healed", item=it.id, what=d.note)
-            try:
-                unpark(it.id)
-                self._reopen(it.id, wt, f"dispatch self-heal: {d.note}")
-            except (B.BacklogError, BD.DbError, OSError):
-                d = SH.Decision("human", SH.TRANSIENT, "退避重试要重开排期但失败", fid=d.fid)   # owner-facing
-            else:
-                if d.edge:                      # only a really scheduled backoff skips the consecutive-failure count (a failed reopen turned human still counts)
-                    self._edge.add(it.id)
-                return ""
-        if d.action == "fix":                    # blocker the main session can handle: hand to the fix session, never push Alex
-            d, prompt = self._run_fix(it, out, d)
-            if prompt:
-                led.daily("healed", item=it.id, what=f"修复会话处理了主会话侧卡点:{d.note}")   # daily digest for the owner (Chinese)
-                return prompt
-        if d.action == "await_live":             # only real-world acceptance is missing: do not report "stuck"; say in one plain sentence what to check next time
-            self._edge.add(it.id)
-            self._handled.add(it.id)
-            log_event("heal_await_live", item=it.id, ask=d.ask, fault=d.fid)
-            try:
-                self.backlog.transition(it.id, "note", f"等实测:{d.ask}(代码已上线,只差真实事件验收;对就 done,不对就 reopen)")   # 「等实测:」 marker parsed by selfheal
-            except (B.BacklogError, BD.DbError, OSError) as e:
-                log_event("heal_note_failed", item=it.id, error=str(e)[:200])
-            if not d.reported and self.notify and self._notify_human(it.id, out, d) and d.fid:   # with notifications off, do not record it as reminded
-                led.mark_reported(d.fid)
+        """Classify -> self-heal (graph `dispatch-heal`). Non-empty return = dispatch another round (the returned text is appended to the session prompt);
+        empty = this item closes here (reported / backoff scheduled)."""
+        from . import dispatchflow as DF
+        return DF.HealFlow(self, it, wt).run(out)
+
+    def _heal_rebase(self, it: B.Item, out: Outcome, wt: Path, led: SH.Ledger) -> str:
+        """Recover while no worker is running. One abort per original tip and upstream."""
+        conflict = self._stalled_rebase
+        branch = branch_of(it.id)
+        if conflict is None or conflict.branch != f"refs/heads/{branch}":
             return ""
-        if d.action == "handoff" and d.kind == SH.FOREIGN:   # domain session landed changes it does not own: item -> blocked, handed to the main session
-            self._hold_foreign(it.id, out, d, wt)
+        fid = f"{it.id}:{RR.CAUSE}:{conflict.original}:{conflict.onto}"
+        try:
+            current = self.backlog_at(wt).read_back(it.id)
+        except (B.BacklogError, BD.DbError, OSError):
+            current = None
+        if current is None or current.status not in ("open", "doing"):
             return ""
-        if d.action == "handoff":                # machine-side blocker (persistent Cloudflare block / fix session failed too): hand to the main session, never push Alex
-            self._edge.add(it.id)
-            self._handoff(it.id, d, wt)
-            return ""
-        if d.action in ("human", "stall"):
-            sig = heal_sig(d, it.id, out.detail)
-            if sig:
-                self._fault_sig[it.id] = sig
-            if sig and self._queue_mode and sig == self._breaker_load()["sig"]:
-                # previous item was stuck at the same place: let the queue breaker speak once; never push once per item
-                self._tripped = {"sig": sig, "decision": d}
-                log_event("heal_same_fault", item=it.id, sig=sig)
-                return ""
-            if self._notify_human(it.id, out, d) and d.fid:
-                led.mark_reported(d.fid)
+        rec = led.beat(fid, it.id, RR.CAUSE, RR.BLOCK_NOTE)
+        if rec["beats"] == 1 and self._abort_rebase(out.session_id, wt, conflict, branch):
+            note = "已自动中止冲突中的 rebase，读回原分支和提交"   # owner-facing (daily digest), Chinese by design
+            log_event("heal_decision", item=it.id, action="redispatch", cause=RR.CAUSE, note=note, fault=fid)
+            led.daily("healed", item=it.id, what=note)
+            return ("\n[dispatch self-heal] The conflicted rebase was aborted and the original branch and commit verified as restored. "
+                    "Run git status first, then continue this item. If you rebase again, resolve conflicts before continuing.\n")
+        self._edge.add(it.id)
+        self._handoff(it.id, SH.Decision("handoff", SH.SESSION,
+                                        "rebase 恢复条件未满足或同一冲突再次出现，请核对 worktree 和已有解决结果",   # part of the Chinese handoff note
+                                        fid=fid), wt)
         return ""
+
+    def _abort_rebase(self, sid: str, wt: Path, conflict: RR.Conflict, branch: str) -> bool:
+        try:
+            with (R.session_dir(sid) / "relay.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return RR.abort(wt, conflict, branch)
+        except OSError:
+            return False
 
     def _park_seen(self, it: B.Item) -> B.Item:
         """Known snapshot for park (source of gen). DB mode (production) = read back from the main backlog source of truth; there is one source, so never take the max with the copy in hand (it may include outbox ops).
@@ -1664,6 +2082,7 @@ class Dispatcher:
         The note stays Chinese: it starts with the 「交主会话:」 (hand to main session:) marker that selfheal / the main session look for."""
         self._handled.add(item_id)
         how = ("主会话把卡点做完后 backlog reopen 即重派" if d.kind == SH.SESSION else
+               "前置做完后 backlog reopen 即重派" if d.kind == SH.WAIT else
                "查出口网络 / 手工 claude -p 试通后 backlog reopen 即重派")
         text = f"交主会话:{d.note};{'、'.join(d.tried)}。{how}"
         log_event("heal_handoff", item=item_id, cause=d.kind, note=d.note, fault=d.fid)
@@ -1742,55 +2161,16 @@ class Dispatcher:
                        RESULT_PLAIN, rewrite=self.notice_rewrite)
 
     def _drive(self, it: B.Item, rl: R.Relay, wt: Path | None, ops: bool = False, extra: str = "") -> Outcome:
-        cwd = wt if wt is not None else self.root
+        """One session round: first run → watch → verify → repair loop → close / leg switch (graph `dispatch-session`)."""
         self._last_kinds = ()
-        rl.on_timeout = lambda _rc, rnd: self._timeout_report(it, rl, wt, rnd)
-        note = CODEX_NOTE if getattr(rl, "codex", None) is not None else ""
-        from contextlib import nullcontext
-        with (rl.guard() if hasattr(rl, "guard") else nullcontext()):     # register the watch lock for the first run too, so `relay stop` can stop it
-            rc = self._first_run(rl, self.prompt(it, rl, wt) + note + extra, cwd)
-        R.log_event(rl.sdir, "dispatch_first_run", item=it.id, rc=rc)
-        if rc == -9:
-            self._timeout_report(it, rl, wt, 0)
-        sf = rl.session_file()
-        if sf is None:                    # the session never started: relay would wait forever for the session file, do not enter it
-            self._first_run_fault(rl, rc)
-            return Outcome(it.id, UNVERIFIED, f"会话没起来 rc={rc},看 {rl.sdir}/run-000.json", rl.session_id, agent=rl.agent)   # 「会话没起来」 (session did not start) is a selfheal TRANSIENT marker
-        # first run ended normally without a closing marker -> treat it as "our own resumed round"; relay nudges after 2 minutes instead of waiting for the nudge threshold
-        rl.own_last_uuid = (rl.state_of(sf) if hasattr(rl, "state_of") else Q.session_state(sf)).uuid
-        rl.proc_gone = rc < 0             # killed by a signal / hit the cap: the process is dead; even if the last entry is a tool call, resume with the short ENDED threshold
-        repairs = 0
-        while True:
-            why = self._watch(rl)         # rate limits / stalls are all handed to relay until a done / blocked marker
-            v = self.verify(it.id, wt, ops=ops)
-            if v.result == VERIFIED and not why.startswith(R.DONE):
-                v = Verdict(UNVERIFIED, f"item is done but relay ended with reason {why}")
-            elif v.result == UNVERIFIED and why.startswith(R.BLOCKED):
-                v = Verdict(BLOCKED, f"{why};{v.detail}", v.problems)
-            if not v.repairable or repairs >= self.max_repairs:     # if relay did not end with done, it cannot be repairable
-                break
-            repairs += 1                  # the session says done but verification failed: resume it with the failed checks, then verify again
-            R.log_event(rl.sdir, "dispatch_repair", item=it.id, round=repairs,
-                        problems=[p.line() for p in v.problems])
-            (rl.sdir / R.DONE).unlink(missing_ok=True)
-            tmpl = OPS_REPAIR_PROMPT if ops else REPAIR_PROMPT
-            rl.prompt = tmpl.format(
-                n=repairs, max=self.max_repairs, id=it.id, expert=it.expert,
-                problems="\n".join(f"- {p.line()}" + (f" → {hint.format(id=it.id)}" if (hint := _fix_hint(p.kind, ops)) else "")
-                                   for p in v.problems), done_cmd="{done_cmd}", block_cmd="{block_cmd}")
-            rl.kick = f"verify_repair_{repairs}"
-        result, detail = v.result, v.detail
-        self._last_kinds = tuple(p.kind for p in v.problems)
-        if result == UNVERIFIED and repairs:
-            result, detail = BLOCKED, f"核验没过,修复 {repairs} 轮仍不过:{detail}"   # boilerplate stripped by selfheal (_BOILER)
-        if result == VERIFIED:
-            if not ops:
-                note = self.cleanup(it.id)
-                if note:
-                    detail = f"{detail} (cleanup: {note})"
-        elif not ops:
-            detail = f"{detail}(worktree 留着:{wt})"   # 「worktree 留着」 = "worktree kept"; stripped by selfheal (_BOILER)
-        return Outcome(it.id, result, detail, rl.session_id, agent=rl.agent)
+        self._stalled_rebase = None
+        from . import dispatchflow as DF
+        return DF.SessionFlow(self, it, rl, wt, ops, extra).run()
+
+    def _leg_outcome(self, it: B.Item, rl: R.Relay, wt: Path | None, ops: bool, detail: str) -> Outcome:
+        """Before a leg switch, verify and then decide whether to hand over to the next engine (graph `dispatch-leg`, the same two steps as in `dispatch-session`)."""
+        from . import dispatchflow as DF
+        return DF.SessionFlow(self, it, rl, wt, ops).leg(detail)
 
     def _first_run_fault(self, rl: R.Relay, rc: int) -> None:
         """Claude's first run exited because of the account (auth / revoked / out of credit) before writing a session file: report to the pool (cool this account) and leave a relay-style `fault`;
@@ -1810,20 +2190,27 @@ class Dispatcher:
                 err = False
             if not err and len(text.strip()) > CL.BANNER_MAX_CHARS:
                 return
-        k = CL.classify_failure(text)     # the pool's Claude vocabulary (session limit etc.) first; transient (Cloudflare) does not count as a broken account
-        kind = {"rate_limited": AF.LIMITED, "auth": AF.AUTH}.get(k) or ("" if k == "transient" else AF.account_fault(text))
-        if not kind:
+        k = CL.classify_failure(text)     # the pool's full-text verdict (claude family, session limit etc.) first; transient (Cloudflare) does not count as a broken account
+        kind = {"rate_limited": AF.LIMITED, "auth": AF.AUTH}.get(k) or ("" if k in ("transient", AF.UNKNOWN) else AF.account_fault(text))
+        if kind not in AF.FAULTS:        # "" (not an account problem) / unknown (pool unreachable, can't tell): ⛔ no account switch, no cooldown, ⛔ no fallback to a local vocabulary
+            if k == AF.UNKNOWN or kind == AF.UNKNOWN:
+                R.log_event(rl.sdir, "account_fault_unknown", engine=DE.CLAUDE, note="pool verdict unreachable, no account fault decided")
             return
         auth = getattr(rl, "auth", None)
         account = getattr(auth, "account", "") if auth is not None else ""
+        until: float | None = None
+        if kind == AF.LIMITED:
+            now_dt = self.clock()
+            reset = Q.parse_banner_reset(text, now=now_dt)
+            # no readable reset time = report none (the pool decides), ⛔ don't hand the pool a guessed 1 hour as fact
+            until = reset.timestamp() if reset is not None and reset.timestamp() > now_dt.timestamp() else None
         if auth is not None and account:
-            from ..agents.cooldown import DEFAULT_LIMIT_S
             if kind == AF.LIMITED:
-                auth.limited(time.time() + DEFAULT_LIMIT_S, text[-160:])
+                auth.limited(until, text[-160:])
             else:
                 auth.auth_failed()
         rl.fault = {"engine": DE.CLAUDE, "account": account, "account_id": R.account_id(auth), "kind": kind,
-                    "detail": text[-300:]}
+                    "detail": text[-300:], **({"until": until} if until is not None else {})}
         R.log_event(rl.sdir, "account_fault", engine=DE.CLAUDE, account=account, cause=kind)
 
     def _watch(self, rl: R.Relay) -> str:
@@ -1834,7 +2221,7 @@ class Dispatcher:
             if why != R.ALREADY:
                 return why
             R.log_event(rl.sdir, "dispatch_relay_busy", note="another relay inside the session is watching; waiting for it to end or for a closing marker")
-            while R.lock_held(rl.sdir) and not R.marker(rl.sdir):
+            while (R.lock_held(rl.sdir) or rl.conv_busy()) and not R.marker(rl.sdir):
                 rl.sleep(R.POLL_SEC)
             mk = R.marker(rl.sdir)
             if mk:
@@ -1863,7 +2250,6 @@ class Dispatcher:
         Exited on rate limit / auth failure before writing a rollout (an account issue; the session does not exist yet so relay cannot take over) -> cool this account and start again on the next,
         until accounts run out (it used to record "session did not start" directly)."""
         from . import codexdev as CXD
-        from ..agents.cooldown import DEFAULT_LIMIT_S
         env = rl.codex.env({**R.child_env(), **rl.extra_env})
         rl.sdir.mkdir(parents=True, exist_ok=True)
         out = rl.sdir / "run-000.json"
@@ -1879,17 +2265,35 @@ class Dispatcher:
                 if key is None or key in tried:
                     R.log_event(rl.sdir, "dispatch_no_account", engine=DE.CODEX)
                     rl.fault = last or {"engine": DE.CODEX, "account": "", "kind": "no_account", "detail": "no usable account"}
-                    return -3
-                run_env.update(add)
+                    return LEG_RC if rl.leg_switch_s > 0 else -3      # auto: accounts used up → next engine (as agy's first round)
+                run_env = R.apply_env(run_env, add)       # empty value = strip that key (e.g. CODEX_API_KEY the pool says to strip)
                 tried.add(key)
                 R.log_event(rl.sdir, "dispatch_account", account=rl.auth.account, engine=DE.CODEX)
             # renew the dev credential only after the account wait, right before starting (renewing then sleeping could let it expire mid-run)
             if rl.before_run is not None and rl.before_run() is False:
                 R.log_event(rl.sdir, "before_run_failed", error="could not renew the dev credential")
                 return -4
+            # the account wait may have been long: trust and read back once more right before starting (the hook hash changes if the main clone pulled new hooks)
             try:
+                bad = rl.codex.trust_hooks()
+            except OSError as e:          # same as the other two call sites: a failed session-dir write becomes problem text too
+                bad = f"writing the Codex session dir failed: {type(e).__name__}: {str(e)[:120]}"
+            if bad:
+                R.log_event(rl.sdir, "codex_hooks_untrusted", detail=bad[:300])
+                rl.hooks_problem = bad    # used as the leg-switch reason (⛔ not reported as "no usable slot")
+                # no rl.fault: not an account problem, it would trip the account breaker; non-auto goes "session did not start" to self-heal
+                return LEG_RC if rl.leg_switch_s > 0 else HOOKS_RC
+            try:                          # wrap materialize only: other OSErrors from run_round must not read as credential not delivered
                 if rl.auth is not None and hasattr(rl.auth, "materialize"):
                     rl.auth.materialize()
+            except OSError as e:          # the pool's credential didn't reach this machine: this account didn't start, ⛔ not a broken account (don't report), ⛔ don't judge failure from the previous account's run-000.json
+                R.log_event(rl.sdir, "dispatch_cred_unavailable", account=rl.auth.account, error=str(e)[:200])
+                if hasattr(rl.auth, "after_run"):
+                    rl.auth.after_run()
+                if hasattr(rl.auth, "mark_unusable"):
+                    rl.auth.mark_unusable()      # avoid it and take the next (as runner NO_CRED); tried contains it, picking it again also stops
+                continue
+            try:
                 rc = CXD.run_round(rl.codex.first_argv(), prompt, run_env, cwd, out, self.run_timeout_sec)
             finally:
                 if rl.auth is not None and hasattr(rl.auth, "after_run"):
@@ -1897,6 +2301,8 @@ class Dispatcher:
             if rc == -2:
                 R.log_event(rl.sdir, "dispatch_spawn_failed", error=f"failed to start {rl.codex.codex_bin}")
             R.log_event(rl.sdir, "dispatch_codex_thread", thread=rl.codex.capture_thread(out) or "(not captured)")
+            if rl.binary_fault(rc):       # the local codex crashed (SIGILL): ⛔ no account cooldown / switch, dispatch switches engine
+                return rc
             fail, _ = CXD.run_failure(out)
             kind = CXD.CX.classify(fail) if fail else ""
             if rl.session_file() is not None or rl.auth is None or kind not in ("rate_limited", "auth"):
@@ -1905,14 +2311,79 @@ class Dispatcher:
             last = {"engine": DE.CODEX, "account": rl.auth.account, "account_id": R.account_id(rl.auth),
                     "kind": "limited" if kind == "rate_limited" else "auth", "detail": fail[-300:]}
             if kind == "rate_limited":
-                rl.auth.limited(rl.auth.now() + DEFAULT_LIMIT_S, fail[-160:])
+                rl.auth.limited(None, fail[-160:])
             else:
                 rl.auth.auth_failed()
 
+    def _first_run_agy(self, rl: R.Relay, prompt: str, cwd: Path) -> int:
+        """agy first round: pool picks a slot (auto with no slot → `LEG_RC` for the next engine; explicit agy → sleep until the pool's recovery time),
+        `agy --agent … -p` starts the session and records the conversation id agy issued. No slot switch on quota here: one Google account has one quota,
+        the session exists (conversations/<id>.db), relay judges it as LIMITED (leg switch in auto)."""
+        env = rl.codex.env({**R.child_env(), **rl.extra_env})
+        rl.sdir.mkdir(parents=True, exist_ok=True)
+        out = rl.sdir / "run-000.json"
+        if rl.auth is not None:
+            how = rl.wait_for_account()            # in auto (leg_switch_s>0) a too-long wait → "leg", ⛔ no sleeping while holding the lock
+            # use the env of the slot wait_for_account just picked (⛔ don't pick again: the pool records twice and may switch slots)
+            add = getattr(rl.auth, "last_env", None) if how == "ok" else None
+            if how == "ok" and add is None:
+                add = rl.auth.pick()
+            if how != "ok" or add is None:
+                R.log_event(rl.sdir, "dispatch_no_account", engine=DE.AGY, how=how,
+                            why=str(getattr(rl.auth, "wait_reason", ""))[:200])
+                return LEG_RC if rl.leg_switch_s > 0 else -3
+            env = R.apply_env(env, add)
+            R.log_event(rl.sdir, "dispatch_account", account=rl.auth.account, engine=DE.AGY)
+        if bad := self._agy_worktree_problem(cwd):     # the account wait may have been long: check the gate again before starting
+            R.log_event(rl.sdir, "agy_hooks_missing", detail=bad[:300])
+            return -2
+        if rl.before_run is not None and rl.before_run() is False:
+            R.log_event(rl.sdir, "before_run_failed", error="could not renew the dev credential")
+            return -4
+        for _ in range(2):
+            rc = rl.codex.run_round(rl.codex.first_argv(prompt), prompt, env, cwd, out, self.run_timeout_sec)
+            if rc == -2:
+                R.log_event(rl.sdir, "dispatch_spawn_failed", error=f"failed to start {rl.codex.agy_bin}")
+            R.log_event(rl.sdir, "dispatch_agy_conversation", conversation=rl.codex.capture(out) or "(not captured)")
+            if rc in (-2, -9) or rl.session_file() is not None:
+                return rc
+            # no conversation db (first model call refused): relay can't take over, report quota / auth to the pool here and switch leg
+            st = rl.codex.state(None, out)
+            if st.state == Q.LIMITED and st.limit_type == rl.codex.MODEL_GROUP and rl.codex.switch_model():
+                R.log_event(rl.sdir, "agy_model_switch", model=rl.codex.model, detail=st.detail[-200:])
+                continue                  # only the Claude/GPT model group is used up: retry with gemini (⛔ don't cool the whole slot)
+            return self._agy_first_fault(rl, st, rc)
+        return rc
+
+    def _agy_first_fault(self, rl: R.Relay, st: Q.SessionState, rc: int) -> int:
+        from ..agents import acctfault as AF
+        auth = rl.auth
+        if auth is None or st.state not in (Q.LIMITED, Q.AUTH):
+            return rc
+        account = getattr(auth, "account", "")
+        account_id = R.account_id(auth)       # take before switching tickets: after the pool switches slot the ticket in hand is unused, the fault belongs to the slot that hit quota
+        if st.state == Q.LIMITED:
+            until = st.resets_at.timestamp() if st.resets_at else None      # unreadable = report no time (the pool decides)
+            if st.limit_type != getattr(rl.codex, "MODEL_GROUP", ""):
+                auth.limited(until, st.detail[-160:])
+            if rl.leg_switch_s > 0:
+                R.log_event(rl.sdir, "leg_switch", engine=DE.AGY, detail=st.detail[-200:])
+                return LEG_RC
+        else:
+            auth.auth_failed()
+        kind = AF.LIMITED if st.state == Q.LIMITED else AF.AUTH
+        rl.fault = {"engine": DE.AGY, "account": account, "account_id": account_id, "kind": kind,
+                    "detail": st.detail[-300:]}
+        R.log_event(rl.sdir, "account_fault", engine=DE.AGY, account=account, cause=kind)
+        return rc
+
     def _first_run(self, rl: R.Relay, prompt: str, cwd: Path) -> int:
+        if getattr(rl, "engine", DE.CLAUDE) == DE.AGY:
+            return self._first_run_agy(rl, prompt, cwd)
         if getattr(rl, "codex", None) is not None:
             return self._first_run_codex(rl, prompt, cwd)
         cmd = [self.claude_bin, "-p", "--session-id", rl.session_id, "--agent", rl.agent,
+               *(["--agents", rl.agents_json] if getattr(rl, "agents_json", "") else []),
                *rl.model_args(),
                "--permission-mode", rl.permission_mode, "--output-format", "json", prompt]
         env = R.child_env()
@@ -1920,26 +2391,38 @@ class Dispatcher:
         env["CLAUDE_CONFIG_DIR"] = str(self.config_dir)
         rl.sdir.mkdir(parents=True, exist_ok=True)
         if self.auth is not None:         # managed account: the token travels only via env; logs record only the account name
-            if rl.wait_for_account() != "ok" or (add := self.auth.pick()) is None:
-                R.log_event(rl.sdir, "dispatch_no_account")
+            how = rl.wait_for_account()
+            if how != "ok" or (add := self.auth.pick()) is None:
+                R.log_event(rl.sdir, "dispatch_no_account", engine=DE.CLAUDE, how=how)
+                if rl.leg_switch_s > 0:
+                    return LEG_RC
                 rl.fault = {"engine": DE.CLAUDE, "account": "", "kind": "no_account", "detail": "no usable account"}
                 return -3
             env.update(add)
             R.log_event(rl.sdir, "dispatch_account", account=self.auth.account)
+        output = rl.sdir / "run-000.json"
+        rc = None
+        started = True
         try:
-            with (rl.sdir / "run-000.json").open("w", encoding="utf-8") as out:
-                return subprocess.run(cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=out,
-                                      stderr=subprocess.STDOUT, timeout=self.run_timeout_sec).returncode
+            with output.open("w", encoding="utf-8") as out:
+                rc = R.run_claude(self.auth, cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                  stderr=subprocess.STDOUT, timeout=self.run_timeout_sec).returncode
         except subprocess.TimeoutExpired:
-            return -9
+            rc = -9
         except OSError as e:
             R.log_event(rl.sdir, "dispatch_spawn_failed", error=str(e))
-            return -2
+            rc, started = -2, False
+        finally:
+            if finish_round := getattr(self.auth, "finish_round", None):
+                finish_round(output, rc, model=rl.model, effort=rl.effort, started=started,
+                             complete=R.marker(rl.sdir) is not None)
+        return rc
 
     # ---- one at a time ----
     def run(self, item_id: str | None = None, max_items: int = 1) -> list[Outcome]:
         """With item_id, dispatch only that item; otherwise dispatch from the queue until nothing is left, the limit is hit, or MAX_CONSECUTIVE_FAILS consecutive failures.
         A failed item is already marked blocked + Bark in dispatch_one; the queue does not stop for it."""
+        importlib.import_module(".dispatchflow", __package__)   # load first: if code on disk changes while the resident process runs, ⛔ no mixed old / new modules
         sd = state_dir()
         sd.mkdir(parents=True, exist_ok=True)
         lock = (sd / LOCK).open("w")
@@ -1950,59 +2433,25 @@ class Dispatcher:
         lock.write(str(os.getpid()))
         lock.flush()
         outcomes: list[Outcome] = []
-        stopped = False
+        self._stopped, self._halt = False, ""
         xl = None
         try:
             xl, why = self._cross_host_lock()
             if why:
                 return [Outcome(item_id or "-", REFUSED, why)]
-            if item_id:
-                why = self._preflight(xl, self._peek(item_id))
-                outcomes.append(Outcome(item_id, DEFERRED, why) if why else self.dispatch_one(item_id))
-            else:
-                fails = 0
-                #: items dispatched this round -> reopen count at start + self-heal's own reopens: any excess = an external reopen
-                #: (main session reopened after manual cooldown clearing, including during dispatch) -> may be dispatched again this round
-                seen: dict[str, int] = {}
-                self._queue_mode = True
-                while len(outcomes) < max_items:
-                    if drained():
-                        log_event("drained", note="drained: not taking the next item")
-                        break
-                    # Write only after confirming the lock is alive: `_lock_problem` does not sleep and sits before `next_item` --
-                    # never the other way round (pick `next_item` first and break when nothing is selectable because only items with dead dependencies remain):
-                    # then `_propagate_blocked_deps` would never run and those items would stay open forever. Nor may the account/memory-sleeping
-                    # `_preflight` be used here -- the queue may have nothing dispatchable, and we should not sleep waiting for an account
-                    # (confirming the lock is alive before writing is required; sleeping for an account is not).
-                    if why := self._lock_problem(xl):
-                        outcomes.append(Outcome("-", DEFERRED, why))
-                        break
-                    self._propagate_blocked_deps()
-                    it = self.next_item(skip=seen)
-                    if it is None:
-                        break
-                    if why := self._preflight(xl, it):     # only here do the memory / account checks that may sleep
-                        outcomes.append(Outcome(it.id, DEFERRED, why))     # deferral is not a failure and not parked; next tick retries
-                        break
-                    g0, own0 = reopen_gen(it), self._own_reopens.get(it.id, 0)
-                    self._edge.discard(it.id)
-                    outcomes.append(self.dispatch_one(it.id))
-                    seen[it.id] = g0 + self._own_reopens.get(it.id, 0) - own0      # count at start + self-heal's own reopens
-                    if it.id not in self._edge and self._breaker_check(it, outcomes[-1]):
-                        break              # same fault across several items: dispatch stopped and Alex DMed once; never keep burning items
-                    if it.id in self._edge:        # stuck on egress network (Cloudflare): backed off / handed to the main session, not a consecutive failure (stopping the queue pushes Alex)
-                        continue
-                    fails = 0 if outcomes[-1].result == VERIFIED else fails + 1
-                    if fails >= MAX_CONSECUTIVE_FAILS:
-                        stopped = True     # several failures in a row usually means a broken environment: stop and wait for a human
-                        break
+            self._xl = xl
+            self._run_locked(xl, item_id, max_items, outcomes)
+        except BD.DbError as e:                  # DB dropped or refused while reading queue / drain (incl. DS.StateDown): stop dispatching and alert (⛔ no fallback to local files)
+            outcomes.append(Outcome(item_id or "-", DEFERRED, self._state_down(e)))
         finally:
+            self._xl = None
             if xl is not None:
                 xl.release()
             fcntl.flock(lock, fcntl.LOCK_UN)
             lock.close()
         # Blockers already reported / self-healed are not repeated in the summary; when the queue stops everything is listed, except domain dev gate backstop hits, which only go to the main session.
         # Summary titles below are owner-facing (Chinese by design).
+        stopped = self._stopped
         outcomes_to_tell = ([o for o in outcomes if o.item not in self._foreign] if stopped else
                             [o for o in outcomes if o.item not in self._handled])
         if outcomes_to_tell and self.notify and any(o.result != DEFERRED for o in outcomes_to_tell):
@@ -2011,6 +2460,60 @@ class Dispatcher:
                      "都做完了" if ok else "跑完了,有几条要你看")
             R.push_passive("Gideon 派活:" + title, self._summary(outcomes_to_tell, title), category="dispatch")
         return outcomes
+
+    def _run_locked(self, xl, item_id: str | None, max_items: int, outcomes: list[Outcome]) -> None:
+        """Dispatch loop after `run()` holds the local and cross-host locks, results appended to outcomes (state DB drop raises DS.StateDown, caught by run)."""
+        if item_id:
+            why = self._preflight(xl, self._peek(item_id))
+            outcomes.append(Outcome(item_id, DEFERRED, why) if why
+                            else self._audited(item_id, lambda: self.dispatch_one(item_id)))
+            _release_auth(self.auth)
+        else:
+            fails = 0
+            #: items dispatched this round -> reopen count at start + self-heal's own reopens: any excess = an external reopen
+            #: (main session reopened after manual cooldown clearing, including during dispatch) -> may be dispatched again this round
+            seen: dict[str, int] = {}
+            self._queue_mode = True
+            while len(outcomes) < max_items:
+                if drained():
+                    log_event("drained", note="drained: not taking the next item")
+                    break
+                # Write only after confirming the lock is alive: `_lock_problem` does not sleep and sits before `next_item` --
+                # never the other way round (pick `next_item` first and break when nothing is selectable because only items with dead dependencies remain):
+                # then `_propagate_blocked_deps` would never run and those items would stay open forever. Nor may the account/memory-sleeping
+                # `_preflight` be used here -- the queue may have nothing dispatchable, and we should not sleep waiting for an account
+                # (confirming the lock is alive before writing is required; sleeping for an account is not).
+                if why := self._lock_problem(xl):
+                    outcomes.append(Outcome("-", DEFERRED, why))
+                    break
+                self._propagate_blocked_deps()
+                it = self.next_item(skip=seen)
+                if it is None:
+                    break
+                if why := self._preflight(xl, it):     # only here do the memory / account checks that may sleep
+                    outcomes.append(Outcome(it.id, DEFERRED, why))     # deferral is not a failure and not parked; next tick retries
+                    break
+                g0, own0 = reopen_gen(it), self._own_reopens.get(it.id, 0)
+                self._edge.discard(it.id)
+                self._fresh = it.id
+                try:
+                    outcomes.append(self._audited(it.id, lambda: self.dispatch_one(it.id)))
+                finally:
+                    _release_auth(self.auth)   # ticket kept by the precheck for this item: return it too if no session started (early return)
+                seen[it.id] = g0 + self._own_reopens.get(it.id, 0) - own0      # count at start + self-heal's own reopens
+                if self._halt:                 # state DB dropped / claim refused (another item dispatching, drained): take no more
+                    break
+                if it.id in self._claim_skip:  # status changed by someone at claim time: no session started, not a failure, not for the breaker
+                    self._claim_skip.discard(it.id)
+                    continue
+                if it.id not in self._edge and self._breaker_check(it, outcomes[-1]):
+                    break              # same fault across several items: dispatch stopped and Alex DMed once, ⛔ don't keep burning items
+                if it.id in self._edge:        # stuck on egress network (Cloudflare): backed off / handed to the main session, not a consecutive failure (stopping the queue pushes Alex)
+                    continue
+                fails = 0 if outcomes[-1].result == VERIFIED else fails + 1
+                if fails >= MAX_CONSECUTIVE_FAILS:
+                    self._stopped = True     # several failures in a row usually means a broken environment: stop and wait for a human
+                    break
 
     def _cross_host_lock(self) -> tuple[object | None, str]:
         """-> (acquired lock or None, refusal reason); file mode has no cross-host lock -> (None, "")."""
@@ -2041,48 +2544,215 @@ class Dispatcher:
             return None
 
     def needs_claude(self, it: B.Item | None) -> bool:
-        """Will this item use Claude and need a Claude account: codex requested and not an ops item -> no; auto with all Claude accounts cooling but
-        codex usable -> no (it switches to codex); ops items only use claude -> yes."""
-        ops = it is not None and it.kind == OPS_KIND
-        if not ops and it is not None and (wt := worktree_dir(it.id)).exists() and self._codex_worktree_problem(wt):
-            return True                   # a reused old worktree cannot start codex and falls back to claude
-        if self.engine == DE.CODEX and not ops:
+        """Will this item use Claude and need to wait for a Claude account: agy / codex requested (non-ops) -> no; in auto with agy usable -> no (ops too);
+        with agy unusable, code items look at codex and ops items need claude; a reused old worktree that can't start that engine also needs it.
+        Pool says Claude is retired (no usable account) and claude wasn't requested explicitly → always False (don't block the queue head, let _session proceed or BLOCK)."""
+        if self.engine == DE.CLAUDE or (it is not None and EX.for_item(it) is not None):
+            return True      # external-repo items only run on Claude
+        if DE.claude_gone():
             return False
-        return not (self.engine == DE.AUTO and not ops and self.codex_ready()[0])
+        ops = it is not None and it.kind == OPS_KIND
+        if self.engine == DE.AUTO and DE.CLAUDE not in DE.order_for(ops=ops, now=self._now()):
+            return False      # Claude removed from the online order: ⛔ don't wait for its accounts
+        # ops items run at the repo root (_session's cwd); code items check a reused old worktree (can't start that engine → falls back to claude)
+        wt = self.root if ops else (worktree_dir(it.id) if it is not None else None)
+        old = ops or (wt is not None and wt.exists())
+        agy_bad = bool(old and wt is not None and self._agy_worktree_problem(wt))
+        if self.engine == DE.AGY:
+            return agy_bad
+        if self.engine == DE.CODEX and not ops:
+            return bool(old and self._codex_worktree_problem(wt))
+        if self.engine not in (DE.AUTO, DE.CODEX):     # explicit codex ops item: choose uses the auto ops order (agy → claude)
+            return True
+        if not agy_bad and self.agy_ready()[0]:          # auto: don't use Claude if agy works (ops too)
+            return False
+        if ops:
+            return True
+        return bool(old and self._codex_worktree_problem(wt)) or not self.codex_ready()[0]
+
+    def _scratch_problem(self) -> str:
+        """External-disk gate → why unusable; empty = go (incl. "this machine needs no external disk"). A fault alerts only once (`scratch.gate`)."""
+        if self.scratch_gate is not None:
+            return self.scratch_gate()
+        return SC.gate(stamp=state_dir() / SC.ALERT_FILE,
+                       push=lambda head, body: R.push_passive(head, body, category="dispatch"))
+
+    def _audited(self, item_id: str, call: Callable[[], "Outcome"]) -> "Outcome":
+        """Compare the main disk's temp dirs / Gideon state dir before and after one dispatch: new test / temp files are reported with path and source item.
+        Only on machines requiring the external disk; ⛔ doesn't change the verification result (like the review-debt hint), only logs an event and pushes once."""
+        if SC.configured_root() is None:
+            return call()
+        before = SC.snapshot()
+        try:
+            return call()
+        finally:
+            try:
+                found = SC.leaks(before, SC.snapshot())
+            except OSError:
+                found = []
+            if found:
+                log_event("scratch_leak", item=item_id, paths=found[:30], n=len(found))
+                if self.notify:
+                    # Chinese by design: push text the owner reads.
+                    R.push_passive("Gideon 派活:主硬盘冒出临时文件",
+                                   f"排期 {item_id} 派活期间,主硬盘上多了 {len(found)} 个本该落外接盘的条目"
+                                   "(也可能是同时在跑的别的 Gideon 任务写的):"
+                                   + ";".join(found[:8]) + (" …" if len(found) > 8 else ""), category="dispatch")
 
     def _preflight(self, xl, it: B.Item | None = None) -> str:
         """Before each item: cross-host lock still held, enough memory, an account available (all cooling -> sleep until thaw instead of spinning). Returns the deferral reason; empty = go.
         it = the item to dispatch (decides whether it uses Claude, `needs_claude`); None = assume Claude."""
         if why := self._lock_problem(xl):
             return why
+        if why := self._scratch_problem():       # main disk holds software only: external disk unusable = don't dispatch, ⛔ no fallback to the main disk
+            log_event("deferred_scratch", why=why[:300])
+            return why
         mb = self.mem_probe()
-        if mb is not None and mb < MIN_FREE_MB:
-            log_event("deferred_low_memory", available_mb=mb, min_mb=MIN_FREE_MB)
-            return f"free memory {mb} MB < {MIN_FREE_MB} MB, deferred"
+        if mb is not None and mb < (need := DH.host_mem_need()):      # friday depends on how many dev-harness items are running
+            log_event("deferred_low_memory", available_mb=mb, min_mb=need)
+            return f"free memory {mb} MB < {need} MB, deferred"
         logged = False
         if self.auth is not None:
-            while self.auth.pick() is None:
+            while not _auth_available(self.auth, keep=True):   # the ticket obtained is kept for the item right after (released when run wraps up)
+                reasons = R.account_wait_reasons(self.auth)
                 if not self.needs_claude(it):     # codex requested / auto can switch to codex: do not sleep for a Claude account
-                    log_event("claude_cooling_use_codex", engine=self.engine, note="all Claude accounts cooling; this item uses codex, no sleep")
+                    log_event("claude_cooling_use_codex", engine=self.engine, wait_reasons=reasons,
+                              note="no usable account in the Claude pool right now; this item uses codex, no sleep")
                     break
                 free = self.auth.next_free_at()
+                if not logged and (free is not None or reasons):
+                    log_event("accounts_cooling", until=datetime_utc(free) if free is not None else None,
+                              wait_reasons=reasons)
+                    logged = True
                 if free is None:
                     return "no usable Claude account in the source of truth"
-                if not logged:
-                    log_event("accounts_cooling", until=datetime_utc(free))
-                    logged = True
                 # sleep in segments (each <= 60 s, then re-check): no oversleeping after lid close / hibernation; zero requests while waiting (only the local cooldown file and credential copy are read)
                 self.sleep(min(60.0, max(1.0, free - self.auth.now())))
         return ""
 
+    # ---- dispatch state read / write (in the DB → dispatchdb, otherwise the old files) ----
+    def _claim(self, it: B.Item, sid: str, rec: dict) -> str:
+        """Claim this item → empty string = claimed; otherwise why the session can't start (and sets `_halt`, the queue takes no more).
+        DB: `dispatch_claim` writes current item + backlog open → doing in one transaction (rev / status mismatch re-reads and retries, up to 3 times);
+        file: writes current.json (old behaviour, the session does `backlog start` itself)."""
+        try:
+            st = state_store(self.root)
+        except DS.StateDown as e:
+            return self._state_down(e)
+        if st is None:
+            sd = state_dir()
+            sd.mkdir(parents=True, exist_ok=True)
+            (sd / "current.json").write_text(json.dumps({"item": it.id, "session_id": sid, **rec}, ensure_ascii=False),
+                                             encoding="utf-8")
+            return ""
+        bl = self.backlog
+        takeover = self._xl is not None
+        got = ""
+        for _ in range(3):
+            try:
+                row = bl.db.row(it.id) if bl.db is not None else None
+                if row is None:
+                    return self._halt_with(f"claim {it.id}: not in the backlog DB")
+                cur = B.from_row(row)
+                if cur.status not in ("open", "doing"):     # just blocked / done / dropped outside: ⛔ don't overwrite a human's decision
+                    return self._halt_with(f"claim {it.id}: status is already {cur.status}", stop=False, item=it.id)
+                uid = new_row = None
+                if cur.status == "open":
+                    op = bl._op("start", it.id, f"dispatch claim (session {sid[:8]})")
+                    uid, new_row = op["uid"], B.item_row(B.apply_op(cur, op))
+                got = st.claim(it.id, sid, rec, expect=cur.status, uid=uid, base_rev=int(row["rev"]), row=new_row,
+                               takeover=takeover, new=self._fresh == it.id and cur.status == "open")
+            except DS.StateDown as e:
+                return self._state_down(e)
+            except (BD.DbError, B.BacklogError) as e:
+                return self._halt_with(f"claim {it.id} failed: {str(e)[:200]}")
+            if got == "claimed":
+                self._fresh = ""                   # later self-heal / account-switch rounds of this item aren't new: drain lets them finish
+                return ""
+            if got == "taken" or got.startswith("conflict:"):
+                self.sleep(1.0)
+                continue
+            break
+        if got == "drained":
+            return self._halt_with("draining: the DB was already drained at claim time, taking no new items")
+        if got.startswith("busy"):
+            return self._halt_with(f"another item is dispatching ({got.partition(':')[2] or 'someone is claiming'}), one at a time")
+        return self._halt_with(f"claim {it.id} failed: {got}")
+
+    def _halt_with(self, why: str, *, stop: bool = True, item: str = "") -> str:
+        if stop:
+            self._halt = why
+        elif item:
+            self._claim_skip.add(item)            # only this claim failed (status changed by someone): not a failure, queue continues
+        log_event("claim_refused", why=why)
+        return why
+
+    def _state_down(self, e: Exception) -> str:
+        why = f"dispatch state DB unreachable, dispatching stopped: {str(e)[:200]}"
+        self._halt = why
+        alert_state_down(str(e))
+        return why
+
+    def _release(self, item: str, sid: str, hist: dict | None) -> None:
+        """Clear the current item (only this item's, this session's) + write history; one transaction in the DB. DB unreachable: log to stdout, set `_halt` (queue stops),
+        the leftover current item in the DB is taken over at the next claim holding the cross-host lock."""
+        try:
+            st = state_store(self.root)
+            if st is not None:
+                st.release(item, sid, hist)
+                return
+        except (DS.StateDown, BD.DbError) as e:
+            self._state_down(e)
+            print(json.dumps({"lost_history": hist, "item": item, "session": sid}, ensure_ascii=False, default=str),
+                  flush=True)
+            return
+        (state_dir() / "current.json").unlink(missing_ok=True)
+        if hist is not None:
+            self._record("history", hist)
+
     def _record(self, kind: str, rec: dict) -> None:
+        """History only (the current item goes through `_claim` / `_release`). DB unreachable: print to stdout, set `_halt`."""
+        try:
+            st = state_store(self.root)
+            if st is not None:
+                st.add_history(rec)
+                return
+        except (DS.StateDown, BD.DbError) as e:
+            self._state_down(e)
+            print(json.dumps({"lost_history": rec}, ensure_ascii=False, default=str), flush=True)
+            return
         sd = state_dir()
         sd.mkdir(parents=True, exist_ok=True)
-        if kind == "current":
-            (sd / "current.json").write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
-        else:
-            with (sd / "history.jsonl").open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"at": R.now_utc().isoformat(timespec="seconds"), **rec}, ensure_ascii=False) + "\n")
+        with (sd / "history.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": R.now_utc().isoformat(timespec="seconds"), **rec}, ensure_ascii=False) + "\n")
+
+
+def _auth_available(auth, *, keep: bool = False) -> bool:
+    """Is there a Claude account to dispatch with. keep=True: the same process starts a session right away, keep the ticket for it (⛔ opening another would make the pool mark
+    same-account in-flight tickets as concurrent); `_session` / `run` return it via `_release_auth` at wrap-up."""
+    check = getattr(auth, "check", None)
+    return check(keep=keep) if check else auth.pick() is not None
+
+
+def _close_agy_ticket(auth, *, ok: bool) -> None:
+    """agy dev session wrap-up: if the session really started (note_started) → success returns the pool slot as `ok`, else `failed`. No-op if auth isn't an agy account object."""
+    if auth is None or not hasattr(auth, "note_started"):
+        return
+    auth.note_started()
+    if ok and hasattr(auth, "succeeded"):
+        auth.succeeded()
+    elif hasattr(auth, "release"):
+        auth.release()
+
+
+def _release_auth(auth) -> None:
+    if (release := getattr(auth, "release", None)) is not None:
+        release()
+
+
+def _with_wait_reasons(choice: DE.Choice, auth) -> DE.Choice:
+    reasons = R.account_wait_reasons(auth)
+    return replace(choice, facts={**choice.facts, "claude_wait_reasons": reasons}) if reasons else choice
 
 
 def account_sig(fault: dict) -> str:
@@ -2109,6 +2779,13 @@ def breaker_text(sig: str, items: list[str], n: int, out: Outcome, d: SH.Decisio
     if sig.startswith("account:"):
         engine, kind = sig.split(":", 1)[1].split(":", 1)[0], sig.rsplit(":", 1)[-1]
         f = out.fault or {}
+        if kind == "broken":              # the local program crashed (SIGILL): not an account problem, ⛔ don't say "account broken"
+            # Chinese by design: push text the owner reads.
+            return (f"Gideon 派活:本机 {engine} 程序跑不了,派活已暂停",
+                    f"卡在:这台机器上的 {engine} 一启动就崩(Illegal instruction),自动退回旧版本也没绕过去;号没坏。\n"
+                    f"要你做:让主会话在这台机器上装回一个能跑的 {engine} 版本(`bin/gideon-python services/codex_binary_guard/run.py "
+                    f"status` 看已装版本和钉住表)。\n派活已暂停(连着 {n} 次都撞上:{who};这些单已放回队列,没算它们卡住)。"
+                    "处理好后对系统机器人说「恢复派活」(或 `bin/gideon-dev dispatch resume`)。")
         name = f.get("account_id") or f.get("account") or ("号都" if kind == "no_account" else "本机登录的号")
         detail = f.get("detail", "") or out.detail
         ask = ("所有号都在冷却 / 不可用:看一眼号池(`bin/gideon agent status`)" if kind == "no_account"
@@ -2130,8 +2807,83 @@ def datetime_utc(ts: float) -> str:
 
 
 def log_event(kind: str, **fields) -> None:
-    """Queue-level events (deferral, drain, tick decisions) -> `<state dir>/dispatch/events.jsonl` + stdout (dispatch.log when in the background)."""
-    R.log_event(state_dir(), kind, **fields)
+    """Queue-level events (deferral, drain, tick decisions) -> the DB `dispatch_event` (once imported) or `<state dir>/dispatch/events.jsonl`,
+    plus stdout (dispatch.log when in the background). DB unreachable: stdout only (with state_down), ⛔ no falling back to the local file."""
+    try:
+        st = state_store()
+    except DS.StateDown as e:
+        st, fields = False, {**fields, "state_down": str(e)[:200]}
+    if st is None:
+        R.log_event(state_dir(), kind, **fields)
+        return
+    rec = json.loads(json.dumps(fields, ensure_ascii=False, default=str))
+    if st:
+        try:
+            st.add_event(kind, rec)
+        except BD.DbError as e:
+            rec["state_down"] = str(e)[:200]
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {kind} {json.dumps(rec, ensure_ascii=False)}", flush=True)
+
+
+STATE_DOWN_STAMP = "state-down.at"      # when this machine last pushed "dispatch state DB unreachable" (rate limit)
+STATE_DOWN_PUSH_EVERY_S = 3 * 3600
+
+
+def alert_state_down(why: str, *, now: float | None = None) -> bool:
+    """Dispatch state DB unreachable: stop and alert (push the owner, at most once per 3h per machine; ⛔ don't clear the limit on recovery, a flapping DB would push every tick). → pushed this time?"""
+    now = time.time() if now is None else now
+    p = state_dir() / STATE_DOWN_STAMP
+    try:
+        last = float(p.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        last = 0.0
+    log_event("state_down", error=why[:300])
+    if now - last < STATE_DOWN_PUSH_EVERY_S:
+        return False
+    # Chinese by design: push text the owner reads.
+    # Chinese by design: push text the owner reads.
+    if R.push_passive("Gideon 派活:状态库连不上,已停派",
+                      f"派活状态在群晖 gideon 库,连不上就不派(⛔ 退回本地文件各写各的):{why[:300]}。"
+                      "库恢复后下次 tick 自动续派。", category="dispatch"):
+        return False
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(str(now), encoding="utf-8")
+    return True
+
+
+def ensure_state_imported(root: Path | None = None) -> DS.ImportReport | None:
+    """Called by the dispatch machine's tick: DB mode, not imported yet, nothing running locally → import the old local files once (`Store.import_files`, one transaction +
+    old files renamed read-only only if the read-back counts match). → this run's report; nothing to import / running → None. Unreachable → DS.StateDown."""
+    root = root or C.REPO_ROOT
+    try:
+        st = DS.for_root(root)
+    except BD.DbError as e:
+        raise DS.StateDown(str(e)) from e
+    if st is None or not st.migrated() or st.active():     # not migrated (0031) = can't switch yet, file mode as before
+        return None
+    sd = state_dir()
+    sd.mkdir(parents=True, exist_ok=True)
+    with (sd / LOCK).open("a") as lock:           # same local lock as run(): no queue may write the old files during import
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        try:
+            with order_lock():                 # queue lock too: an order.txt written between read and rename must not be swallowed
+                rep = st.import_files(sd, execute=True)
+        except BD.SqlError as e:             # DB refused (whole transaction rolled back, files untouched): file mode as before, push the owner (Chinese by design)
+            rep = DS.ImportReport("failed", problem=f"导入被库拒了(已整体回滚,旧文件没动):{str(e)[:300]}")
+        except OSError as e:                 # in the DB and read back fine, only renaming / chmod of the old files failed: DB wins, push for cleanup
+            rep = DS.ImportReport("imported", problem=f"已导入并读回,但旧文件改名留底失败:{e}")
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    _STATE.pop(_state_key(root), None)
+    if rep.problem:
+        # Chinese by design: push text the owner reads.
+        R.push_passive("Gideon 派活:状态导入读回不对", rep.problem[:400], category="dispatch")
+    log_event("state_imported", state=rep.state, batch=rep.batch, counts=rep.counts, renamed=rep.renamed,
+              problem=rep.problem)
+    return rep
 
 
 def _darwin_available_mb(runner=subprocess.run) -> int | None:
@@ -2157,11 +2909,27 @@ def available_mb() -> int | None:
     return _darwin_available_mb() if sys.platform == "darwin" else None
 
 
+def drain_note() -> str | None:
+    """Draining → the marker text ("<time> <reason>"); not draining → None. DB (once imported) or the drain file in the state dir; DB unreachable → DS.StateDown."""
+    st = state_store()
+    if st is not None:
+        return st.drain_note()
+    p = state_dir() / DRAIN
+    try:
+        return p.read_text(encoding="utf-8").strip() if p.exists() else None
+    except OSError:
+        return ""
+
+
 def drained() -> bool:
-    return (state_dir() / DRAIN).exists()
+    return drain_note() is not None
 
 
 def set_drain(on: bool, note: str = "") -> None:
+    st = state_store(fresh=True)
+    if st is not None:
+        st.set_drain(on, note)
+        return
     p = state_dir() / DRAIN
     if on:
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -2201,11 +2969,7 @@ def _release_reload_if_idle() -> None:
     (this process already started after the pull); if busy-ness cannot be determined, leave it for the next round."""
     if _running_or_unknown():
         return
-    p = state_dir() / DRAIN
-    try:
-        note = p.read_text(encoding="utf-8") if p.exists() else ""
-    except OSError:
-        return
+    note = drain_note() or ""
     if RELOAD_NOTE in note:
         set_drain(False)
         log_event("reload_cleared", note="code reloaded; drain cleared automatically")
@@ -2225,6 +2989,9 @@ def make_dispatcher(auth_mode: str = "", config_dir: str = "", **kw) -> Dispatch
     if kw.get("codex_bin", "codex") == "codex":
         kw["codex_bin"] = which("codex", "GIDEON_CODEX_BIN") or "codex"
     kw["engine"] = DE.requested(kw.get("engine", ""))   # CLI / tick default auto (overridable via env GIDEON_DEV_ENGINE)
+    if kw.get("agy_bin", "agy") == "agy":
+        from .agydev import agy_exe
+        kw["agy_bin"] = agy_exe()
     if mode == "managed":
         from ..agents.claude import SessionAuth
         return Dispatcher(auth=SessionAuth(), config_dir=SessionAuth.config_dir(), **kw)
@@ -2249,13 +3016,19 @@ def tick(max_items: int, spawn: Callable[[list[str]], int] | None = None, d: Dis
     Order: auto-clear a "reload drain" (this process already started after the pull, see `_release_reload_if_idle`) -> drain ->
     already running locally -> no auto items and no pending dependency cascade (`has_pending_dep_cascade`) -> memory -> accounts (only when there really is
     an item to dispatch; a pure cascade needs no account) -> cross-host lock (try and release; the started queue process holds it for real)."""
-    _release_reload_if_idle()
+    try:                                  # dispatch state is in the DB: unreachable → stop and alert, ⛔ no falling back to local files
+        _release_reload_if_idle()
+        ensure_state_imported()
+        paused = drained()
+    except BD.DbError as e:               # incl. DS.StateDown; a DB refusal also stops and alerts, ⛔ don't crash with a traceback
+        alert_state_down(str(e))
+        return 1, f"dispatch state DB unreachable, dispatching stopped: {str(e)[:200]}"
     try:                                  # daily digest of self-heals / recoveries (best effort, never blocks starting the queue)
         flush_unsent(SH.Ledger(state_dir()))
         send_daily_summary(SH.Ledger(state_dir()))
     except (OSError, ValueError, KeyError) as e:
         log_event("daily_summary_failed", error=str(e)[:160])
-    if drained():
+    if paused:
         return 0, "drained (dispatch drain), not starting"
     if running():
         return 0, "a dispatch is already running on this host"
@@ -2268,12 +3041,19 @@ def tick(max_items: int, spawn: Callable[[list[str]], int] | None = None, d: Dis
         # the two cases: a pure cascade starts no session, yet tight memory would defer it too and items with dead dependencies would stay
         # open -- the account check already skipped via `it is not None`; memory was the missing half).
         mb = d.mem_probe()
-        if mb is not None and mb < MIN_FREE_MB:
-            log_event("deferred_low_memory", available_mb=mb, min_mb=MIN_FREE_MB, by="tick")
-            return 0, f"free memory {mb} MB < {MIN_FREE_MB} MB, deferred"
-    if (it is not None and d.auth is not None and d.auth.pick() is None
+        if mb is not None and mb < (need := DH.host_mem_need()):
+            log_event("deferred_low_memory", available_mb=mb, min_mb=need, by="tick")
+            return 0, f"free memory {mb} MB < {need} MB, deferred"
+        if why := d._scratch_problem():        # external disk unusable: don't start the queue, alert once
+            log_event("deferred_scratch", why=why[:300], by="tick")
+            return 0, why
+    if (it is not None and d.auth is not None and not _auth_available(d.auth)
             and d.needs_claude(it)):     # this item uses codex (requested / auto can switch) -> start even if all Claude accounts are cooling
         free = d.auth.next_free_at()
+        reasons = R.account_wait_reasons(d.auth)
+        if free is not None or reasons:
+            log_event("accounts_cooling", until=datetime_utc(free) if free is not None else None,
+                      wait_reasons=reasons, by="tick")
         return 0, ("no usable Claude account in the source of truth" if free is None else f"all accounts cooling, earliest thaw {datetime_utc(free)}")
     xl, why = d._cross_host_lock()
     if why:
@@ -2564,20 +3344,70 @@ def running() -> bool:
     return R.lock_held(state_dir(), LOCK)
 
 
+def current_record() -> dict | None:
+    """Current item (DB `dispatch_current` or current.json); none → None. DB unreachable → DS.StateDown."""
+    st = state_store()
+    if st is not None:
+        return st.current()
+    try:
+        cur = json.loads((state_dir() / "current.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    return cur if isinstance(cur, dict) else None
+
+
+def dispatching() -> bool:
+    """Is anyone dispatching: the local lock; once state is in the DB also the holder of the DB cross-host lock (accurate on non-dispatch machines too). DB unreachable → DS.StateDown."""
+    if running():
+        return True
+    st = state_store()
+    return bool(st.holder()) if st is not None else False
+
+
+def state_in_db() -> bool:
+    """Dispatch state in the DB → every machine reads / writes the DB directly (⛔ no ssh forwarding to the dispatch machine); DB unreachable → DS.StateDown (caller errors, ⛔ not treated as not in the DB)."""
+    return state_store() is not None
+
+
 def status() -> dict:
+    """Dispatch state overview. In the DB: current item / drain / recent results read from the DB (same on every machine, ⛔ no forwarding), running = local lock or someone holds
+    the cross-host lock in the DB; DB unreachable → DS.StateDown (CLI errors, ⛔ don't pass off old local files)."""
     sd = state_dir()
+    st = state_store()
     out: dict = {"running": R.lock_held(sd, LOCK)}
-    if drained():
-        out["drain"] = (sd / DRAIN).read_text(encoding="utf-8").strip()
-    if (sd / "current.json").exists():
-        out["current"] = json.loads((sd / "current.json").read_text(encoding="utf-8"))
-        out["current"]["relay"] = R.status(out["current"]["session_id"]).get("session_state")
+    if st is not None:
+        out["state"] = "db"
+        if holder := st.holder():
+            out["running"], out["holder"] = True, holder
+        if (note := st.drain_note()) is not None:
+            out["drain"] = note
+        if cur := st.current():
+            out["current"] = cur
+            try:
+                here = R.session_dir(str(cur.get("session_id") or "")).exists()     # relay state visible only if the session is on this machine
+            except ValueError:
+                here = False
+            if here:
+                out["current"]["relay"] = R.status(cur["session_id"]).get("session_state")
+        recent = st.history(5)
+    else:
+        if (note := drain_note()) is not None:
+            out["drain"] = note
+        if (sd / "current.json").exists():
+            out["current"] = json.loads((sd / "current.json").read_text(encoding="utf-8"))
+            out["current"]["relay"] = R.status(out["current"]["session_id"]).get("session_state")
+        hist = sd / "history.jsonl"
+        recent = [json.loads(x) for x in hist.read_text(encoding="utf-8").splitlines()[-5:]] if hist.exists() else []
     if parked := sorted(parked_ids()):
         out["blocked"] = parked
-    wts = worktree_dir("x").parent
-    if wts.is_dir():
-        out["worktrees"] = sorted(p.name for p in wts.iterdir() if p.is_dir())
-    hist = sd / "history.jsonl"
-    if hist.exists():
-        out["recent"] = [json.loads(x) for x in hist.read_text(encoding="utf-8").splitlines()[-5:]]
+    names: list[str] = []
+    for i, wts in enumerate(worktree_bases()):
+        if i == 0:
+            names += sorted(p.name for p in wts.iterdir() if p.is_dir()) if wts.is_dir() else []
+        else:                       # on the external disk: listed with a timeout (⛔ don't let status hang when the disk refuses access)
+            names += SC.listdir_guard(wts) or []
+    if names:
+        out["worktrees"] = sorted(names)
+    if recent:
+        out["recent"] = recent
     return out

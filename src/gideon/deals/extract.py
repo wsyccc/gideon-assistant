@@ -18,7 +18,10 @@ import html
 import re
 from datetime import date, datetime
 from html.parser import HTMLParser
+from typing import Any
 from urllib.parse import urlparse
+
+from pydantic import BaseModel, ConfigDict, create_model
 
 from . import gate as G
 from . import jargon as J
@@ -39,8 +42,14 @@ TEXT_CAPS = {"merchant": 120, "title": 80, "content": 800, "conditions": 800, "r
 STEP_CAP = 1200
 #: Fields we try to fill when missing (others are left empty): conditions, reward, end date, the six steps
 WANTED = ("conditions", "reward", "end_day", *(f"steps.{k}" for k in K.STEP_KEYS))
-KEYS = ("offers", "lookups", "query")
-FILL_KEYS = ("fills",)
+KEYS = ("offers", "lookups", "queries")
+FILL_KEYS = ("judged", "fills")
+MAX_CONFLICTS = 6              # at most this many contradictions recorded per message
+MAX_DOUBTS = 3
+CONFLICT_FIELDS = (*(f for f in TEXT_FIELDS if f not in ("merchant", "title")), "start_day", "end_day",
+                   *(f"steps.{k}" for k in K.STEP_KEYS if k != "caveats"))      # caveats is where contradictions are written, ⛔ never cleared as a contradicted field itself
+IMAGE_MARK = "〔图片〕"
+IMAGE_UNREAD = "〔图片:内容没读到,可能有海报 / 截图里的信息〕"
 FENCE_RE = re.compile(r"<{3,}|>{3,}")
 URL_IN_TEXT_RE = re.compile(r"(?i)https?://[^\s<>\"'()\[\]{}「」,。]+")       # also match http:// so invented http links do not slip past the check
 RETRY_AT = "只交一个 JSON"     # marker in the (Chinese) prompts; retry notes are inserted before it
@@ -129,7 +138,8 @@ def chat_materials(chat: dict) -> list[dict]:
         except ValueError:
             return "时间不明"
     group = str(chat.get("group") or "?")
-    msgs = [m for m in chat.get("msgs") or [] if isinstance(m, dict) and str(m.get("text") or "").strip()]
+    msgs = [{**m, "text": str(m["text"]).replace(IMAGE_MARK, IMAGE_UNREAD)} for m in chat.get("msgs") or []
+            if isinstance(m, dict) and str(m.get("text") or "").strip()]
     if not msgs:
         raise ExtractError("chat chunk has no text")
     in_chunk = {str(m["svr"]) for m in msgs if str(m.get("svr") or "") not in ("", "0")}
@@ -144,8 +154,8 @@ def chat_materials(chat: dict) -> list[dict]:
         qseg = None
         if str(q.get("text") or "").strip():
             qfwd = bool(q.get("fwd"))                 # quoted message is itself a share / forward: not the author's words either
-            qseg = {"url": str(q.get("url") or url + "#引用"), "text": str(q["text"]), "at": q.get("at"), "fwd": qfwd,
-                    "own": "" if qfwd else str(q["text"]),
+            qseg = {"url": str(q.get("url") or url + "#引用"), "text": str(q["text"]).replace(IMAGE_MARK, IMAGE_UNREAD), "at": q.get("at"), "fwd": qfwd,
+                    "own": "" if qfwd else str(q["text"]).replace(IMAGE_MARK, IMAGE_UNREAD),
                     "label": f"微信群「{group}」{q.get('who') or '某群友'}({when(q.get('at'))},被下一段引用的原消息)"
                              + ("(转来的内容,不是本人的话)" if qfwd else "")}
         own = "" if m.get("fwd") else str(m.get("own") if m.get("own") is not None else m["text"])
@@ -285,6 +295,9 @@ PROMPT = """你是撸毛老手(信用卡开卡 / 升级奖励、银行开户奖�
 目录(node 只能从这里选;归不进具体对象的放 <类别>/other):
 {nodes}
 
+可以去查的来源(queries 里的 source 只能写这里的 id):
+{sources}
+
 库里相关目录下已有的条目(材料说的就是其中某一个 offer → same_as 写它的编号,⛔ 另建一条;都不是 → same_as 写 ""):
 {known}
 
@@ -300,16 +313,25 @@ PROMPT = """你是撸毛老手(信用卡开卡 / 升级奖励、银行开户奖�
 6. 步骤要具体到能照着办:apply 怎么申请(渠道 / 入口 / 要不要推荐);link 申请链接或推荐码(原文里的网址 / 码,原样抄);
    requirement 要满足的消费 / 存款条件(金额 + 期限);time_limit 时限;payout 奖励怎么到账、多久到;caveats 注意事项与常见坑
    (回复里的失败原因、资格限制、YMMV、封号 / 黑名单风险)。
-7. lookups:材料里出现过的、可能写着官方条款 / 活动细则的网址(最多 {max_lookups} 个,原样抄);query:还缺条件 / 奖励 / 截止日 /
-   步骤时,用来联网查官方条款的英文搜索词(≤ 8 个词:商家 + 卡 / 活动名,如 "Amex Delta Reserve welcome offer";⛔ 放人名、推荐码、
-   账号;词多了搜不准);都不缺就写 ""。
+7. lookups:材料里出现过的、可能写着官方条款 / 活动细则的网址(最多 {max_lookups} 个,原样抄)。
+   queries:还缺条件 / 奖励 / 截止日 / 步骤时,按来源分别查的查询 [{{"source": 来源 id, "q": 搜索词}}],最多 {max_queries} 条。
+   搜索词 = 商家 + 活动名 + 国家(≤ 10 个词,英文为主,中文来源可用中文,如 "Scotiabank One4all gift card bonus Canada"):
+   ⛔ 只拿缩写 / 黑话当搜索词(「SB」「Rove」会搜到缩写词典、同名家具店)—— 先按材料上下文(哪个群、加拿大还是美国、前后文)
+   还原成全称;按活动所在国家挑来源(加拿大 → redflagdeals / frugalflyer / official;美国 → uscardforum / doctorofcredit /
+   uscreditcards101 / official;中文长文 → mp-article);⛔ 放人名、推荐码、账号;都不缺就写 []。
 8. unsure:材料里读不懂、上面【黑话表】里也没有的黑话 / 缩写(只写那个词本身,最多 3 个;都懂给 [])。
+   doubts:表里写了几种意思、按上下文也判不准的词(写「词:可能是 A 或 B」,最多 {max_doubts} 条;判得准的 ⛔ 写),没有 []。
+9. conflicts:材料里对同一个 offer 的同一字段说法不一致(两个人给的奖励 / 门槛 / 截止日不同,或后面的回复推翻了前面):
+   [{{"offer": 第几个 offer(0 起), "field": "reward", "claims": [{{"n": 材料编号, "says": "那段材料里原样写的值"}}, 至少两个],
+   "point": "一句话说清矛盾点"}}],field 只能是 {conflict_fields};⛔ 自己挑一边当真:这个字段写你最有把握的那个,矛盾交给代码去官网 / 论坛核。没有矛盾 []。
+10. 材料里写「〔图片:内容没读到,可能有海报 / 截图里的信息〕」的是群里发的图片,内容还没读到:⛔ 当成没有图;
+   offer 缺的信息可能就在图里,缺的字段写空就行,别猜。
 
 只交一个 JSON 对象,不要别的文字:
 {{"offers": [{{"node": "telecom/rogers", "same_as": "", "merchant": "商家", "title": "≤40 字中文标题", "content": "一两句说清是什么",
 "conditions": "资格 / 限制", "reward": "奖励(照原文金额)", "reward_cad": null, "start_day": "", "end_day": "", "regions": ["CA"],
 "says_ended": false, "steps": {{"apply": "", "link": "", "requirement": "", "time_limit": "", "payout": "", "caveats": ""}},
-"src": {{"title": [1], "content": [1], "steps.apply": [1]}}}}], "lookups": [], "query": "", "unsure": []}}
+"src": {{"title": [1], "content": [1], "steps.apply": [1]}}}}], "lookups": [], "queries": [], "unsure": [], "doubts": [], "conflicts": []}}
 """
 
 FILL_PROMPT = """你是撸毛老手,在给 Alex 的撸毛知识库补全 offer 的缺失字段。今天是 {today}(家庭时区 America/Vancouver)。
@@ -325,13 +347,17 @@ FILL_PROMPT = """你是撸毛老手,在给 Alex 的撸毛知识库补全 offer �
 {materials}
 材料完>>>
 {glossary}
-要求:
-1. 只用这些材料补上面列出的缺失字段;⛔ 改已有的字段;材料里也没有的就不补;⛔ 猜、⛔ 用你自己的记忆补。
-2. 材料说的必须就是这条 offer(同一商家、同一活动);不确定是同一个就不补。
+{conflicts}要求:
+1. judged:每一段新材料(上面每个编号都要有一项)先判一次:{{"n": 编号, "same": true/false, "why": "≤ 30 字", "i": [第几条 offer]}}。same = 这段说的就是上面
+   某条 offer(同一商家、同一活动、同一个国家),i 写它说的是哪几条(只有一条 offer 可省略);搜到同名但不相干的(缩写词典、同名商店、别国的同名活动、很久以前已结束的老活动)same = false。
+   ⛔ same = false 的编号、或 i 不含那条 offer 的编号,在 fills / verdicts 里引。
+2. fills:只用 same = true 的材料补上面列出的缺失字段;⛔ 改已有的字段;材料里也没有的就不补;⛔ 猜、⛔ 用你自己的记忆补。
 3. 金额(连币种 / 单位)和日期必须在你引的那段材料里原样出现;日期写 YYYY-MM-DD;步骤要具体到能照着办。
+4. verdicts(只在上面有「说法矛盾」时):每条矛盾,新材料(官网 / 论坛 / 文章)能判出哪个对,就交 {{"c": 第几条矛盾(0 起), "value": "对的值",
+   "src": [编号]}};判不出就 ⛔ 写(代码会把它标成待核实)。
 
 只交一个 JSON 对象,不要别的文字:
-{{"fills": [{{"i": 0, "field": "end_day", "value": "2026-12-31", "src": [{first}]}}]}}
+{{"judged": [{{"n": {first}, "same": true, "why": "同一活动", "i": [0]}}], "fills": [{{"i": 0, "field": "end_day", "value": "2026-12-31", "src": [{first}]}}], "verdicts": []}}
 """
 
 
@@ -354,20 +380,30 @@ def known_table(known: dict[str, dict]) -> str:
     return "\n".join(rows)
 
 
-def prompt(mats: list[dict], cat, known: dict[str, dict], today: date) -> str:
-    """The jargon glossary only includes terms that appear in the materials (`jargon.block`)."""
+def prompt(mats: list[dict], cat, known: dict[str, dict], today: date, sources: str = "") -> str:
+    """The jargon glossary only includes terms that appear in the materials (`jargon.block`); sources = table of sources that can be queried (exsearch.source_table)."""
     text = material_text(mats)
     return PROMPT.format(today=today.isoformat(), materials=text, nodes=node_table(cat), known=known_table(known),
-                         max_offers=MAX_OFFERS, max_lookups=MAX_LOOKUPS, glossary=J.block(text))
+                         max_offers=MAX_OFFERS, max_lookups=MAX_LOOKUPS, glossary=J.block(text), sources=sources or "(没有登记)",
+                         max_queries=4, max_doubts=MAX_DOUBTS, conflict_fields=" / ".join(CONFLICT_FIELDS))
 
 
-def fill_prompt(offers: list[dict], gaps: dict[int, list[str]], mats: list[dict], today: date) -> str:
+def conflict_block(conflicts: list[dict]) -> str:
+    """The "contradictions" section of the fill prompt (none -> "")."""
+    if not conflicts:
+        return ""
+    rows = [f"- c={i}:第 {c['offer']} 条的 {c['field']}:{_fenced(c['point'])}(" + ";".join(f"〔{x['n']}〕说 {_fenced(x['says'])}" for x in c["claims"]) + ")"
+            for i, c in enumerate(conflicts)]
+    return "说法矛盾(要用新材料核):\n" + "\n".join(rows) + "\n\n"
+
+
+def fill_prompt(offers: list[dict], gaps: dict[int, list[str]], mats: list[dict], today: date, conflicts: list[dict] | None = None) -> str:
     import json
     shown = [{k: v for k, v in o.items() if k != "src"} for o in offers]
     return FILL_PROMPT.format(today=today.isoformat(), offers=_fenced(json.dumps(shown, ensure_ascii=False, indent=1)),
-                              gaps="\n".join(f"- i={i}:{'、'.join(fs)}" for i, fs in gaps.items()),
+                              gaps="\n".join(f"- i={i}:{'、'.join(fs)}" for i, fs in gaps.items()) or "(没有缺的字段)",
                               materials=material_text(mats), first=mats[0]["n"] if mats else 1,
-                              glossary=J.block(material_text(mats)))
+                              glossary=J.block(material_text(mats)), conflicts=conflict_block(conflicts or []))
 
 
 # ---------------------------------------------------------------- code checks
@@ -585,7 +621,60 @@ def check(data, mats: list[dict], cat, known: dict[str, dict], today: date | Non
         return "lookups 要是网址列表"
     if not isinstance(data.get("query", ""), str):
         return "query 要是一句英文搜索词或空字符串"
-    return None                 # bad lookup URLs / long queries are not rejected (they only pick pages to read): filtered in good_lookups / extract
+    if not isinstance(data.get("queries", []), list):
+        return "queries 要是 [{\"source\": 来源 id, \"q\": 搜索词}] 列表(不查就给 [])"
+    why = conflicts_problem(data.get("conflicts", []), offers, by_n)
+    if why:
+        return why
+    dbt = data.get("doubts", [])
+    if not isinstance(dbt, list) or len(dbt) > MAX_DOUBTS or not all(isinstance(x, str) and 0 < len(x) <= 120 for x in dbt):
+        return f"doubts 要是 ≤ {MAX_DOUBTS} 条、每条 ≤ 120 字的字符串列表(没有就给 [])"
+    return None                 # bad lookup URLs / queries (unregistered source, no merchant name) are not rejected (they only pick what to read): filtered in good_lookups / exsearch.plan
+
+
+def _flat(t: str) -> str:
+    return "".join(str(t or "").split()).casefold()
+
+
+def conflicts_problem(cs, offers: list, by_n: dict[int, dict]) -> str | None:
+    """Are the model's conflicts (contradicting claims) acceptable: real offer / field, at least two claims, each quote **really** in the cited material
+    (⛔ no invented contradiction to trigger online checking). Chinese by design: the reasons are fed back into the Chinese prompt."""
+    if not isinstance(cs, list) or len(cs) > MAX_CONFLICTS:
+        return f"conflicts 要是列表(≤ {MAX_CONFLICTS} 条;没有矛盾就给 [])"
+    seen_cf: set = set()
+    for k, c in enumerate(cs):
+        if not isinstance(c, dict):
+            return f"conflicts 第 {k + 1} 项要是对象"
+        if (c.get("offer"), c.get("field")) in seen_cf:
+            return f"conflicts 第 {k + 1} 项:同一条 offer 的同一个字段只许报一次矛盾(两个以上说法写进同一项的 claims)"
+        seen_cf.add((c.get("offer"), c.get("field")))
+        oi = c.get("offer")
+        if not isinstance(oi, int) or isinstance(oi, bool) or not 0 <= oi < len(offers):
+            return f"conflicts 第 {k + 1} 项的 offer 要是 0–{len(offers) - 1} 的整数"
+        if c.get("field") not in CONFLICT_FIELDS:
+            return f"conflicts 第 {k + 1} 项的 field 只能是 {' / '.join(CONFLICT_FIELDS)}"
+        cl = c.get("claims")
+        if not isinstance(cl, list) or len(cl) < 2 or not all(isinstance(x, dict) for x in cl):
+            return f"conflicts 第 {k + 1} 项的 claims 至少要两个说法 [{{\"n\": 材料编号, \"says\": 原话}}]"
+        says = []
+        for x in cl:
+            n, sy = x.get("n"), x.get("says")
+            if not isinstance(n, int) or isinstance(n, bool) or n not in by_n or not isinstance(sy, str) or not sy.strip() or len(sy) > 200:
+                return f"conflicts 第 {k + 1} 项有个说法的 n 不是存在的材料编号、或 says 不是 ≤ 200 字的非空字符串"
+            if _flat(sy) not in _flat(by_n[n]["text"]):
+                return f"conflicts 第 {k + 1} 项:〔{n}〕里没有「{sy[:30]}」这句原话(says 要原样抄)"
+            says.append(_flat(sy))
+        if len(set(says)) < 2:
+            return f"conflicts 第 {k + 1} 项:两个说法一样,不算矛盾"
+        if not isinstance(c.get("point"), str) or not c["point"].strip() or len(c["point"]) > 200:
+            return f"conflicts 第 {k + 1} 项的 point 要是 ≤ 200 字的一句话"
+    return None
+
+
+def clean_conflicts(cs) -> list[dict]:
+    """Checked conflicts -> tidied (only the needed keys)."""
+    return [{"offer": c["offer"], "field": c["field"], "point": " ".join(c["point"].split()),
+             "claims": [{"n": x["n"], "says": " ".join(x["says"].split())} for x in c["claims"]]} for c in cs or []]
 
 
 def good_lookups(lookups, mats: list[dict]) -> list[str]:
@@ -617,12 +706,80 @@ def missing(o: dict) -> list[str]:
     return [f for f in WANTED if f not in have]
 
 
-def check_fills(data, offers: list[dict], gaps: dict[int, list[str]], new: list[dict], today: date | None = None) -> str | None:
-    """Validate the fill pass: only originally missing fields, only citing the new materials, amounts / dates present
-    in the cited segment."""
+def judged_problem(data, by_n: dict[int, dict], n_offers: int = 1) -> tuple[str | None, dict[int, set[int]]]:
+    """judged: one entry {n, same, why, i} per new material; -> (problem, {number judged the same thing: which offers it is about (set of i)}).
+    same = true needs i (which offer the segment is about); may be omitted with a single offer (⛔ never fill B from a page about A)."""
+    j = data.get("judged")
+    if not isinstance(j, list):
+        return "judged 要是列表:每段新材料(〔%d〕起)都要判一项 {\"n\", \"same\", \"why\", \"i\"}" % (min(by_n) if by_n else 0), {}
+    seen, same = set(), {}
+    for k, x in enumerate(j):
+        n = x.get("n") if isinstance(x, dict) else None
+        if not isinstance(n, int) or isinstance(n, bool) or n not in by_n or n in seen or not isinstance(x.get("same"), bool):
+            return f"judged 第 {k + 1} 项:n 要是没判过的新材料编号、same 要是 true / false", {}
+        seen.add(n)
+        if x["same"]:
+            iv = x.get("i")
+            if iv is None and n_offers == 1:
+                iv = [0]
+            if isinstance(iv, int) and not isinstance(iv, bool):
+                iv = [iv]
+            if (not isinstance(iv, list) or not iv or not all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < n_offers for t in iv)):
+                return f"judged 第 {k + 1} 项:same = true 要写 i(这段说的是第几条 offer,0–{n_offers - 1} 的列表)", {}
+            same[n] = set(iv)
+    miss = sorted(set(by_n) - seen)
+    if miss:
+        return f"judged 少了〔{miss[0]}〕:每段新材料都要判是不是同一件事", {}
+    return None, same
+
+
+def check_verdicts(data, conflicts: list[dict], by_n: dict[int, dict], allowed: dict[int, set[int]], today: date | None = None,
+                   offers: list[dict] | None = None) -> str | None:
+    """verdicts (rulings on contradictions): c is in the conflict list, value non-empty, cited new materials judged same, value present in those segments (amounts / dates / URLs as in value_problem)."""
+    vs = data.get("verdicts", [])
+    if not isinstance(vs, list):
+        return "verdicts 要是列表(没有判决就给 [])"
+    seen = set()
+    for j, v in enumerate(vs):
+        if not isinstance(v, dict) or not isinstance(v.get("c"), int) or isinstance(v.get("c"), bool) or not 0 <= v["c"] < len(conflicts):
+            return f"verdicts 第 {j + 1} 项的 c 要是矛盾表里的编号(0–{len(conflicts) - 1})"
+        if v["c"] in seen:
+            return f"verdicts 里 c={v['c']} 写了两次"
+        seen.add(v["c"])
+        field, val = conflicts[v["c"]]["field"], v.get("value")
+        if not isinstance(val, str) or not val.strip() or len(val) > (STEP_CAP if field.startswith("steps.") else TEXT_CAPS.get(field, 40)):
+            return f"verdicts 第 {j + 1} 项的 value 要是非空字符串(不超长)"
+        ns = _int_list(v.get("src"))
+        oi = conflicts[v["c"]]["offer"]
+        if ns is None or any(oi not in allowed.get(n, ()) for n in ns):
+            return f"verdicts 第 {j + 1} 项的 src 要引判为同一件事(same = true、i 含 {oi},说的就是第 {oi} 条)的新材料编号"
+        why = value_problem(field, val, _src_text(by_n, ns), today)
+        if why:
+            return f"verdicts 第 {j + 1} 项({field}):{why}"
+        if offers and field in ("start_day", "end_day") and 0 <= oi < len(offers):
+            o = offers[oi]
+            other = _day(o.get("end_day" if field == "start_day" else "start_day", ""), "x")[0]
+            mine = date.fromisoformat(val)
+            if other and ((field == "end_day" and mine < other) or (field == "start_day" and mine > other)):
+                return f"verdicts 第 {j + 1} 项:判决后的 start_day 晚于 end_day"
+    return None
+
+
+def check_fills(data, offers: list[dict], gaps: dict[int, list[str]], new: list[dict], today: date | None = None, *,
+                conflicts: list[dict] | None = None, require_judged: bool = True) -> str | None:
+    """Validate the fill pass: each new material is first judged for being the same thing (judged); only originally missing fields, only citing new materials **judged the same**,
+    amounts / dates present in the cited segment; verdicts on contradictions may likewise only cite materials judged the same."""
     if not isinstance(data, dict) or not isinstance(data.get("fills"), list):
         return "要一个 JSON 对象,fills 是列表(没补到就给 [])"
     by_n = {m["n"]: m for m in new}
+    allowed = {n: set(range(len(offers))) for n in by_n}
+    if require_judged:
+        why, allowed = judged_problem(data, by_n, len(offers))
+        if why:
+            return why
+    why = check_verdicts(data, conflicts or [], by_n, allowed, today, offers)
+    if why:
+        return why
     seen = set()
     for j, f in enumerate(data["fills"]):
         if not isinstance(f, dict):
@@ -638,8 +795,8 @@ def check_fills(data, offers: list[dict], gaps: dict[int, list[str]], new: list[
         if not isinstance(v, str) or not v.strip() or len(v) > (STEP_CAP if field.startswith("steps.") else TEXT_CAPS.get(field, 40)):
             return f"fills 第 {j + 1} 项的 value 要是非空字符串(不超长)"
         ns = _int_list(f.get("src"))
-        if ns is None or any(n not in by_n for n in ns):
-            return f"fills 第 {j + 1} 项的 src 要引这次给的材料编号(〔{min(by_n) if by_n else '?'}〕起)"
+        if ns is None or any(i not in allowed.get(n, ()) for n in ns):
+            return f"fills 第 {j + 1} 项的 src 要引这次给的、判为同一件事(说的就是第 {i} 条)的材料编号(〔{min(by_n) if by_n else '?'}〕起;same = false 或 i 不含 {i} 的 ⛔ 引)"
         why = value_problem(field, v, _src_text(by_n, ns), today)
         if why:
             return f"fills 第 {j + 1} 项({field}):{why}"
@@ -648,6 +805,26 @@ def check_fills(data, offers: list[dict], gaps: dict[int, list[str]], new: list[
             sd, _ = _day(o.get("start_day", ""), "start_day")
             if sd and date.fromisoformat(v) < sd:
                 return f"fills 第 {j + 1} 项:end_day 早于这条的 start_day"
+    return _span_problem(data, offers, conflicts or [])
+
+
+def _span_problem(data, offers: list[dict], conflicts: list[dict]) -> str | None:
+    """fills and verdicts, each already checked, combined: one offer's start day must not be after its end day (changing one side each can invert them, and KB.put rejects the whole entry)."""
+    eff: dict[tuple[int, str], date] = {}
+    for f in data.get("fills") or []:
+        if f.get("field") in ("start_day", "end_day"):
+            eff[(f["i"], f["field"])] = date.fromisoformat(f["value"])
+    for v in data.get("verdicts") or []:
+        c = conflicts[v["c"]]
+        if c["field"] in ("start_day", "end_day"):
+            eff[(c["offer"], c["field"])] = date.fromisoformat(v["value"])
+    for i in sorted({i for i, _ in eff}):
+        if not 0 <= i < len(offers):
+            continue
+        sd = eff.get((i, "start_day")) or _day(offers[i].get("start_day", ""), "start_day")[0]
+        ed = eff.get((i, "end_day")) or _day(offers[i].get("end_day", ""), "end_day")[0]
+        if sd and ed and ed < sd:
+            return f"补全 / 判决合起来第 {i} 条的 end_day 早于 start_day"
     return None
 
 
@@ -664,7 +841,69 @@ def apply_fills(offers: list[dict], fills: list[dict]) -> list[dict]:
     return out
 
 
+def apply_verdicts(offers: list[dict], conflicts: list[dict], verdicts: list[dict]) -> tuple[list[dict], set[int]]:
+    """Write checked verdicts into offers (value and source both replaced) -> (new offers, ruled conflict numbers). ⛔ Does not modify the input."""
+    out = [{**o, "steps": dict(o.get("steps") or {}), "src": dict(o.get("src") or {})} for o in offers]
+    done = set()
+    for v in verdicts or []:
+        c = conflicts[v["c"]]
+        o, f = out[c["offer"]], c["field"]
+        if f.startswith("steps."):
+            o["steps"][f.removeprefix("steps.")] = v["value"]
+        else:
+            o[f] = v["value"]
+        o["src"][f] = list(v["src"])
+        if f == "reward":                                  # the reward wording changed: old CAD value and its source are void (⛔ no two numbers side by side)
+            o["reward_cad"] = None
+            o["src"].pop("reward_cad", None)
+        done.add(v["c"])
+    return out, done
+
+
+def _add_caveat(o: dict, line: str, src: list[int]) -> None:
+    old = str((o.get("steps") or {}).get("caveats") or "")
+    o["steps"]["caveats"] = (line + (" | " + old if old else ""))[:STEP_CAP]      # new warning first: only the old note gets cut when too long
+    o["src"]["steps.caveats"] = sorted({*(o["src"].get("steps.caveats") or []), *src})
+
+
+def settle_conflicts(offers: list[dict], conflicts: list[dict], resolved: set[int], doubts: list[str]) -> tuple[list[dict], list[dict]]:
+    """Unresolved contradictions: clear the disputed field (⛔ never keep one side's claim as fact), write the point and each
+    side's words into caveats, entry stays unverified; terms the model flagged as doubtful go into caveats too. -> (offers, conflict records)."""
+    out = [{**o, "steps": dict(o.get("steps") or {}), "src": dict(o.get("src") or {})} for o in offers]
+    recs = []
+    for i, c in enumerate(conflicts):
+        ok = i in resolved
+        recs.append({"field": c["field"], "point": c["point"], "claims": c["claims"], "resolved": ok})
+        if ok:
+            continue
+        o, f = out[c["offer"]], c["field"]
+        if f.startswith("steps."):
+            o["steps"].pop(f.removeprefix("steps."), None)
+        else:
+            o[f] = None if f == "reward_cad" else ""
+            if f == "reward":
+                o["reward_cad"] = None
+        o["src"].pop(f, None)
+        said = ";".join(f"〔{x['n']}〕说「{x['says'][:40]}」" for x in c["claims"])
+        _add_caveat(o, f"⚠待核实(说法矛盾,官网 / 论坛没核到,{f} 先留空):{c['point']}({said})", [x["n"] for x in c["claims"]])
+    for d in doubts or []:
+        for o in out:
+            _add_caveat(o, f"⚠存疑(词义按上下文判不准):{d}", [1])
+    return out, recs
+
+
 LS_RE = re.compile("[\u2028\u2029\x85]")          # splitlines breaks on these (and JSON does not escape them)
+
+
+def clean_json(v):
+    """Remove lone surrogates / U+2028 etc. from every string in the model's JSON (UTF-8 encoding on store would fail, line-split readback would break); keys and structure unchanged."""
+    if isinstance(v, str):
+        return _ls(v).encode("utf-8", "ignore").decode("utf-8")
+    if isinstance(v, list):
+        return [clean_json(x) for x in v]
+    if isinstance(v, dict):
+        return {k: clean_json(x) for k, x in v.items()}
+    return v
 
 
 def _ls(v):
@@ -696,42 +935,16 @@ def order_src(o: dict, by_n: dict[int, dict]) -> dict:
 
 # ---------------------------------------------------------------- one message end to end
 
-def extract(mats: list[dict], *, agent, cat, known: dict[str, dict], today: date, enrich=None, log=print) -> dict:
-    """Materials (already cloud_safe) -> {"ok", "why", "offers", "materials", "pages", "note", "fill_note"}.
-    agent(prompt, check, keys) -> (checked data | None, note); enrich(lookups, query, offers) -> [pages / search results]
-    ([] when nothing could be read). First pass fails -> ok=False (caller marks failed; no heuristic guessing); fill pass
-    fails -> still ok, missing fields are stored as NOT_FOUND."""
-    data, note = agent(prompt(mats, cat, known, today), lambda d: check(d, mats, cat, known, today), KEYS)
-    rec = {"ok": data is not None, "why": "" if data is not None else note, "note": note, "offers": [], "pages": [], "fill_note": "",
-           "materials": [{"n": m["n"], "url": m["url"], "label": m["label"][:200]} for m in mats]}
-    if data is None:
-        return rec
-    if isinstance(data.get("unsure"), list) and data["unsure"]:   # unknown jargon goes to the lookup queue (no network here)
-        rec["jargon"] = J.note_safe(data["unsure"], material_text(mats), task="deals-extract", log=log)
-    by_n = {m["n"]: m for m in mats}
-    offers = [order_src(normalize(o), by_n) for o in data["offers"]]
-    gaps = {i: missing(o) for i, o in enumerate(offers) if missing(o) and not o["says_ended"]}   # do not spend quota filling ended offers
-    if offers and gaps and enrich is not None:
-        try:
-            # Pass the query through untruncated: a half-cut email / number would escape redaction; enrich redacts and trims together
-            pages = [p for p in enrich(good_lookups(data.get("lookups"), mats), str(data.get("query") or ""), offers)
-                     if p.get("text")]
-        except Exception as e:  # fill is best effort: on fetch / search errors, store the first-pass result
-            log(f"fill pass failed: {type(e).__name__}: {str(e)[:160]}")
-            pages = []
-        rec["pages"] = [{k: p.get(k) for k in ("url", "title", "kind", "fetched_at")} for p in pages]
-        if pages:
-            new = cloud_safe(page_materials(pages, max(m["n"] for m in mats) + 1))
-            d2, n2 = agent(fill_prompt(offers, gaps, new, today), lambda d: check_fills(d, offers, gaps, new, today), FILL_KEYS)
-            rec["fill_note"] = n2
-            rec["materials"] += [{"n": m["n"], "url": m["url"], "label": m["label"][:200]} for m in new]
-            if d2 is not None:
-                nb = {m["n"]: m for m in new}
-                offers = [order_src(o, {**by_n, **nb}) for o in apply_fills(offers, [{**f, "value": _ls(f["value"])}
-                                                                                     for f in d2["fills"]])]
-                rec["fills"] = len(d2["fills"])
-    rec["offers"] = offers
-    return rec
+def extract(mats: list[dict], *, agent, cat, known: dict[str, dict], today: date, enrich=None, log=print, read_article=None,
+            registry=None, links=None, note_jargon=True, known_fn=None) -> dict:
+    """Materials (already cloud_safe) -> {"ok", "why", "offers", "materials", "pages", "note", "fill_note", ...}. The flow is a graph
+    (`extractflow.Flow`: pre-read forwarded articles -> extract -> search by source -> judge sameness and fill -> check contradictions -> close; doc deals-extract-search.md).
+    agent(prompt, check, keys) -> (checked data | None, note); enrich(lookups, query, offers[, queries=, trace=]) -> [pages / search results];
+    read_article(url) -> page dict (pre-reads WeChat official account / USCreditCards101 articles forwarded to the group). First pass fails -> ok=False (caller marks failed; no heuristic guessing);
+    fill pass fails -> still ok, missing fields are stored as NOT_FOUND."""
+    from . import extractflow as XF
+    return XF.run(mats, agent=agent, cat=cat, known=known, today=today, enrich=enrich, log=log, read_article=read_article,
+                  registry=registry, links=links, note_jargon=note_jargon, known_fn=known_fn)
 
 
 # ---------------------------------------------------------------- to KB.put arguments
@@ -808,43 +1021,64 @@ def _retry_note(text: str, why: str) -> str:
     return text + note if i < 0 else text[:i] + note + text[i:]
 
 
+def _reask_for(name: str, prompt: str, why: str) -> str:
+    """Prompt for asking again: the redacted rejection reason is appended; on the Claude tier, if it would exceed the single command-line argument limit, don't ask (return empty = fail here, ⛔ E2BIG)."""
+    from ..agents.high import scrub_for_cloud
+    text = _retry_note(prompt, scrub_for_cloud(why))
+    return "" if name == "claude" and len(text.encode()) > PROMPT_MAX_BYTES else text
+
+
+class ExtractOut(BaseModel):
+    """JSON from the first pass: the three top-level keys are required with the right types; other keys (conflicts / doubts / unsure / query ...) pass through and are checked item by item by `check`."""
+    model_config = ConfigDict(extra="allow")
+    offers: list[dict]
+    lookups: list
+    queries: list
+
+
+class FillOut(BaseModel):
+    """JSON from the fill pass: judged / fills required; verdicts etc. pass through and are checked by `check_fills`."""
+    model_config = ConfigDict(extra="allow")
+    judged: list[dict]
+    fills: list[dict]
+
+
+MODELS = {KEYS: ExtractOut, FILL_KEYS: FillOut}
+
+
 def make_agent(*, run_agent_fn=None, log=print, timeout_s: int = ATTEMPT_TIMEOUT_S):
     """-> agent(prompt, check, keys) -> (checked data | None, note).
     Chain exception: deals content skips Qwen and runs Codex (codex.default) -> Claude as fallback. Each tier of
     `runner.REVIEW_CHAIN` is called alone via `run_agent_fn(task, chain=(tier,))`, tier=default, tools=none (the code
-    reads and numbers the materials; the runner's Codex has no network). Output must pass check; on failure the reason
-    is appended to the prompt and the same tier retries (up to TIER_TRIES), then the next tier. If a tier produces no
-    result (unavailable / rate limited / timeout) move on immediately. The Claude tier is skipped when the prompt
-    exceeds PROMPT_MAX_BYTES (E2BIG). Prompts pass `scrub_for_cloud` before leaving the host (materials are already
-    cloud_safe). Notes stay Chinese: they embed the Chinese check reasons, match sibling extractors, and tests assert on them."""
+    reads and numbers the materials; the runner's Codex has no network). Output must pass the pydantic model (`ExtractOut` / `FillOut`: keys
+    complete, types right) and then check; on failure the reason is appended to the prompt and the same tier retries (up to TIER_TRIES, via
+    `runner.run_structured`), then the next tier. A tier with no result (unavailable / rate limited / timeout) moves on immediately.
+    The Claude tier is skipped when the prompt exceeds PROMPT_MAX_BYTES (E2BIG). Prompts pass `scrub_for_cloud` before leaving the host
+    (materials are already cloud_safe). Notes stay Chinese: they embed the Chinese check reasons, match sibling extractors, and tests assert on them."""
     def agent(text: str, check, keys):
         from ..agents.high import scrub_for_cloud
-        from ..agents.runner import REVIEW_CHAIN, AgentTask
-        fn = run_agent_fn
-        if fn is None:
-            from ..agents.runner import run_agent as fn
+        from ..agents.runner import REVIEW_CHAIN, AgentTask, active_chain, run_structured
+        model = MODELS.get(tuple(keys)) or create_model("DealsOut", __config__=ConfigDict(extra="allow"),
+                                                       **{k: (Any, ...) for k in keys})
         text, notes = scrub_for_cloud(text), []
-        shape = f"要一个 JSON 对象,键:{'、'.join(keys)}"      # fed back to the model
-        for name in REVIEW_CHAIN:
-            for k in range(TIER_TRIES):
-                if name == "claude" and len(text.encode()) > PROMPT_MAX_BYTES:
-                    notes.append(f"{name}:提示词 {len(text.encode())} 字节,超过命令行单参数能放的,没调")
-                    break
-                task = AgentTask(name="deals-extract", prompt=text, expect="json", required_keys=tuple(keys), tools="none",
-                                 timeout_sec=timeout_s, priority="background", tier="default", max_claude_attempts=2)
-                res = fn(task, chain=(name,))
-                st = res.attempts[-1].status if res.attempts else ""
-                if res.ok:
-                    why = check(res.data)
-                    if not why:
-                        return res.data, f"{name} 抽取" + (f"(第 {k + 1} 次)" if k else "") + (f";之前:{';'.join(notes)}" if notes else "")
-                elif st == "invalid_output":
-                    why = shape
-                else:                                   # tier unavailable / rate limited / timed out / crashed: retrying it is pointless, next tier
-                    notes.append(f"{name}:{res.summary()}"[:200])
-                    break
-                notes.append(f"{name}:不合格({why})"[:200])
-                text = _retry_note(text, scrub_for_cloud(why))
+        for name in active_chain(REVIEW_CHAIN):     # current order: codex -> agy -> claude (claude before agy until month end)
+            if name == "claude" and len(text.encode()) > PROMPT_MAX_BYTES:
+                notes.append(f"{name}:提示词 {len(text.encode())} 字节,超过命令行单参数能放的,没调")
+                continue
+            task = AgentTask(name="deals-extract", prompt=text, expect="json", required_keys=tuple(keys), tools="none",
+                             timeout_sec=timeout_s, priority="background", tier="default", max_claude_attempts=2)
+            res = run_structured(task, model, chain=(name,), retries=TIER_TRIES - 1, run_fn=run_agent_fn,
+                                 check=lambda v: check(v.model_dump(exclude_unset=True)),
+                                 reask=lambda p, why, n=name: _reask_for(n, p, why))
+            bad = res.rounds[:-1] if res.kind == "agent_failed" else res.rounds     # the no-result round is not a rejection; recorded separately below
+            notes += [scrub_for_cloud(f"{name}:不合格({' / '.join(r)})")[:200] for r in bad]      # reasons echo bad values: redact before notes / logs / records
+            if res.ok:
+                return (res.value.model_dump(exclude_unset=True),
+                        f"{name} 抽取" + (f"(第 {res.asks} 次)" if res.asks > 1 else "") + (f";之前:{';'.join(notes)}" if notes else ""))
+            if res.kind == "agent_failed":              # tier unavailable / rate limited / timed out / crashed: retrying it is pointless, next tier
+                notes.append(f"{name}:{'; '.join(res.errors)}"[:200])
+            if bad and bad[-1]:                         # this tier was rejected by code: carry the last reason to the next tier (⛔ don't let it repeat the mistake)
+                text = _retry_note(text, scrub_for_cloud(" / ".join(bad[-1])))
         log(f"model extraction failed: {';'.join(notes)}")
         return None, ";".join(notes) or "没有可用的模型档"
     return agent

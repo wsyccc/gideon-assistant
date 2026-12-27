@@ -130,10 +130,10 @@ def test_render_text_decodes_rich_tags():
 
 def test_item_title_excerpt_link():
     """Fails if item fields break (title = first body line, excerpt continues with links replaced, image count, topic URL, zsxq's own title when only images)."""
-    it = ZS.item(topic("55521454581511844", "Wells Fargo 开户 bonus 到账\n13 号 ach 1000,今天就到了 https://x.example/a",
+    it = ZS.item(topic("55500000000000001", "Wells Fargo 开户 bonus 到账\n13 号 ach 1000,今天就到了 https://x.example/a",
                        name="poster1", comments=3, images=2), GID)
-    assert it["id"] == "55521454581511844" and it["title"] == "Wells Fargo 开户 bonus 到账"
-    assert it["link"] == f"https://wx.zsxq.com/group/{GID}/topic/55521454581511844"
+    assert it["id"] == "55500000000000001" and it["title"] == "Wells Fargo 开户 bonus 到账"
+    assert it["link"] == f"https://wx.zsxq.com/group/{GID}/topic/55500000000000001"
     assert it["excerpt"] == "13 号 ach 1000,今天就到了 〔链接〕 〔2 张图〕" and it["author"] == "poster1"
     assert it["comments"] == 3 and "ach 1000" in it["text"] and it["categories"] == []
     only_img = ZS.item(topic("123456", "", images=1, title="成功!Perks 可以追踪到I..."), GID)
@@ -318,13 +318,61 @@ def test_reminders_pass_plain_gate_as_is():
         assert W.plain_problem(body) is None, body
         assert len(title) <= 80 and body.splitlines()[-1].startswith("细节:")
         last = body.splitlines()[-1]
-        assert "zsxq_access_token" in last and "secret put" in last and "mktemp" in last and "/tmp/" not in last
+        # the reminder only asks Alex to log in in friday's ego and say so; ⛔ no manual steps like F12 cookie copying / secret put / mktemp (red if they come back)
+        assert "friday 的 ego" in last and "说一声" in last
+        for bad in ("F12", "secret put", "mktemp", "zsxq_access_token", "cookie", "Cookie", "复制 "):
+            assert bad not in body, bad
     for title, body in (ZS.member_msg("知识星球 · 美卡101", "code 1027:没有续期,内容过期", rounds=2),
                         ZS.sign_msg("知识星球 · 美卡101", "code 1059:X-Signature 校验失败", rounds=2, url=ZS.topics_url(GID))):
         assert W.plain_problem(body) is None, body
         assert len(title) <= 80 and "secret put" not in body                 # membership / signature issues: a new credential won't help
-    assert "deals-zsxq.token" in ZS.expiring_msg("x", 0, {}, secret="deals-zsxq.token", tz=W.TZ)[1]
-    assert "还有1 天到期" in ZS.expiring_msg("星", 1.5 * ZS.DAY_S, e, secret="s.t", tz=W.TZ)[0]
+    assert "deals-zsxq.token" not in ZS.expiring_msg("x", 0, {}, secret="deals-zsxq.token", tz=W.TZ)[1]   # the system writes the secret name itself, Alex never touches it
+    # days left are said as the nearest whole day: with remind_days = 2 it fires just under 2 days, floor would call 1.99 days "1 天" (red if back to floor)
+    for left, said in ((1.99, "还有约 2 天到期"), (1.4, "还有约 1 天到期"), (1.0, "还有约 1 天到期"), (0.99, "还有不到 1 天到期")):
+        assert said in ZS.expiring_msg("星", left * ZS.DAY_S, e, secret="s.t", tz=W.TZ)[0], left
+
+
+# ---------------------------------------------------------------- replay of an expiry sequence
+# the credential's expiry time (state tokens.expire_at, derived from X-Expire-In, every read points at the same moment) and the executor
+# receipt time of the reminder round; read every 2 hours. REAL_LOGGED = the "N days left" values of those 35 rounds in watch.log, matching one by one.
+REAL_EXPIRE_AT = 1797875374.5
+REAL_REMIND_AT = 1797703846.0                    # 2026-12-19T18:10:46Z
+REAL_LOGGED = ("2.9 2.8 2.7 2.7 2.6 2.5 2.4 2.3 2.2 2.2 2.1 2.0 1.9 1.8 1.7 1.7 1.6 1.5 1.4 1.3 1.2 1.2 1.1 1.0 "
+               "0.9 0.8 0.7 0.7 0.6 0.5 0.4 0.3 0.2 0.2 0.1").split()
+REAL_CROSS = 11                                  # first round at ≤ 2 days (logged as "2.0 天")
+
+
+def test_replay_1219_expiring_reminds_exactly_once_then_new_token_gets_its_own():
+    """That X-Expire-In sequence through the whole run_source: one reminder on the first round with ≤ 2 days left, none in the next 23 rounds, and the log says it was pushed
+    (reading only the later part still shows it was sent); after a new credential, the old "reminded" mark does not block the new credential's own reminder.
+    Red if: no reminder / early reminder / reminder every round / the old mark blocks the new credential / the text goes back to F12 steps."""
+    st, secrets, push = {"seen": ["100001"]}, Secrets(), Pusher()
+
+    def read(at, expire_at):
+        cl = client(Http(ok(topic("100001", "x"), expire=int(expire_at - at))), secrets, now=at)[0]
+        return go(st, cl, push=push, now=at)[3]
+
+    sent_at, lines = [], []
+    for k, logged in enumerate(REAL_LOGGED):
+        before = len(push.calls)
+        logs = read(REAL_REMIND_AT + (k - REAL_CROSS) * 2 * H, REAL_EXPIRE_AT)
+        lines.append(next(m for m in logs if "login token has" in m))
+        assert f"has {logged} days left" in lines[-1], k
+        sent_at += [k] * (len(push.calls) - before)
+    assert sent_at == [REAL_CROSS]
+    title, body, rid = push.calls[0]
+    assert "还有约 2 天到期(12月21日)" in title and "friday 的 ego" in body and "说一声" in body
+    assert "F12" not in body and "secret put" not in body and "token-expiring" in rid
+    told = "expiry reminder for this token already raised"
+    assert not any(told in m for m in lines[:REAL_CROSS + 1]) and all(told in m for m in lines[REAL_CROSS + 1:])
+
+    secrets.value = TOK2                         # Alex switched to a new one (30 days)
+    new_expire = REAL_EXPIRE_AT + 30 * ZS.DAY_S
+    logs = read(REAL_EXPIRE_AT - H, new_expire)
+    assert len(push.calls) == 1 and not any(told in m for m in logs)
+    read(new_expire - int(1.9 * ZS.DAY_S), new_expire)
+    read(new_expire - int(1.8 * ZS.DAY_S), new_expire)
+    assert len(push.calls) == 2 and push.calls[1][2] != rid and "token-expiring" in push.calls[1][2]
 
 
 # ---------------------------------------------------------------- run_source wiring

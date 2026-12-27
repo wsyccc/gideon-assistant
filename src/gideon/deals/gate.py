@@ -16,8 +16,10 @@ by prompting:
 - Dates on a line may only be that offer's dates in the KB (start / end / seen / source dates, or ones in its title /
   condition text) or today; links only that offer's source links;
   valid offers with a public source link must include it.
-Failing: the agent is rejected once; still failing -> replaced by the code-built `render` reply (which itself passes the
-plain-language checks). The plain-language rewrite (plainout.gate) uses the same `check`.
+Failing: the agent is rejected (at most `RETRIES` times); still failing -> `direct_fallback` (never substitute `render`'s whole
+method card / offer list: that answers beside the question; the code replies for tracking / want-to-buy / slang / comparison
+do answer it and are used as before). The plain-language exit (the bot's plainout.answer_gate) checks rewrites with the same
+`check`. The reply format follows the question, never a three-part template.
 Keyword regexes, reply templates and rejection reasons are Chinese by design (they parse Chinese replies / are fed back to
 Elsa's Chinese-writing model / are read by the owner).
 """
@@ -36,17 +38,21 @@ from . import kb as K
 from . import manswer as MA
 from . import methods as M
 from . import jargon as J
+from . import owncard as OC
 from . import portals as P
 from . import sources as S
 
 CAP = "deals.search"
+#: Line start of the basis lines in escalated-tier replies (`feishu_bot/deepanswer.render`)
+QUOTE_HEAD = "依据:"
 TOOL = "deals__search"
 CITE_RE = re.compile(r"[〔【\[(（]\s*O(\d{1,12})\s*[〕】\])）]")
 #: Method-KB [M<n>] ids; ANY_CITE_RE matches both KBs (group 1 = O / M, group 2 = number)
 MCITE_RE = re.compile(r"[〔【\[(（]\s*M(\d{1,12})\s*[〕】\])）]")
 ANY_CITE_RE = re.compile(r"[〔【\[(（]\s*([OM])(\d{1,12})\s*[〕】\])）]")
 URL_RE = re.compile(r"https?://[^\s<>()()〔〕【】\[\]「」\"',,。;;、]+")
-DETAIL_RE = re.compile(r"^\s*(?:细节|详情)\s*[::]")
+#: Source line ("细节:" in a Q&A reply is rejected by the answer gate, so source links go in "来源:〔O12〕链接"; same checks for both)
+DETAIL_RE = re.compile(r"^\s*(?:细节|详情|来源)\s*[::]")
 CONCLUSION_RE = re.compile(r"^\s*结论\s*[:：]\s*")
 COUNT_SUMMARY_RE = re.compile(r"(?P<scope>.*?)现在有\s*(?P<n>[0-9]+)\s*[个条]\s*(?P<topic>.*?)有效"
                               r"(?P<kind>\s*offers?\b|的\s*方法)(?P<tail>.*)", re.I)
@@ -90,6 +96,48 @@ RECOMMEND_RE = re.compile(
     r"|去\s*(?:官网|门店|店里|网上|线上|app|网站)?\s*(?:办理?|申请|开户|开卡|注册|领取?)"
     r"|赶紧|快去|抓紧|值得办|推荐(?:办|申请)|冲[!!。]?$|上车", re.I)
 STEP_ADVICE_RE = re.compile(r"要?按(?:上面|前面|上述|以上)(?:的)?步骤(?:去|来|完成)?(?:办理?|申请|操作)")
+#: Condition / eligibility wording (smuggled into a "not in the KB" remark, the line is checked word for word as usual)
+COND_RE = re.compile(r"资格|符合|条件|要求|门槛|限(?:制|于|定|时)?|仅|必须|才能|免年费|年费|新户|新客")
+#: Guarantees (methods are forum claims, never present them as certain)
+PROMISE_RE = re.compile(r"一定(?:会|能|可以)?(?:报销|退|到账|成功|行|过)|保证|肯定(?:会|能)|百分百|100\s*%|稳(?:赚|拿|过)|必(?:定|然)(?:会|能)?(?:报销|退|到账|成功)")
+PROMISE_NEG_RE = re.compile(r"(?:不|没|无法|不能|未必|别)\s*$")
+# -- when a number from the question counts as a restatement rather than a claim (see `_echoes`)
+CLAUSE_RE = re.compile(r"[,\uff0c\u3002;\uff1b!\uff01?\uff1f\n:\uff1a]")
+SENTENCE_RE = re.compile(r"[\u3002;\uff1b!\uff01?\uff1f\n]")
+ECHO_DENY_BEFORE_RE = re.compile(r"(?:不是|并非|并不是|没有|没查到|查不到|没看到|不到|没提到?|没写)[^,\uff0c\u3002;\uff1b\d]{0,8}$")
+ECHO_DENY_AFTER_RE = re.compile(r"^\s*(?:这个|的)?(?:说法|数)?(?:不对|不是|没有依据|没依据|查不到|没查到|对不上|库里没|不准)"
+                                # "你问的 $500,库里没查到" (not found): the whole clause after the comma only denies it (not one about something else)
+                                r"|^\s*[,\uff0c]\s*(?:库里|原文里?)?(?:没查到|查不到|没有依据|没依据|对不上)(?:这个(?:数|说法)?)?\s*(?=$|[,\uff0c\u3002;\uff1b!\uff01])")
+ASK_SCOPE_RE = re.compile(r"[,\uff0c\u3002;\uff1b!\uff01\n:\uff1a]")       # question marks stay: they are what we look for
+ASKING_RE = re.compile(r"(?:吗|么)\s*(?:[?\uff1f]|$)|[?\uff1f]\s*$")
+#: Reward / threshold / limit word right before the number: a number there states offer terms
+REWARD_SLOT_RE = re.compile(r"(?i)(?:奖励|返现|返利|返|送|赠|开卡|门槛|要刷|刷满|刷|消费满|满|上限|额度|可报销|能报销|报销|credit|bonus)"
+                            r"\s*(?:是|为|有|高达|到|可得|可以|最高)?\s*(?:约|大约)?\s*$")
+#: Number directly called a reward / limit afterwards ("$500 是可报销金额" = $500 is reimbursable)
+REWARD_AFTER_RE = re.compile(r"^\s*(?:就)?是[^,\uff0c\u3002;\uff1b]{0,6}(?:奖励|返现|返利|门槛|额度|上限|金额)")
+ECHO_MINE_AFTER_RE = re.compile(r"^\s*(?:左右)?\s*(?:的)?\s*[那这](?:张|单|笔|次|个|条)")
+ECHO_MINE_BEFORE_RE = re.compile(r"(?:多付|多花|多|贵|再加|加价|补|你(?:的|买的?|付的?|订的?|定的?|花的?|之前[^,\uff0c\u3002]{0,4}))\s*$")
+#: Operations asserted on a method line: methods are forum / group claims and not compared word for word, but operations that
+#: risk money or the account must not be given as the way to do it unless in the source. Each group = one thing said several ways
+OPERATION_RES = tuple(re.compile(p, re.I) for p in (
+    r"转给|转让|转赠|转卖|转手|过户|转到(?:别人|他人|同行)",
+    r"同行人|亲友账户|别人账户|他人账户|家人账户",
+    r"卖给|卖掉|出售|挂二手",
+    r"代理|第三方|代订|代购|中介|黄牛",
+    r"注销|销卡|关卡|销户|关户",
+    r"套现|刷单|虚假",
+    r"拒付|争议款|dispute|chargeback",
+    r"申诉|投诉",
+    r"改名",
+))
+#: Advising against the operation, or saying the source doesn't mention it, is not an assertion
+OPERATION_DENY_RE = re.compile(r"(?:不要|别|不能|不可以|不用|不必|不建议|避免|不让|没法|不支持)(?:再|去|通过|走|用|找|把[^,\uff0c\u3002]{0,8})?\s*$")
+OPERATION_UNSAID_RE = re.compile(r"没说|没提|没写|没查到|不确定|查不到|库里没")
+#: "The source doesn't say X" only exempts that X: not if the sentence turns (但 / 可以先 / 建议 = but / you can first / suggest)
+OPERATION_TURN_RE = re.compile(r"但|不过|可以先|可先|建议|直接")
+OPERATION_UNSAID_AFTER_RE = re.compile(r"^[^,\uff0c\u3002;\uff1b但]{0,8}?(?:没说|没提|没写|没查到|查不到|不确定)")
+#: "按上面的步骤做 / 照着做" (follow the steps above): with a single valid entry (only) it refers to that one
+ONLY_STEPS_RE = re.compile(r"(?:要?按|照着?)(?:上面|前面|上述|以上)(?:的)?(?:步骤|做法)?[^,，、。;；\n]{0,6}(?:做|办理?|申请|操作)")
 CLAIM_NEG_RE = re.compile(r"(?:不|没|别|未|无|非|勿)(?:再|能|会|是|可|还|当|用|有|太|现在|目前|已经?|可以){0,2}\s*$")
 # Double negation = affirmation ("expired, but it's not that you can't use it")
 DOUBLE_NEG_RE = re.compile(r"(?:不是|并不是|并非|不会|不能|没有|未必|不)\s*(?:不|没|无|未|别)(?:再|能|会|是|可|还|当|用|有|太|现在|目前|已经?|可以){0,2}\s*$")
@@ -99,6 +147,9 @@ DOUBLE_NEG_RE = re.compile(r"(?:不是|并不是|并非|不会|不能|没有|未
 # must not be blocked)
 OFFERISH_RE = re.compile(r"(?i)活动|offer|优惠|奖励|返现|返利|开卡|开户|礼卡|推荐码|羊毛|撸毛|bonus|promo|deal|cashback")
 NOVALID_RE = re.compile(r"(?:没有|没|无|并无)[^。;;,,!!??\n]{0,10}有效(?!期)")  # "没有有效期限制" (no expiry limit) isn't saying nothing is valid
+#: Says outright that the entries found don't answer this question -> don't force listing unrelated ones
+MISMATCH_RE = re.compile(r"(?:不是|并非)(?:在说|说的|讲的)?(?:你问的|这张卡|这件事|这个)|跟你问的[^。;;\n]{0,6}(?:不是|无关|对不上|不一样)"
+                         r"|(?:答不了|对不上|没说到|没讲到|没提到|没有提到|没有说到)(?:你问的|这个问题|这件事|这张卡)|没有?能直接(?:回答|答上)")
 # Valid entries that haven't started yet: the line must give the start date (date right before "开始 / 起" (starts), or
 # after "开始日期: / 从" (start date: / from)); never say it can be done now / has started
 START_AFTER_RE = re.compile(r"[日号]?\s*(?:才|就|正式|将|会)?\s*(?:开始|起|开放|上线|开启|生效)")  # Y-M-D dates don't consume "日" (day)
@@ -173,6 +224,14 @@ GLUE_WORDS = {"offer", "offers", "the", "and", "or", "for", "to", "of", "in", "o
 FIXED_PHRASES = ("不能当有效的用", "先别当有效的", "想看现在有效的", "有人说不一定成", "美国的", "已过期", "原帖", "来源说已结束",
                  "已失效", "可能已失效", "有人提过", "已被新的 offer 取代", "怎么申请", "链接 / 推荐码", "要满足的条件", "时限", "奖励到账",
                  "注意", K.NOT_FOUND, "开始后再看原帖步骤")
+#: `direct_fallback`'s own fixed sentences: not offer content, removed before the unsourced-claim check (whole sentences only)
+DIRECT_HEAD = "撸毛库里查到的条目没有能直接回答你这句的,我先不凭印象答你。"
+DIRECT_PICK = "库里最相关的是这条,想看完整步骤就说它的编号:"
+DIRECT_NONE = "库里没收录你问的这类。"
+DIRECT_DEAD = "库里查到的相关条目都已过期或可能失效。"
+#: Follow-up: the entry given was already covered by the previous reply in the thread, don't offer the full steps again
+DIRECT_SHOWN = "上面讲过的是这条,里面没写到能直接回答你这句的:"
+FIXED_PHRASES += (DIRECT_HEAD, DIRECT_PICK, DIRECT_SHOWN, OC.PERSONAL)
 #: Fixed phrases of method-KB code replies: merged only when checking unsourced claims on a method line (not into the shared
 #: table above - the urging check would first remove "有人说有效" (someone says it works),
 #: letting "[O7] expired, but someone says it works" slip through)
@@ -186,19 +245,45 @@ DETAIL_HEAD_WORDS = ("来源", "原帖", "链接", "详情", "细节", "官网",
 #: offer answers through)
 FALLBACK_KEYWORDS = ("撸毛", "羊毛", "offer", "优惠", "特价", "开卡", "开户奖励", "返现", "返利", "cashback", "promo", "deal", "推荐码")
 
-RULES = ("回答规则(出口由代码核,不合格打回):① 只用这次查到的条目,⛔ 凭记忆 / 网上说法补 offer;② 每条 offer 单独一行,带〔O编号〕;"
-         "③ 有效的写截止日(X月X日),来源链接放最后一行「细节:〔O12〕链接」;④ status=unverified 的说「没写截止日期,X月X日看到的」;"
+RULES = ("回答规则(出口由代码核,不合格打回):⓪ 按他这句实际问的直接回答(结合话题上下文:追问就接着上一轮答),查到的条目和 answer 字段"
+         "只是素材 / 要查的清单,⛔ 照抄整张方法卡 / offer 清单,⛔ 写「结论:/ 发生了什么:/ 要你做什么:」,跟问题无关的条目不用列,"
+         "查到的条目答不了他问的就明说「库里没收录 / 查到的跟你问的不是一回事」;"
+         "① 只用这次查到的条目,⛔ 凭记忆 / 网上说法补 offer;② 提到的每条 offer 单独一行,带〔O编号〕;"
+         "③ 有效的写截止日(X月X日),来源链接放最后一行「来源:〔O12〕链接」;④ status=unverified 的说「没写截止日期,X月X日看到的」;"
          "⑤ inactive 里的只能明说已过期 / 可能已失效,⛔ 当有效的推荐;⑥ not_started 的写「X月X日开始」(start_day),⛔ 说现在能办;"
-         "⑦ 最省事:直接照抄 answer 字段原文;⑧ 结果带 live = 库里没答上 / 问的是现在怎么撸、已按撸毛来源总表(结果里 sources)"
-         "在后台实时搜(搜完代码私信 Alex),照抄 answer 说清在搜 / 搜过,总表里每个来源都要点名(没接通 / 没查成的写在「没查:」后面),"
+         "⑦ 金额 / 日期只能写条目原文里的或他自己问句里的;⑧ 结果带 live = 库里没答上 / 问的是现在怎么撸、已按撸毛来源总表(结果里 sources)"
+         "在后台实时搜(搜完代码发给 Alex:回在他问的这个话题里,没话题才私信),用 answer 里那几句说清在搜 / 搜过,总表里每个来源都要点名(没接通 / 没查成的写在「没查:」后面),"
          "⛔ 自己去网上搜了写进回答;⑨ 方法库(结果 lib=methods)每条方法单独一行带〔M编号〕,methods[] 的写对话日期(status_note),"
-         "risky 要说风险,methods_inactive[] 的只能说已失效 / 待复核,⛔ 当能用的推荐。")
-RETRY = "你的回答没过撸毛知识库出口核对:{why}。照下面规则重写(或直接照抄 deals__search 结果里的 answer 原文):" + RULES
+         "risky 要说风险,methods_inactive[] 的只能说已失效 / 待复核,⛔ 当能用的推荐;"
+         "⑩ 他问自己已经开了的卡的开卡任务 / 进度(结果 intent=owncard):只答这张卡的门槛、期限和去哪看进度(card.progress),"
+         "⛔ 列别的卡 / 酒店 / 商家促销;库里没有这张卡就照实说,在实时搜就说在搜。")
+RETRY = ("你的回答没过撸毛知识库出口核对:{why}。只改这一处,其余照旧按他问的直接答(⛔ 改成照抄 answer 里的方法卡 / offer 清单,"
+         "⛔ 套「结论 / 发生了什么 / 要你做什么」;直接给改好的完整回答 —— 他看不到上一版,⛔ 写「改动:」、交代改了哪里或为补数道歉):" + RULES)
+#: Lines in a rewritten draft that say what changed / apologize for the previous one: the reader never saw it, so sent as is
+#: they leak internal process
+RETRY_META_RE = re.compile(r"^\s*[((]?\s*(?:改动|修改)(?:说明|之处|的地方|一下)?\s*[::][^\n]*(?:只补|只改|只把|只加|其余|原样|补了|补成|改成了|一处|这处)"
+                           r"|^\s*(?:抱歉|不好意思|对不起)[^\n]{0,20}(?:补了?数|自己补|编了|没照)")
+
+
+def strip_retry_meta(text: str) -> str:
+    """Drop "改动:..." (changes) / apology-for-added-numbers lines from a rewritten draft (`RETRY_META_RE`); others stay.
+    A line carrying a link found nowhere else is kept (a link fix often shares that line, and links are only retried once)."""
+    lines = (text or "").splitlines()
+    meta = [bool(RETRY_META_RE.search(ln)) for ln in lines]
+    kept = {u for ln, m in zip(lines, meta) if not m for u in URL_RE.findall(ln)}
+    return "\n".join(ln for ln, m in zip(lines, meta) if not m or set(URL_RE.findall(ln)) - kept).strip()
+#: How many rejections (a single one used to swap an on-point answer for the code list over one phrase)
+RETRIES = 2
 NOT_SEARCHED = "这是撸毛 / offer 问题,但你没查撸毛知识库就答了:先用 deals__search 查(不带 node 会按目录定位),只按查到的条目答"
+#: Asked about the welcome-bonus task of an own card but not queried with the original question (the connector must see
+#: "我开了" (I opened) to keep only this card and to start a live search when the KB has none)
+OWNCARD_NOT_SEARCHED = ("他问的是自己已经开了的卡的开卡任务 / 进度:用 deals__search 带 query=他的原话「{q}」查(⛔ 改写问句、⛔ 带 node),"
+                        "只答这张卡的门槛、期限和去哪看进度,⛔ 列别的卡 / 酒店 / 商家促销")
+#: Lines that aren't offer content for own-card questions (`_render_owncard`'s summary / progress; same wording in replies)
+OWNCARD_META_RE = re.compile(r"^\s*(?:你开的|库里没有|库里没收录|你那份|进度\s*[::])")
 JARGON_NOT_SEARCHED = ("这是问撸毛黑话 / 缩写的意思:先用 deals__search 带原问句(query)查黑话表,按查到的含义答(或直接照抄结果里的 answer);表里没有的照实说没有,⛔ 凭印象解释")
-FAIL_TEXT = ("结论:撸毛知识库这会儿查不了,我先不答。\n"
-             "发生了什么:offer 我只按知识库里核过有效期的条目答,免得给你过期或错的信息;这次没连上库。\n"
-             "要你做什么:过几分钟再问我一次。")
+FAIL_TEXT = ("撸毛知识库这会儿查不了,我先不答。offer 我只按知识库里核过有效期的条目答,免得给你过期或错的信息;"
+             "这次没连上库,过几分钟再问我一次。")
 NUMS = "①②③④⑤⑥⑦⑧"
 MAX_OFFER_LINES = 5
 TITLE_MAX = 36
@@ -222,6 +307,8 @@ class Ctx:
     buy_ask: object = None  # original question is "want X, cheapest path" (incl. follow-up conditions in the thread): buy.Ask
     track: tuple | None = None  # original question creates / cancels / lists tracking (buy.track_intent)
     calls: list = field(default_factory=list)  # all tool calls this turn (tracking is checked against receipts)
+    owncard: dict | None = None  # welcome-bonus task of an own card: this turn's result queried with the original question
+    owncard_missing: bool = False  # asked that, but not queried with the original question (rewritten search only / none)
 
 
 def _results(calls: list[dict]) -> list[dict]:
@@ -340,7 +427,10 @@ def context(question: str | None, calls: list[dict], cat: C.Catalog | None = Non
         for v in (list(res.get("offers") or []) + list(res.get("inactive") or []) + list(res.get("methods") or [])
                   + list(res.get("methods_inactive") or []) + [res.get("detail")]):
             if isinstance(v, dict) and v.get("ref"):
-                ctx.offers[v["ref"]] = v  # drill-down detail (with step text) comes last and overrides the summary of the same id; methods (M<n>) share the table
+                # drill-down detail (with step text) comes last and overrides the summary of the same id; methods (M<n>) share the table.
+                # A list summary queried afterwards must not wipe an earlier detail: it only lacks steps / source text, so merge
+                # (status etc. from the later query win, so an old detail can't hide a newer "expired")
+                ctx.offers[v["ref"]] = {**(ctx.offers.get(v["ref"]) or {}), **v}
         if res.get("today"):
             ctx.today = K._day(res["today"])
     if not ctx.jargon_q and not asked and any(r.get("qtype") == "jargon" for r in ctx.results):
@@ -363,6 +453,23 @@ def context(question: str | None, calls: list[dict], cat: C.Catalog | None = Non
         ctx.searched, ctx.last = br is not None, br
     if ctx.track:  # tracking: the fallback uses only tracking capability receipts (never let the agent run "watch X daily" against the offer KB)
         ctx.searched = True
+    if question and OC.asks(question) and not OFFER_REF_RE.search(question) \
+            and not (ctx.portal_q or ctx.jargon_q or ctx.track or ctx.buy_ask is not None):
+        # welcome-bonus task / progress of an own card: only the query made with the original question counts (the connector then
+        # keeps just this card's entries and starts a live search if the KB has none); a rewritten broad search = not checked,
+        # so reject / code queries with the original question
+        ctx.applies = True
+        # it must be this card that was queried (not another one); questions naming an id go through the drill-down branch
+        try:
+            want = OC.key(question, cat or C.load())
+        except C.CatalogError:
+            want = None
+        oc = next((r for r in reversed(ctx.results) if r.get("intent") == OC.INTENT
+                   and (want is None or _card_ok(want, str((r.get("card") or {}).get("key") or "")))), None)
+        if oc is not None:
+            ctx.owncard, ctx.last = oc, oc
+        else:
+            ctx.owncard_missing, ctx.searched = True, False
     return ctx
 
 
@@ -457,16 +564,61 @@ def _own_blob(v: dict) -> str:
     return "\n。\n".join(_own_fields(v))
 
 
-def _money_ok(ln: str, v: dict) -> str | None:
+def _money_ok(ln: str, v: dict, asked: tuple = ()) -> str | None:
     """Amounts / points / percentages on a line must be numbers present in this offer's KB text with the same unit (title /
     reward / conditions / content / steps);
     otherwise -> that text. Only numbers with units count (the 16 in iPhone 16 doesn't); "$" matches "刀" / "加元" (bucks / CAD), not "%" /
-    "积分" (points), and "美元" (USD) != "加元" (CAD)."""
+    "积分" (points), and "美元" (USD) != "加元" (CAD).
+    asked = numbers from the question itself (`asked_nums`): restating them isn't adding numbers, but only in the `_echoes` ways
+    (asked "is the reward $500", the model must not send $500 as a verified reward)."""
     have = money(_own_blob(v))
-    for raw, x, units in money(ln):
-        if not any(x == hx and units & hu for _, hx, hu in have):
+    mine = [(raw, x, units, any(x == hx and units & hu for _, hx, hu in have)) for raw, x, units in money(ln)]
+    originals = [raw for raw, *_, known in mine if known]  # numbers from the KB text: one in the same sentence = correcting them by contrast
+    for raw, x, units, known in mine:
+        if not known and not (_asked(x, units, asked) and _echoes(ln, raw, originals)):
             return raw
     return None
+
+
+def _unexplained_money(ln: str, asked: tuple) -> bool:
+    """A line with no KB entry to compare: is there an amount that neither restates the question nor has a clear source."""
+    return any(not (_asked(x, units, asked) and _echoes(ln, raw, ())) for raw, x, units in money(ln))
+
+
+def _echoes(ln: str, raw: str, originals) -> bool:
+    """Whether this number (said in the question) restates their words instead of stating a fact: denied / asked back, about
+    their own order / extra money they plan, or contrasted with a number from the source. In a reward / threshold / limit slot
+    ("奖励是 $500", "$500 是可报销金额") without denial = stated as fact."""
+    text = URL_RE.sub(" ", ln)
+    for m in re.finditer(re.escape(raw) + r"(?![\d.]|,\d)", text):
+        before = CLAUSE_RE.split(text[:m.start()])[-1]
+        after = text[m.end():]
+        asking = ASK_SCOPE_RE.split(after)[0]                  # only the clause holding the number: "$500, want the steps?" isn't asking about it
+        if ECHO_DENY_BEFORE_RE.search(before) or ECHO_DENY_AFTER_RE.search(after) or ASKING_RE.search(asking):
+            continue
+        if REWARD_SLOT_RE.search(before) or REWARD_AFTER_RE.search(after):
+            return False
+        sentence = SENTENCE_RE.split(text[:m.start()])[-1] + m.group(0) + SENTENCE_RE.split(after)[0]
+        if not (any(o in sentence for o in originals) or ECHO_MINE_AFTER_RE.search(after) or ECHO_MINE_BEFORE_RE.search(before)):
+            return False
+    return True
+
+
+def asked_nums(question: str) -> tuple:
+    """Numbers said in the question -> ((value, unit set | None), ...): with a unit only that unit counts ("100 积分" (points)
+    never allows "$100"); without one ("多付 100" = paid 100 extra) any unit does; dates (3/5, 3月5日) don't count. k / 万 scaled."""
+    q = URL_RE.sub(" ", question or "")
+    for rx, _ in DATE_RES:
+        q = rx.sub(" ", q)
+    out = [(x, units) for _, x, units in money(q)]
+    bare = MONEY_RE.sub(" ", q)
+    # numbers inside ids (O12, M34, iPhone16) don't count as said by them
+    out += [(float(n.replace(",", "")), None) for n in re.findall(r"(?<![\d.A-Za-z])\d[\d,]*(?:\.\d+)?", bare) if n.strip(",")]
+    return tuple(out)
+
+
+def _asked(x: float, units: frozenset, asked: tuple) -> bool:
+    return any(x == ax and (au is None or units & au) for ax, au in asked)
 
 
 def _drop(t: str, words) -> str:
@@ -543,7 +695,9 @@ def _count_summary(text: str, ctx: Ctx, listed: set[str], today: date) -> bool |
     named_topic = "、".join(terms).casefold() + "相关的"
     if topic and (not terms or topic not in ("与你问的相关的", named_topic, f"跟{named_topic}")):
         return False
-    refs = {v["ref"] for v, latest in pairs if _ok(latest) and not _upcoming(latest, today) and (not topic or v.get("match"))}
+    # offer "有效" (valid) counts only verified deadlines (no-deadline ones don't); methods still go by methods.VALID
+    refs = {v["ref"] for v, latest in pairs if (_ok(latest) if methods else latest.get("status") == "active")
+            and not _upcoming(latest, today) and (not topic or v.get("match"))}
     shown = refs & listed
     counts = {len(shown)} if shown else set()
     total = int(res.get("valid_n") or len(valid)) if methods else len(valid)
@@ -552,6 +706,22 @@ def _count_summary(text: str, ctx: Ctx, listed: set[str], today: date) -> bool |
     elif current and not topic:
         counts.add(total)
     return count["n"] in {str(n) for n in counts}
+
+
+#: Count wording without "结论:" ("现在有 3 个有效 offer" = 3 valid offers now)
+PLAIN_COUNT_RE = re.compile(r"有\s*(\d+)\s*[个条][^。;;,,，；\n]{0,16}?有效\s*(?:的\s*)?offers?", re.I)
+
+
+def _plain_count_bad(text: str, ctx: Ctx, listed: set[str], today: date) -> bool:
+    """"有 N 个有效 offer" (N valid offers) in a normal answer: N must equal the verified (active, started) entries of the last offer
+    lookup, or those listed in the reply; no-deadline ones don't count. Method KB / no such wording -> skip."""
+    m = PLAIN_COUNT_RE.search(text or "")
+    res = _latest_kb_result(ctx, list_only=True)
+    if not m or res is None or res.get("lib") == "methods":
+        return False
+    act = {v["ref"] for v in res.get("offers") or [] if isinstance(v, dict) and v.get("ref")
+           and (ctx.offers.get(v["ref"]) or v).get("status") == "active" and not _upcoming(ctx.offers.get(v["ref"]) or v, today)}
+    return int(m.group(1)) not in {len(act), len(act & listed)}
 
 
 def _claims_valid(text: str, v: dict | None = None, count_summary: bool = False, methods: bool = False) -> str | None:
@@ -660,6 +830,32 @@ def _novel(ln: str, v: dict) -> list[str]:
     return out
 
 
+def _blob(views: list[dict]) -> str:
+    """Source text of these entries (title / merchant / reward / conditions / content / status / risk / quotes / steps)."""
+    out = []
+    for v in views:
+        out += [str(v.get(k) or "") for k in ("title", "merchant", "reward", "conditions", "content", "status_note",
+                                              "status_reason", "risks", "evidence")]
+        out += [str((x or {}).get("text") if isinstance(x, dict) else x or "") for x in (v.get("steps") or {}).values()]
+    return " ".join(out)
+
+
+def _unsupported_operation(ln: str, views: list[dict]) -> str | None:
+    """A line giving, as the way to do it, an operation the source lacks ("退票后把余额转给同行人") -> that word; advising against / saying it's not mentioned don't count."""
+    have = _blob(views)
+    text = URL_RE.sub(" ", ln)
+    for rx in OPERATION_RES:
+        if any(not OPERATION_DENY_RE.search(CLAUSE_RE.split(have[:m.start()])[-1]) for m in rx.finditer(have)):
+            continue                                        # the source only advises against it ("不要注销卡" = don't close the card): not the source saying to do it
+        for m in rx.finditer(text):
+            before = CLAUSE_RE.split(text[:m.start()])[-1]
+            said = list(OPERATION_UNSAID_RE.finditer(before))
+            unsaid = bool(said) and not OPERATION_TURN_RE.search(before[said[-1].end():])
+            if not (OPERATION_DENY_RE.search(before) or unsaid or OPERATION_UNSAID_AFTER_RE.search(text[m.end():])):
+                return m.group(0)
+    return None
+
+
 def _term_clauses(text: str) -> list[str]:
     text = ANY_CITE_RE.sub(" ", URL_RE.sub(" ", text))
     text = re.sub(r"[*_`\u200b-\u200d\ufeff]+", "", text)
@@ -743,9 +939,11 @@ def problem(text: str, ctx: Ctx) -> str | None:
         return None  # small-talk question where the model compared portals but the reply doesn't mention cashback: skip
     if ctx.portal_q and ctx.searched:  # asked for a comparison but only queried the offer KB: reject, asking to compare per the original question
         return "这是返利网比价问题:用 deals__search 带上原问句(含网址)查,只按查到的各返利网费率答"
-    talk = ctx.asked or offer_talk(text)
+    talk = ctx.asked or ctx.owncard_missing or ctx.owncard is not None or offer_talk(text)  # own-card questions are checked too
     if not talk:  # not a deals question and the reply isn't about offers (school / family question that queried the KB): skip the deals gate
         return None
+    if ctx.owncard_missing:
+        return OWNCARD_NOT_SEARCHED.format(q=_clean(ctx.question, 120))
     if not ctx.searched:
         return NOT_SEARCHED
     today = ctx.today or datetime.now(home_tz()).date()
@@ -755,6 +953,17 @@ def problem(text: str, ctx: Ctx) -> str | None:
     for r in cited:
         if r not in ctx.offers:
             return f"〔{r}〕不在这次查到的知识库条目里,只能引用查到的编号"
+    oc = ctx.owncard
+    if oc is not None:
+        # own-card question: only this card's entries may be cited (the connector narrowed them), and say where to see progress
+        mine = {v["ref"] for v in list(oc.get("offers") or []) + list(oc.get("inactive") or []) if isinstance(v, dict) and v.get("ref")}
+        name = (oc.get("card") or {}).get("label") or "这张卡"
+        for r in dict.fromkeys(cited):
+            if r not in mine:
+                return (f"他问的是自己已经开了的 {name} 的开卡任务,〔{r}〕不是这张卡的开卡奖励:⛔ 列别的卡 / 酒店 / 商家促销,"
+                        "只答这张卡的门槛、期限和去哪看进度(照结果里的 answer)")
+        if not OC.PROGRESS_RE.search(text or ""):
+            return "他问的是自己已经开了的卡的开卡任务:要告诉他去哪看开卡奖励进度(照抄结果 answer 里「进度:」那行)"
     want = _method_ref(ctx.question, ctx.thread)
     if want and want not in cited:  # asked about [M3] but answered another method
         return f"问的是〔{want}〕:用 deals__search 带 method={want} 下钻,只按那一条答"
@@ -779,6 +988,10 @@ def problem(text: str, ctx: Ctx) -> str | None:
     check_unbound_terms = any(o.get("lib") != "method" for o in ctx.offers.values()) or (
         not ctx.offers and ctx.asked and (ctx.last or {}).get("lib") != "methods"
     )
+    lv = live_text((ctx.last or {}).get("live"))
+    live_line = lv[1] if lv else ""
+    asked = asked_nums(ctx.question)                  # restating numbers from the question ("109 加币那张" = the 109 CAD one) isn't adding numbers
+    dated: set[str] = set()                           # methods whose conversation date an earlier line already gave (required once)
     for i, ln in enumerate(lines):
         refs = _refs(ln)
         if DETAIL_RE.match(ln):
@@ -802,20 +1015,28 @@ def problem(text: str, ctx: Ctx) -> str | None:
             said = _claims_valid(claim_line, only, count_summary=count_summary is True, methods=methods)
             if said and not valid_cited:
                 return f"回答里没有有效的 offer(查到的都已过期 / 可能失效,或没收录),⛔ 劝他去办 / 说还有效(「{said}」)"
+            # with a single entry (only), "按上面的步骤做" (follow the steps above) refers to it (expired offers found elsewhere must not
+            # get it rejected); naming another one ("黑五那条仍可用" = the Black Friday one still works) is still blocked
+            step = ONLY_STEPS_RE.search(claim_line) if only is not None and _ok(only) and not REF_WORD_RE.search(ln) else None
+            if said and step and said in step.group(0):
+                # drop that phrase and recheck the line (e.g. "黑五优惠仍可申请" appended); "黑五那条照着做" naming another is still blocked
+                said = _claims_valid(claim_line.replace(step.group(0), " "), only, count_summary=count_summary is True, methods=methods)
             if said and any(not _ok(o) and o is not only for o in ctx.offers.values()):
                 return f"有已失效的 offer 时,没带编号的行 ⛔ 劝办 / 说有效(「{said}」不知道说的是哪条)"
-            if count_summary is False:
+            if count_summary is False or (count_summary is None and _plain_count_bad(ln, ctx, listed, today)):
                 return "结论的有效条数与最新查库结果或正文列出的条目对不上,请照查库结果答"
             now_said = _claims_now(ln) if any(_upcoming(ctx.offers[r], today) for r in cited) else None
             if now_said:  # a not-yet-started entry was cited: an un-cited "can do it now" line may refer to it (unclear which with several cited)
                 return f"引的 offer 里有还没到开始日的,没带编号的行 ⛔ 说现在就能办 / 已开始(「{now_said}」)"
+        methods_here = [o for o in ([v] if v is not None else list(ctx.offers.values())) if o.get("lib") == "method"]
+        if methods_here and (op := _unsupported_operation(ln, methods_here)):
+            return f"「{op}」这种操作在知识库这条方法的原文里没有,⛔ 当做法写(只照原文说;库里没提就明说没提)"
         if v is None:
             if urls:
                 return f"链接 {urls[0][:60]} 没标是哪条 offer 的:链接放最后一行「细节:〔O编号〕链接」"
             if check_unbound_terms and _term_clauses(ln) and whole.strip() != fallback(ctx).strip():
                 return "合约或年费说法没带知识库编号,请分开写在各自 offer 的编号行"
-            if ([d for d in dates_in(ln) if not _date_ok(d, {}, today)] or MONEY_RE.search(URL_RE.sub(" ", ln))
-                    or CLAIM_RE.search(ln)):
+            if [d for d in dates_in(ln) if not _date_ok(d, {}, today)] or _unexplained_money(ln, asked) or CLAIM_RE.search(ln):
                 return f"这行像是在说 offer 却没带知识库编号:「{ln.strip()[:40]}」;每条 offer 都要带〔O编号〕,库里没有的 ⛔ 写"
             continue
         for d in dates_in(ln):
@@ -825,7 +1046,7 @@ def problem(text: str, ctx: Ctx) -> str | None:
         for u in urls:
             if not _url_ok(u, v):
                 return f"〔{v['ref']}〕那行的链接 {u[:60]} 不是它在知识库里的来源链接"
-        bad = _money_ok(ln, v)
+        bad = _money_ok(ln, v, asked)
         if bad:
             return f"〔{v['ref']}〕那行的「{bad}」在知识库这条 offer 的原文里没有,⛔ 自己补数"
         said = _claims_valid(claim_line, v) if not _ok(v) else None
@@ -841,16 +1062,38 @@ def problem(text: str, ctx: Ctx) -> str | None:
             if CLAIM_RE.search(ln):
                 return f"「{ln.strip()[:6]}」那行出现了 offer 说法(「{CLAIM_RE.search(ln).group(0)}」),offer 内容只能写在带编号的行"
             continue
-        nov = _novel(ln, v)
+        # a method (forum / group technique) explained per the question is bound to be reworded: check only status / amounts / dates /
+        # links, never word for word.
+        # With a single offer, an id-less "not in the KB / not what you asked" line and a leading "# title" (no offer wording /
+        # amount) answer the question rather than state offer content, so no word-for-word check either;
+        # ones carrying condition / eligibility wording don't count ("not that; all business customers qualify")
+        meta = not refs and not COND_RE.search(ln) and not CLAIM_RE.search(ln) and not money(ln) and (
+            bool(NONE_RE.search(ln) or MISMATCH_RE.search(ln)) or (i == 0 and bool(plainout.TITLE_RE.match(ln))))
+        # the code-built live-search progress sentence (live_text) isn't offer content either (the done_kb fallback appends it)
+        meta = meta or bool(not refs and live_line and ln.strip().rstrip("。") == live_line)
+        # own-card question: "你开的 X 开卡奖励,库里…" and "进度:去 App 看" answer the question, not offer content (only without
+        # amounts / dates / offer wording)
+        meta = meta or bool(oc is not None and not refs and OWNCARD_META_RE.search(ln) and not money(ln) and not CLAIM_RE.search(ln)
+                            and not dates_in(ln))
+        if v.get("lib") == "method":
+            # methods are forum / group claims: no guarantees, no "no risk" (without word-for-word checks, unsourced "sure refund" /
+            # "no ban" could ride on a method); "can't guarantee reimbursement" is an honest warning and doesn't count
+            pm = next((m for m in PROMISE_RE.finditer(ln) if not PROMISE_NEG_RE.search(ln[max(0, m.start() - 4):m.start()])), None)
+            if pm:
+                return f"〔{v['ref']}〕是论坛 / 群里的说法,⛔ 打包票(「{pm.group(0)}」),照实说有人做成过、有风险"
+            if MA.NO_RISK_RE.search(ln):
+                return f"〔{v['ref']}〕是论坛 / 群里的说法,⛔ 说没风险(「{MA.NO_RISK_RE.search(ln).group(0)}」)"
+        nov = _novel(ln, v) if v.get("lib") != "method" and not meta else []
         if len(nov) > NOVEL_MAX:
             return (f"〔{v['ref']}〕那行有知识库这条 offer 原文里没有的说法(「{''.join(nov[:8])}」),"
                     "offer 内容只能照库里的标题 / 奖励 / 条件 / 步骤写,⛔ 自己补")
         if not refs:
             continue
         if v.get("lib") == "method":  # method KB: status phrasing checked the method way, no deadline / start date
-            bad = MA.status_problem(ln, v)
+            bad = MA.status_problem(ln, v, dated=v["ref"] in dated)
             if bad:
                 return bad
+            dated.add(v["ref"])
             continue
         st = v.get("status")
         if st == "active":
@@ -871,12 +1114,15 @@ def problem(text: str, ctx: Ctx) -> str | None:
     # list offers only for deals questions / replies talking about offers (incl. "that one can still be applied for, go to
     # the official site"); a school question that queried the KB and found valid offers,
     # answered purely about school, must not be rejected - replies not about offers were already passed above
-    if found and not any(r in found or _ok(ctx.offers[r]) for r in listed):
+    # nor force unrelated entries when the reply says the KB has none / what was found doesn't answer this
+    if found and not any(r in found or _ok(ctx.offers[r]) for r in listed) \
+            and not (NONE_RE.search(whole) or MISMATCH_RE.search(whole)):
         return (f"这次查到了 {len(found)} 条有效 offer(〔{'〕〔'.join(found[:3])}〕),回答里一条都没列;"
-                "按规则列出来(或直接照抄 answer),⛔ 只说不确定 / 让他自己去官网看")
+                "跟他问的相关就按规则用上,答不了他问的就明说「库里没收录 / 查到的跟你问的不是一回事」,⛔ 只说不确定 / 让他自己去官网看")
     if deals_talk and has_inactive and not has_valid and not cited and not (_has(INACTIVE_RE, whole) or NOVALID_RE.search(whole)):
         return "这次查到的 offer 都已过期 / 可能失效:回答要明说(或直接照抄 answer 原文),⛔ 不提失效、说得像还能办"
-    if ctx.asked and not ctx.offers and not (NONE_RE.search(whole) or NOVALID_RE.search(whole)):
+    asks_which = ctx.owncard is not None and not (ctx.owncard.get("card") or {}).get("known")   # unrecognized card: the reply asks which one
+    if ctx.asked and not ctx.offers and not asks_which and not (NONE_RE.search(whole) or NOVALID_RE.search(whole)):
         return "知识库里没有收录你问的这类 offer:回答要明说没收录(或直接照抄 answer 原文),⛔ 说得像有这个活动"
     lv = (ctx.last or {}).get("live")
     if ctx.asked and live_text(lv):
@@ -886,6 +1132,11 @@ def problem(text: str, ctx: Ctx) -> str | None:
         if not need.search(whole) or ban.search(whole):
             return ("这次库里没答上、已在后台实时搜:回答要照实说实时搜的进度(结果里 answer 写好了,直接照抄),"
                     "⛔ 只说库里没有、⛔ 说成别的进度")
+        if (lv.get("in_thread") or lv.get("other_topic")) and DM_SAY_RE.search(whole):
+            return ("实时搜的结果会回在他问的这个话题里,⛔ 说私信 / 等私信(结果里 answer 写好了,直接照抄)")
+        wrong = WHERE_BAN["here" if lv.get("in_thread") else "other" if lv.get("other_topic") else "dm"]
+        if wrong.search(whole):            # wrong about where the result is (fell back to DM / another thread, never "posted in this thread")
+            return "实时搜的结果在哪说错了(这个话题 / 之前问的话题 / 私信),照抄结果里 answer 的说法"
         miss = _unnamed(whole, lv)
         if miss:
             # every source in the deals source table must be named; unconnected / failed ones after "没查:" (not checked), never silently skipped or
@@ -1020,23 +1271,48 @@ LIVE_WHERE = "美卡论坛和网上"  # legacy wording when the source table is 
 #: Required / forbidden phrases per state in deals replies carrying live (`problem`): never just "not in the KB"; right after
 #: starting, "live search done, DM sent" must not pass on keywords alone (stating the opposite of the real progress)
 LIVE_SAY = {
-    "started": (re.compile(r"在搜|正在.{0,4}搜|搜完"), re.compile(r"已私信|搜过|没搜到|没搜成")),
-    "running": (re.compile(r"在搜|还在跑|正在.{0,4}搜|搜完"), re.compile(r"已私信|没搜到|没搜成")),
-    "done": (re.compile(r"已私信|私信你了|私信给你了"), re.compile(r"在搜|还在跑|没搜到|没搜成")),
-    "done0": (re.compile(r"没搜到"), re.compile(r"已私信|在搜|还在跑")),
-    "failed": (re.compile(r"没搜成|没搜全"), re.compile(r"已私信|在搜|还在跑")),
-    "error": (re.compile(r"没启动成|没起来"), re.compile(r"已私信|在搜|还在跑|搜过")),
-    "unsure": (re.compile(r"没确认"), re.compile(r"已私信")),
+    # claiming "checked every source, nothing" right after starting = wrong progress
+    # "已发在这个话题里" = the "已私信" case when the result returns to the original thread (`THREAD_WORDS`)
+    "started": (re.compile(r"在搜|正在.{0,4}搜|搜完"), re.compile(r"已私信|已发在|搜过|没搜到|没搜成|查了一遍|挨个查|都没有这类|都没找到")),
+    "running": (re.compile(r"在搜|还在跑|正在.{0,4}搜|搜完"), re.compile(r"已私信|已发在|没搜到|没搜成")),
+    "done": (re.compile(r"已私信|私信你了|私信给你了|已发在(这个|你之前问的那个)话题"), re.compile(r"在搜|还在跑|没搜到|没搜成")),
+    "done_kb": (re.compile(r"已私信|私信你了|私信给你了|已发在(这个|你之前问的那个)话题"), re.compile(r"在搜|还在跑|没搜到|没搜成|实时搜过")),
+    "unsure_kb": (re.compile(r"没确认"), re.compile(r"已私信|已发在|实时搜过")),
+    "done0": (re.compile(r"没搜到"), re.compile(r"已私信|已发在|在搜|还在跑")),
+    "failed": (re.compile(r"没搜成|没搜全"), re.compile(r"已私信|已发在|在搜|还在跑")),
+    "error": (re.compile(r"没启动成|没起来"), re.compile(r"已私信|已发在|在搜|还在跑|搜过")),
+    "unsure": (re.compile(r"没确认"), re.compile(r"已私信|已发在")),
 }
+#: Result returns to the asked thread (live view in_thread): LIVE_TEXT's "私信" (DM) wording becomes thread wording (in order, longest first)
+THREAD_WORDS = (("结果的私信没确认发出", "结果没确认发出"), ("私信没确认发出", "结果没确认发出"), ("没收到私信的话", "没看到结果的话"),
+                ("已私信你", "已发在这个话题里"), ("等我私信", "等我在这里回你"), ("私信你", "发在这个话题里"),
+                ("看私信", "看这个话题里的结果"))
+#: Result is in another thread asked earlier (task already pushing / pushed, live view other_topic)
+OTHER_WORDS = (("结果的私信没确认发出", "结果没确认发出"), ("私信没确认发出", "结果没确认发出"), ("没收到私信的话", "那边没看到结果的话"),
+               ("已私信你", "已发在你之前问的那个话题里"), ("等我私信", "等我在你之前问的那个话题里回"),
+               ("私信你", "发在你之前问的那个话题里"), ("看私信", "看你之前问的那个话题"))
+#: Destinations not to claim, by where the result is (live view in_thread / other_topic / neither = DM)
+WHERE_BAN = {"here": re.compile(r"之前问的那个(话题|会话)"), "other": re.compile(r"(发|回)在这(个|里|儿)(话题|会话)?"),
+             "dm": re.compile(r"(发|回)在(这个|你之前问的那个)(话题|会话)|(发|回)在这(里|儿)")}
+#: Returning to the thread but the reply still says DM ("别私信" (don't DM) and other negations don't count)
+DM_SAY_RE = re.compile(r"(?<![别不])(私信|私聊)")
 #: Live-search states: (conclusion phrase, explanation, action). Never use words like "valid / doable / can apply" (the
 #: exit gate treats them as urging).
 #: {where} = sources queried per the deals source table, {missed} = ";没查:微信群(还没授权读群)…" (not checked: WeChat
 #: group (not authorized yet)…) (`_cover`)
 LIVE_TEXT = {
-    "started": ("我正在实时搜", "我这就按撸毛来源总表实时搜(查{where}),搜完(几分钟)私信你整理结果和原帖链接{missed}", "不用你做,等我私信"),
+    # check the KB entries are still valid first, live-search only if not enough, DM the most doable way; no vague "几分钟" (few minutes) promises
+    "started": ("我正在实时搜", "我先核库里的条目还在不在有效期,不够就按撸毛来源总表实时搜(查{where}),搜完整理好现在最可行的做法和原帖链接私信你{missed}",
+                "不用你做,等我私信"),
     "running": ("我正在实时搜", "{ago}开始的实时搜还在跑(按来源总表查{where}),搜完私信你{missed}", "不用你做,等我私信"),
     "done": ("刚实时搜过", "{ago}按撸毛来源总表查过{where},{what}已私信你,都是论坛 / 网上的说法、还没核实{missed}",
              "看私信,办之前看原帖最新回复和官方条款"),
+    # enough valid KB entries, no live search this time (KB first; don't still say "刚实时搜过" (just searched), it contradicts the
+    # source record; no "有效" (valid) in the text - without an id the exit gate rejects it as urging)
+    "done_kb": ("刚核过撸毛库", "{ago}先核了撸毛库里的条目(查{where}),库里的条目够回答你这个问题,{what}已私信你,这次没实时搜{missed}",
+                "看私信,办之前看原帖最新回复和官方条款"),
+    "unsure_kb": ("刚核过撸毛库", "{ago}先核了撸毛库里的条目(查{where}),库里的条目够回答你这个问题,私信没确认发出{missed}",
+                  "没收到私信的话过半小时再问我,我再核一遍"),
     "done0": ("实时搜也没搜到", "{ago}按撸毛来源总表查过{where},也没搜到相关的{missed}", "不用你做,有新的我再告诉你"),
     "unsure": ("刚实时搜过", "{ago}按来源总表实时搜过{where},结果的私信没确认发出{missed}", "没收到私信的话过半小时再问我,我重搜一遍"),
     # report what was checked even when the search failed / didn't start (otherwise a checked forum would be missing from the
@@ -1076,7 +1352,11 @@ def _ago(m) -> str:
 
 def _live_state(live) -> str:
     st = str(live.get("state") or "") if isinstance(live, dict) else ""
-    return "done0" if st == "done" and not live.get("leads") else st
+    if st == "done" and not live.get("leads"):
+        return "done0"
+    if live.get("kb_only") and st in ("done", "unsure"):
+        return st + "_kb"
+    return st
 
 
 def live_text(live) -> tuple[str, str, str] | None:
@@ -1091,7 +1371,11 @@ def live_text(live) -> tuple[str, str, str] | None:
     where, missed, did = _cover(live)
     n = int(live.get("leads") or 0)
     what = f"整理好的做法和 {n} 条来源" if live.get("analysis") else f"搜到的 {n} 条线索"
-    return t[0], t[1].format(ago=_ago(live.get("minutes_ago")), n=n, where=where, missed=missed, what=what, did=did), t[2]
+    body, todo = t[1], t[2]
+    words = THREAD_WORDS if live.get("in_thread") else OTHER_WORDS if live.get("other_topic") else ()
+    for a, b in words:                        # results return to the thread: never say "私信你" (DM you)
+        body, todo = body.replace(a, b), todo.replace(a, b)
+    return t[0], body.format(ago=_ago(live.get("minutes_ago")), n=n, where=where, missed=missed, what=what, did=did), todo
 
 
 def render(res: dict) -> str:
@@ -1106,9 +1390,57 @@ def render(res: dict) -> str:
         return res.get("answer") or J.render(res)
     if res.get("lib") == "methods":  # methods / techniques KB
         return MA.render(res)
+    if res.get("intent") == OC.INTENT:              # welcome-bonus task of an own card: answer only that card, never a promo list
+        return _render_owncard(res)
     if res.get("detail"):
         return render_detail(res["detail"], res.get("today"))
     return _render_offers(res)
+
+
+def _render_owncard(res: dict) -> str:
+    """Welcome-bonus task / progress of an own card, in Q&A format: the KB's verified entry (threshold, period, deadline) / only an
+    unverified one (say don't rely on it yet) / none (other entries are something else); report a running live search; end with
+    where to see progress. Never list other cards / hotels / merchant promos. Passes `problem` itself."""
+    card = res.get("card") if isinstance(res.get("card"), dict) else {}
+    name, prog = card.get("label") or "这张卡", (card.get("progress") or OC.PROGRESS_DEFAULT).rstrip("。")
+    if not card.get("known"):
+        return ("你开的是哪张卡?说一下卡的全名(比如 Amex Cobalt、Rogers Mastercard),我按那张卡查开卡任务。\n"
+                f"进度:{prog}。")
+    today = K._day(res.get("today")) if res.get("today") else datetime.now(home_tz()).date()
+    offers = [v for v in res.get("offers") or [] if isinstance(v, dict)]
+    act = [v for v in offers if OC.active(v, today)]
+    pick = (act or offers or [None])[0]
+    lines = []
+    if act:
+        lines.append(f"你开的 {name} 开卡奖励,库里核实过的是这条:")
+    elif pick is not None and pick.get("status") == "active":         # verified, not started yet (never call it unverified)
+        lines.append(f"你开的 {name} 开卡奖励,库里这条还没到开始日:")
+    elif pick is not None:
+        lines.append(f"库里没有 {name} 核实过有效期的开卡奖励,只有这条没核实的,先别当准的:")
+    else:
+        others = f"(查到的 {res['others_n']} 条都是别的卡或促销,跟你问的不是一回事)" if res.get("others_n") else ""
+        lines.append(f"库里没收录 {name} 的开卡奖励{others}。")
+        if res.get("inactive"):
+            lines.append(f"这张卡库里另有 {len(res['inactive'])} 条旧的,都已过期或可能失效。")
+    if pick is not None:
+        up = _upcoming(pick, today)
+        tail = "(美国的)" if pick.get("regions") == ["US"] else ""
+        reward = f"({_clean(_not_yet_text(pick['reward'], up), 60)})" if pick.get("reward") else ""
+        # reward text untruncated (the threshold is what was asked; the list view cuts it)
+        # spend / annual fee written only in the conditions go on the same line; copied verbatim, the gate checks the fee clause word for word
+        cond = " ".join(str(pick.get("conditions") or "").split())
+        cond = f";{_clean(cond, 80)}" if cond else ""
+        lines.append(f"〔{pick['ref']}〕{_clean(_not_yet_text(pick['title'], up), 60)}{reward}:{pick.get('status_note', '')}{tail}{cond}。")
+        if pick.get("steps"):
+            lines.append(_offer_step_lines(pick, up=_upcoming(pick, today))[1])     # conditions / time limit (source text)
+        lines.append(OC.PERSONAL)
+    lv = live_text(res.get("live"))
+    if lv:
+        lines.append(f"{lv[1]}。")
+    lines.append(f"进度:{prog}。")
+    if pick is not None and _http(pick):
+        lines.append(f"来源:〔{pick['ref']}〕{_http(pick)[-1]}")
+    return "\n".join(lines)
 
 
 def _offer_where(res: dict) -> str:
@@ -1147,10 +1479,16 @@ def _render_offers(res: dict) -> str:
         rel = "与你问的相关的"  # match can come from any search term, so it can't be attributed to the first two words.
     today = K._day(res.get("today")) if res.get("today") else datetime.now(home_tz()).date()
     up = sum(_upcoming(v, today) for v in show)  # not-yet-started entries don't count toward "现在有 N 个" (N available now)
+    # no deadline = unverified, never counted as "有效" (valid)
+    unv = sum(v.get("status") == "unverified" and not _upcoming(v, today) for v in show)
+    unv_s = f"{unv} 个没写截止日期、没核实"
     if up and up == len(show):
         head = f"{_clean(where, 24)}有 {up} 个{rel}offer 还没开始"
+    elif len(show) - up - unv:
+        head = (f"{_clean(where, 24)}现在有 {len(show) - up - unv} 个{rel}有效 offer" + (f",另有 {unv_s}" if unv else "")
+                + (f",另有 {up} 个还没开始" if up else ""))
     else:
-        head = f"{_clean(where, 24)}现在有 {len(show) - up} 个{rel}有效 offer" + (f",另有 {up} 个还没开始" if up else "")
+        head = f"{_clean(where, 24)}没有核实过有效期的{rel}offer,有 {unv_s}" + (f",另有 {up} 个还没开始" if up else "")
     if terms and not matched and offers:
         head += f"(没有直接提到 {what} 的)"
     extra = len(show) - len(show_v)
@@ -1255,6 +1593,60 @@ def fallback(ctx: Ctx) -> str:
     return FAIL_TEXT
 
 
+def direct_fallback(ctx: Ctx) -> str:
+    """The reply when it still fails after the retries (answer what was asked, no template): never substitute `render`'s whole
+    method card / offer list. The code replies for tracking / want-to-buy / slang / comparison do answer it -> `fallback` as before;
+    otherwise say the KB has nothing that answers this directly, report a running live search, and give the most relevant id
+    (drill down if wanted). Passes `problem` itself (locked by tests)."""
+    if ctx.owncard is not None:                 # own-card question: the code reply answers that card (threshold / live progress / where to see progress)
+        return render(ctx.owncard)
+    if ctx.owncard_missing:                     # code querying with the original question failed too
+        return FAIL_TEXT
+    last = ctx.last
+    if ctx.track or ctx.buy_ask is not None or ctx.jargon_q or ctx.portal_q or last is None \
+            or isinstance(last.get("portal"), dict) or last.get("qtype") in ("buy", "track_hint", "jargon"):
+        return fallback(ctx)
+    # when the live search judged "the KB entries suffice" (done_kb), don't also say the KB has nothing direct; report progress only
+    kb_ok = isinstance(last.get("live"), dict) and _live_state(last["live"]) in ("done_kb", "unsure_kb")
+    lines = [] if kb_ok else [DIRECT_HEAD]
+    views = [v for v in list(last.get("offers") or []) + list(last.get("methods") or []) + [last.get("detail")] if isinstance(v, dict)]
+    valid = [v for v in views if v.get("ref") and _ok(v)]
+    om = OFFER_REF_RE.search(ctx.question or "")          # asked about M34 / O12: give that one (never another from the last query)
+    want = f"O{om.group(1)}" if om else _method_ref(ctx.question, ctx.thread)
+    # follow-up: prefer an entry the previous reply covered that was found again this turn; for a keyword query with no entry
+    # matching any keyword, don't substitute the first valid one; node-only lookups (no keywords) and ones the live search judged
+    # sufficient (kb_ok) still give the first one
+    # a question naming a new merchant / card uses this turn's results, not old entries from the thread
+    follow = not _names_target(ctx.question or "", merchant_only=True)
+    shown = [r for r in (gideon_cites(ctx.thread) if follow else []) if _ok(ctx.offers.get(r))]
+    drilled = (last.get("detail") or {}).get("ref")
+    if drilled in shown:                # "the second one's link" drilled into it this turn: give it, not the first from history
+        shown.insert(0, shown.pop(shown.index(drilled)))
+    if want and _ok(ctx.offers.get(want)):
+        pick = ctx.offers[want]
+    elif shown:
+        pick = ctx.offers[shown[0]]
+    else:
+        pick = next((v for v in valid if v.get("match")), valid[0] if valid and (kb_ok or not last.get("terms")) else None)
+    if pick is None and not views and not (last.get("inactive") or last.get("methods_inactive")):
+        lines.append(DIRECT_NONE)
+    elif pick is None and not valid:
+        lines.append(DIRECT_DEAD)
+    lv = live_text(last.get("live"))
+    if lv and not kb_ok:                    # searching / searched: report progress (no id: an id-less progress line would read as being about it)
+        lines.append(f"{lv[1]}。")
+    if pick is not None and (not lv or kb_ok):      # done_kb = the KB suffices -> still give it (this gate requires at least one valid entry listed)
+        today = ctx.today or datetime.now(home_tz()).date()
+        ln = MA._line(pick, 0) if pick.get("lib") == "method" else _line(pick, 0, today)
+        lines += [DIRECT_SHOWN if pick["ref"] in shown else DIRECT_PICK, ln[1:]]      # strip the number "①"
+        full = ctx.offers.get(pick["ref"]) or pick          # list summaries lack sources, the drill-down detail has them
+        if _http(full):                     # valid entries need a source link (checked by this gate)
+            lines.append(f"来源:〔{pick['ref']}〕{_http(full)[-1]}")
+    if lv and kb_ok:                        # KB suffices: progress goes last (before, it would read as being about the next line)
+        lines.append(f"{lv[1]}。")
+    return "\n".join(lines)
+
+
 def ctx_of(res: dict, question: str | None = None, thread: str = "") -> Ctx:
     """Results the code looked up itself (fallback when Qwen is unavailable) -> exit-gate context; thread = thread context
     (a follow-up like "how do I apply for that one" also counts as a deals question)."""
@@ -1269,7 +1661,7 @@ SPEAKER_RE = re.compile(r"(?m)^(?=Gideon\s*[::])")
 #: Where a Gideon reply ends: the next speaker ("Alex: ", a relative's name, `build_context` writes "<name>: <text>") or a
 #: section heading ("【Alex 的最新一句】" = Alex's latest message);
 #: the code reply's own labels ("结论:", "细节:" = conclusion, details) don't count
-TURN_END_RE = re.compile(r"(?m)^(?:【|(?!Gideon|结论|发生了什么|要你做什么|细节|详情)[^\s::【〔]{1,20}: )")
+TURN_END_RE = re.compile(r"(?m)^(?:【|(?!Gideon|结论|发生了什么|要你做什么|细节|详情|来源)[^\s::【〔]{1,20}: )")
 
 
 def last_refs(thread: str) -> list[str]:
@@ -1281,6 +1673,19 @@ def last_refs(thread: str) -> list[str]:
     If the latest reply cited only methods [M<n>] -> [] (never skip past it to offers in an earlier reply; method follow-ups
     use `last_cites`)."""
     return [r[1:] for r in last_cites(thread) if r.startswith("O")]
+
+
+def gideon_cites(thread: str) -> list[str]:
+    """Like `last_cites` but only Gideon's replies (an [O12] the user mentioned, or a reply that only asked to clarify, don't count
+    as covered); no "Gideon:" line in the thread = []."""
+    for part in reversed(SPEAKER_RE.split(thread or "")):
+        if not part.startswith("Gideon"):
+            continue
+        end = TURN_END_RE.search(part)
+        refs = list(dict.fromkeys(_refs(part[:end.start()] if end else part)))
+        if refs:
+            return refs
+    return []
 
 
 def last_cites(thread: str) -> list[str]:
@@ -1332,6 +1737,8 @@ def params_for(question: str, thread: str = "") -> dict:
     m = OFFER_REF_RE.search(question or "")
     if m:
         return {"offer": f"O{m.group(1)}"}
+    if OC.asks(question):                                 # own card: the original question (the connector must see "我开了" = I opened)
+        return {"query": (question or "")[:200]}
     mr = _method_ref(question or "", thread)
     if mr:
         return {"method": mr}
@@ -1349,3 +1756,20 @@ def params_for(question: str, thread: str = "") -> dict:
 def check_for(ctx: Ctx):
     """For the plain-language rewrite (plainout.gate check=): the rewrite must pass the deals gate too."""
     return lambda t: problem(t, ctx)
+
+
+def check_without_quotes(check, accepted: str):
+    """Before sending an accepted escalated-tier draft: its "依据:...「quote」" lines are verified source text and are not checked as a
+    deals reply (a bonus / date in a teacher's words would swap out an accepted school answer). Other lines are checked; only
+    basis lines appearing verbatim in `accepted` are exempt."""
+    quotes = [ln.strip() for ln in (accepted or "").splitlines() if ln.strip().startswith(QUOTE_HEAD)]
+
+    def checked(text: str) -> str | None:        # only a line that is wholly that basis is exempt; embedded in another sentence it is checked
+        return check("\n".join(ln for ln in (text or "").splitlines() if ln.strip() not in quotes))
+    return checked
+
+
+def _card_ok(want: str, got: str) -> bool:
+    """Own card: did the tool query the card asked about (`owncard.same_card` covers); when the question names no card (empty key), the
+    "which card" result of the original question is empty-keyed too and counts as correct (not unchecked / KB unavailable)."""
+    return got == "" if want == "" else OC.same_card(want, got, covers=True)

@@ -1,6 +1,6 @@
 # Unified public MCP entry point
 
-`https://gideon.home.example/mcp`: the single entry through which Grok (in the car) and Muse (Marketplace agent) connect from **their own clouds**. Design decision: open it, but with solid protection.
+`https://gideon.home.example/mcp`: the single entry through which the owner's own clients (Grok in the car, ChatGPT; the `owner` profile) and Muse (Marketplace agent) connect from **their own clouds**. Design decision: open it, but with solid protection.
 Code `src/gideon/mcpgw/`, config `config/mcp_gateway.toml`, ops `bin/gideon-mcp`, tests `tests/test_mcpgw*.py`.
 
 ## Topology
@@ -18,21 +18,9 @@ No new port; it goes through NPM on 443. NPM's allow rules are the first layer, 
 
 See `docs/reference/public-mcp-threats.md` (threat → countermeasure → code location, authorize-page CSP, probe checklist).
 
-## Tool allow-lists
+## Profiles, identity, tools and confirmation cards
 
-Defined in `mcpgw/tools.py` (`TOOLS`), enabled per profile in `config/mcp_gateway.toml`. **Capability not enabled → the tool is invisible to every client** (not in `tools/list`, nonexistent for `tools/call`).
-
-| Profile | Tool → capability | Status |
-| --- | --- | --- |
-| grok | `ac_set_temperature` (18–26) → `ha.climate_set` | enabled |
-| grok | `curtain` (open/close) → `ha.cover_set` | enabled |
-| grok | `announce` (≤ 120 chars, optional room) → `ha.say_room` | enabled, Google speakers only |
-| muse | `check_floor` → `idle.floor_check`, returns only `satisfied` yes / no, never the number | enabled, verified on target |
-| muse | `scrub_outbound` → `idle.scrub_text`, returns `clean` + categories | enabled, verified on target |
-| muse | `ask_owner` → `muse.owner_confirm` (button card) | enabled |
-| muse | `record_sale` → `idle.record_sale` (asks the owner first) | enabled |
-
-Spending / vehicle-control / deletion capabilities are never allow-listed (`FORBIDDEN_CAPS` + tests). Unimplemented capabilities aren't faked.
+See `public-mcp-profiles.md`: two profiles, `owner` / `muse`; identity is recognized by key only; tools are read-only, direct, or confirmation-card.
 
 ## Monitoring and kill switch
 
@@ -89,11 +77,11 @@ Emergency: the Lark card button or `ssh server 'cd ~/Personal/Gideon && bin/gide
 
 ## Agent fallback
 
-**No model calls** on the gateway path; everything is decided in code. The only injection surface is tool parameters, locked down by strict schemas and result filtering, so a manipulated caller can only do allow-listed, in-range things.
+**No model calls** on the gateway path (except the existing processing inside the `deals_search` / `school_search` capabilities); authentication, allow-list, parameter validation and rate limiting are all code. Read-only results include third-party text such as school messages, which could manipulate the calling model; at most it can read what its profile may read, operate low-risk devices, or send the owner a card to tap. No agent fallback is needed; code + executor + a human (authorize page, alerts) cover it.
 
 ## What will change / what to do on errors
 
-- New clients / tools: define in `tools.py`, enable in `mcp_gateway.toml`, and enable the capability after on-target verification (missing any of the three = invisible).
+- New clients / tools: define in `tools.py` (read / direct / confirm), enable in `mcp_gateway.toml`, enable the capability after on-target verification (missing any of the three = invisible), and update the allow-list table in `tests/test_mcpgw_owner.py`.
 - Protocol version changes: add to `PROTOCOLS`; incompatible clients show up as failed initialize negotiation — check `tools_list` / `internal_error` in the audit.
 - Errors: internal exceptions return a generic 500 and are audited; suspected attack → `kill`, check `audit` / `clients`, `revoke --all`, `probe --expect-closed`.
 - unknown (executor write not confirmed by readback) is passed to the caller as "don't retry", ⛔ the gateway never reruns automatically.

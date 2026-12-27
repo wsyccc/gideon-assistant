@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 
+from . import calendar_reconcile as RC
+
 SCHOOL = "exs"
 # Calendar event title / notes are read by the family (Chinese by design).
 PREFIX = "Mia 学校活动:"
@@ -297,24 +299,69 @@ def _items_of(cur: dict) -> dict:
     return {r: dict(one) for r in notes[len(NOTES_HEAD):].split(";") if r.strip()}
 
 
+def _same_thing(a: str, b: str) -> bool:
+    """Whether two source item names mean the same thing (merge_names rule: one word set contains the other)."""
+    x, y = _words(name_of(a)), _words(name_of(b))
+    return bool(x and y) and (x <= y or y <= x)
+
+
+def _still_says(now: str, was: str) -> bool:
+    """Today's calendar item still covers all of the original one (half of a merged title gone = that one was withdrawn)."""
+    return bool(_words(name_of(was))) and _words(name_of(was)) <= _words(name_of(now))
+
+
+def _mark_calendar_twins(old: dict, new: dict) -> dict:
+    """Note on the item the school-calendar name(s) of the same thing (cal): once the calendar withdraws it, the newsletter item
+    must not be restored when it slides out of the window. Matched by the calendar's own name only (newsletter punctuation / wording
+    changes still match); never passed on through a newsletter title: "Grandparents Day and Christmas Matinee" records the
+    calendar's Grandparents Day, a separately listed "Christmas Matinee" has nothing to do with it."""
+    cals = {r for items in (old, new) for r, it in items.items() if "calendar" in (it.get("src") or [])}
+    cals |= {c for it in old.values() for c in it.get("cal") or []}
+    out = {}
+    for r, it in new.items():
+        mine = sorted(c for c in cals if _same_thing(r, c))
+        out[r] = {**it, "cal": mine} if mine else it
+    return out
+
+
+def _add_sources(old: dict, w) -> dict:
+    """Sources recorded when writing on a partial newsletter run: old record ∪ seen now - unseen items must not be lost, new ones are recorded."""
+    was = _items_of(old)
+    items = dict(was)
+    for r, it in w.items.items():
+        o = items.get(r) or {}
+        items[r] = {**o, "src": sorted(set(o.get("src") or []) | set(it["src"])), "pub": max(o.get("pub") or "", it["pub"])}
+    return {"src": sorted(set(old.get("src") or []) | set(w.src)), "pub": max(old.get("pub") or "", w.pub),
+            "items": _mark_calendar_twins(was, items)}
+
+
 def carried(days: dict, events: list[dict], today: date, missing: dict | None = None) -> tuple[list[dict], list[str]]:
     """Per-item sliding-window protection: an item recorded for a day in state that is missing from today's calendar /
     newsletters, came only from a newsletter (not the calendar), and whose issue had reached the LOOKBACK window edge
     **on the day it disappeared** (whole day gone = first miss recorded in `missing`; otherwise today) -> the window
     slid past it, so restore it from the original entry (as a synthetic newsletter event). That way a remaining
     item on the same day doesn't trigger an "update" that drops it from the title, and a fully gone day isn't
-    deleted. Items that vanished while still inside the window (truly withdrawn) are not restored later.
+    deleted. Items that vanished while still inside the window (truly withdrawn) are not restored later; nor are items the
+    school calendar once had as the same thing (names may differ) and no longer has today (= the school withdrew it).
     Returns (restored events, explanations)."""
-    seen = {d.isoformat(): set(w.items) for d, w in desired(events, today).items()}
+    want = desired(events, today)
+    seen = {d.isoformat(): set(w.items) for d, w in want.items()}
+    on_cal = {d.isoformat(): [r for r, it in w.items.items() if "calendar" in it["src"]] for d, w in want.items()}
     out: list[dict] = []
     why: list[str] = []
     for k in sorted(days):
         cur = days[k]                                    # also for "exists" (covered by others): if theirs is deleted later we must recreate every item
         gone = (missing or {}).get(k) or today.isoformat()
-        for raw, it in sorted(_items_of(cur).items()):
+        items = _items_of(cur)
+        items = _mark_calendar_twins(items, items)
+        for raw, it in sorted(items.items()):
             if raw in seen.get(k, set()) or not isinstance(it, dict):
                 continue
             if not _slid_out({"src": it.get("src"), "pub": it.get("pub")}, gone):
+                continue
+            # if any recorded calendar name is gone today, don't restore (matching by the merged newsletter title would bring back the withdrawn one)
+            if not all(any(_still_says(n, c) for n in on_cal.get(k, [])) for c in it.get("cal") or []):
+                why.append(f"not restored: {k} {name_of(raw)} (the same thing in the school calendar was withdrawn)")
                 continue
             d = date.fromisoformat(k)
             out.append({"summary": raw, "start": k, "end": (d + timedelta(days=1)).isoformat(), "uid": f"carried:{k}:{raw}",
@@ -372,141 +419,185 @@ def sync(events: list[dict], today: date, execute, *, path: Path, get=None, news
     persisting state after every step. news_full=False (newsletter unreadable / incomplete): create only, no update or
     delete. real=False: plan only; never writes or touches state. existing(d) -> that day's family-calendar events
     (calendar.events shape); if given, first check whether someone else already created the same thing
-    (covered_by_other)."""
-    st = load_state(path)
-    days: dict = {k: v for k, v in st["days"].items() if k >= today.isoformat()}   # past days are left alone (kept in the calendar as a record)
-    missing: dict = {k: v for k, v in st["missing"].items() if k in days}
-    rep = Report()
-    keep, why = carried(days, events, today, missing)
-    rep.lines.extend(why)
-    want = desired(list(events) + keep, today)
+    (covered_by_other).
+    Which step to take = the calendar reconcile subgraph (`calendar_reconcile`); this only says what each step does."""
+    return RC.run(ActivityJob(events, today, execute, path=path, get=get, news_full=news_full, real=real,
+                               existing=existing)).rep
 
-    def save():
-        if real:
-            save_state(path, {"days": days, "missing": missing})
 
-    def srcrec(k: str, w: Want) -> dict:
-        """Sources to record: newsletter complete -> what we saw now; incomplete -> keep the recorded ones (partial view must
-        not overwrite)."""
-        if news_full:
-            return {"src": list(w.src), "pub": w.pub, "items": w.items}
-        return {f: days[k][f] for f in ("src", "pub", "items") if f in days.get(k, {})}
+class ActivityJob(RC.Job):
+    """Job of the calendar reconcile subgraph: each method is what one graph step does."""
+    def __init__(self, events, today, execute, *, path, get, news_full, real, existing):
+        self.events, self.today, self.execute, self.path = events, today, execute, path
+        self.get, self.news_full, self.dry, self.existing = get, news_full, not real, existing
+        self.rep = Report()
 
-    def note(s: str, bad: bool = False):
-        rep.lines.append(s)
-        rep.failed += bad
+    def source(self) -> str:
+        return RC.FULL if self.news_full else RC.PARTIAL
 
-    for d, w in want.items():
+    def current(self) -> None:
+        st = load_state(self.path)
+        lo = self.today.isoformat()
+        self.days = {k: v for k, v in st["days"].items() if k >= lo}          # past days are left alone (kept in the calendar as a record)
+        self.missing = {k: v for k, v in st["missing"].items() if k in self.days}
+
+    def observe(self) -> None:
+        """Compute what should exist after window restores, then find days gone from state: withdrawn only if missed by runs on two different dates."""
+        keep, why = carried(self.days, self.events, self.today, self.missing)
+        self.rep.lines.extend(why)
+        self.want = desired(list(self.events) + keep, self.today)
+        self.gone = [(k, self._vanished(k)) for k in sorted(self.days) if date.fromisoformat(k) not in self.want]
+
+    def _vanished(self, k: str) -> str:
+        """A day that disappeared -> untrack (someone else's) / frozen / slid / wait (first day) / confirmed."""
+        cur = self.days[k]
+        if cur.get("status") == "exists":
+            return "untrack"
+        if self.frozen:
+            return "frozen"
+        today, first = self.today.isoformat(), self.missing.get(k)
+        # an item the school calendar also had is gone (carried didn't restore it) = really withdrawn, no whole-day window protection
+        if _slid_out(cur, first or today) and not any(it.get("cal") for it in _items_of(cur).values()):
+            return "slid"
+        if first is None or first >= today:
+            if not self.dry:
+                self.missing[k] = first or today
+            return "wait"
+        return "confirmed"
+
+    def plan(self) -> list:
+        steps = [self._plan_day(d, w) for d, w in self.want.items()]
+        steps += [self._plan_gone(k, verdict) for k, verdict in self.gone]
+        return [s for s in steps if s is not None]
+
+    def _srcrec(self, k: str, w: Want) -> dict:
+        """Sources to record: newsletter complete -> what we saw now; incomplete -> keep the recorded ones (a partial view must not overwrite)."""
+        old = self.days.get(k) or {}
+        if not self.frozen:
+            return {"src": list(w.src), "pub": w.pub, "items": _mark_calendar_twins(_items_of(old), w.items)}
+        return {f: old[f] for f in ("src", "pub", "items") if f in old}
+
+    def _plan_day(self, d: date, w: Want):
         k = d.isoformat()
-        missing.pop(k, None)
-        if k in days and real and news_full:
-            # refresh sources every run (used later to tell "not visible" from "withdrawn"); never overwrite on a partial newsletter run
-            days[k] = {**days[k], "src": list(w.src), "pub": w.pub, "items": w.items}
-        cur = days.get(k)
-        if cur is not None and cur.get("status") == "exists" and existing is not None:
+        self.missing.pop(k, None)
+        if k in self.days and not self.dry and not self.frozen:
+            # refresh sources every run (later tells "not visible" from "withdrawn"); never overwrite on a partial newsletter run
+            self.days[k] = {**self.days[k], **self._srcrec(k, w)}
+        cur = self.days.get(k)
+        if cur is not None and cur.get("status") == "exists" and self.existing is not None:
             cur = None                                         # re-check others' event every run: deleted / new activity that day -> create
         if cur is None:
-            if existing is not None:
-                mine = frozenset(v["uid"] for v in days.values() if v.get("uid"))
-                try:
-                    evs = existing(d)
-                except (OSError, ValueError, LookupError, RuntimeError, TypeError) as e:
-                    note(f"not written: {k} {w.title} (could not read that day's family calendar: {type(e).__name__}; retry next run)", True)
-                    continue
-                other = covered_by_other(evs, w, mine)
-                block = None if other is not None else blocked_by(evs, w, mine)
-                if other is not None or block is not None:
-                    if real:
-                        days[k] = {"status": "exists", "title": w.title, "notes": w.notes, **srcrec(k, w)}
-                        save()
-                    note(f"already in calendar: {k} \"{other}\" (someone else's all-day event; not creating, not editing / deleting it)"
-                         if other is not None else
-                         f"cannot write: {k} {w.title} (a similar all-day \"{block}\" exists that day; the duplicate check "
-                         f"would block it; keeping both needs an explicit owner request)")
-                    continue
-            if not real:
-                note(f"would create: {k} {w.title} (dry-run, not written)")
-                continue
-            rid = fresh_rid(f"school-activity-{SCHOOL}-{d:%Y%m%d}-{_h(w)}", get, dead=lambda r: _deleted(_uid(r), get))
-            if rid is None:
-                note(f"write failed: {k} {w.title} (failed {MAX_ATTEMPTS} times; waiting for content to change)", True)
-                continue
-            s, msg = _outcome(execute("calendar.create_event", create_params(d, w), rid))
-            if s == "failed" and _same_day_exists(msg):
-                days[k] = {"status": "exists", "title": w.title, "notes": w.notes, **srcrec(k, w)}
-                note(f"already in calendar: {k} {w.title} (same-name all-day event exists; not creating, not editing / deleting it)")
-            elif s == "failed":
-                note(f"write failed: {k} {w.title} ({msg[:80]})", True)
-            else:
-                days[k] = {"status": "unknown" if s == "unknown" else "ok", "uid": _uid(rid), "rid": rid,
-                           "title": w.title, "notes": w.notes, "src": list(w.src), "pub": w.pub, "items": w.items}
-                note(f"created: {k} {w.title}" + _unsure(s))
-            save()
-        elif cur.get("status") == "exists":
-            continue
-        elif (cur.get("title"), cur.get("notes")) != (w.title, w.notes):
-            if not news_full:
-                note(f"not updating yet: {k} (school newsletter unreadable / incomplete)")
-                continue
-            if not real:
-                note(f"would update: {k} {cur.get('title')} → {w.title} (dry-run, not written)")
-                continue
-            n = int(cur.get("n") or 0)                         # update counter: in A→B→A→B the second →B must not replay the first receipt
-            rid = fresh_rid(f"school-activity-upd-{cur['uid']}-{n}-{_h(w)}", get)
-            if rid is None:                                  # most likely deleted manually: stop tracking (don't error every day)
-                note(f"cannot update, no longer tracking: {k} {cur.get('title')} (failed {MAX_ATTEMPTS} times; probably deleted manually)", True)
-                days.pop(k)
-                save()
-                continue
-            s, msg = _outcome(execute("calendar.update_event", {"uid": cur["uid"], "scope": "series",
-                                                                "title": w.title, "notes": w.notes}, rid))
-            if s == "failed":
-                note(f"update failed: {k} {w.title} ({msg[:80]})", True)
-            else:
-                days[k] = {**cur, "title": w.title, "notes": w.notes, "n": n + 1,
-                           "status": "unknown" if s == "unknown" else cur.get("status", "ok")}
-                note(f"updated: {k} {cur.get('title')} → {w.title}" + _unsure(s))
-            save()
+            return self._plan_new(d, w)
+        if cur.get("status") == "exists" or (cur.get("title"), cur.get("notes")) == (w.title, w.notes):
+            return None
+        if self.frozen:
+            return RC.Step("hold", lines=[f"not updating yet: {k} (school newsletter unreadable / incomplete)"])
+        return RC.Step("update", apply=self._update, data=(k, cur, w),
+                       preview=f"would update: {k} {cur.get('title')} → {w.title} (dry-run, not written)")
 
-    for k in sorted(days):
-        if date.fromisoformat(k) in want:
-            continue
-        cur = days[k]
-        if cur.get("status") == "exists":                    # not ours: don't delete, just stop tracking
-            if real:
-                days.pop(k)
-                missing.pop(k, None)
-            continue
-        if not news_full:
-            note(f"keep (not deleting): {k} (school newsletter unreadable / incomplete)")
-            continue
-        first = missing.get(k)
-        if _slid_out(cur, first or today.isoformat()):
-            note(f"keep (not deleting): {k} {cur.get('title')} (only in the {cur.get('pub')} newsletter issue, which slid out of "
-                 f"the {_lookback()}-day window: not visible != withdrawn)")
-            continue
-        if first is None or first >= today.isoformat():
-            if real:
-                missing[k] = first or today.isoformat()
-            note(f"withdrawn? {k} {cur.get('title')} (missing from today's calendar / newsletters; deleted only if still missing on a later day)")
-            continue
-        if not real:
-            note(f"would delete: {k} {cur.get('title')} (dry-run, not deleted)")
-            continue
-        rid = fresh_rid(_del_base(cur["uid"]), get)
+    def _plan_new(self, d: date, w: Want):
+        k = d.isoformat()
+        if self.existing is not None:
+            mine = frozenset(v["uid"] for v in self.days.values() if v.get("uid"))
+            try:
+                evs = self.existing(d)
+            except (OSError, ValueError, LookupError, RuntimeError, TypeError) as e:
+                self.rep.failed += 1
+                return RC.Step("hold", lines=[f"not written: {k} {w.title} (could not read that day's family calendar: {type(e).__name__}; retry next run)"])
+            other = covered_by_other(evs, w, mine)
+            block = None if other is not None else blocked_by(evs, w, mine)
+            if other is not None or block is not None:
+                line = (f"already in calendar: {k} \"{other}\" (someone else's all-day event; not creating, not editing / deleting it)" if other is not None else
+                        f"cannot write: {k} {w.title} (a similar all-day \"{block}\" exists that day; the duplicate check would block it; "
+                        f"keeping both needs an explicit owner request)")
+                return RC.Step("hold", apply=self._record_exists, data=(k, w), lines=[line])
+        return RC.Step("create", apply=self._create, data=(d, w), preview=f"would create: {k} {w.title} (dry-run, not written)")
+
+    def _plan_gone(self, k: str, verdict: str):
+        cur = self.days[k]
+        if verdict == "untrack":                             # not ours: don't delete, just stop tracking
+            if not self.dry:
+                self.days.pop(k)
+                self.missing.pop(k, None)
+            return None
+        if verdict == "confirmed":
+            return RC.Step("delete", apply=self._delete, data=(k, cur),
+                           preview=f"would delete: {k} {cur.get('title')} (dry-run, not deleted)")
+        line = {"frozen": f"keep (not deleting): {k} (school newsletter unreadable / incomplete)",
+                "slid": f"keep (not deleting): {k} {cur.get('title')} (only in the {cur.get('pub')} newsletter issue, which slid out of "
+                        f"the {_lookback()}-day window: not visible != withdrawn)",
+                "wait": f"withdrawn? {k} {cur.get('title')} (missing from today's calendar / newsletters; deleted only if still missing on a later day)"}[verdict]
+        return RC.Step("hold", lines=[line])
+
+    def _save(self) -> None:
+        if not self.dry:
+            save_state(self.path, {"days": self.days, "missing": self.missing})
+
+    def _say(self, step, line: str, bad: bool = False) -> None:
+        step.lines.append(line)
+        self.rep.failed += bad
+
+    def _record_exists(self, step) -> None:
+        k, w = step.data
+        self.days[k] = {"status": "exists", "title": w.title, "notes": w.notes, **self._srcrec(k, w)}
+        self._save()
+
+    def _create(self, step) -> None:
+        d, w = step.data
+        k, get = d.isoformat(), self.get
+        rid = fresh_rid(f"school-activity-{SCHOOL}-{d:%Y%m%d}-{_h(w)}", get, dead=lambda r: _deleted(_uid(r), get))
         if rid is None:
-            note(f"cannot delete, no longer tracking: {k} {cur.get('title')} (failed {MAX_ATTEMPTS} times; probably deleted manually)", True)
-            days.pop(k)
-            missing.pop(k, None)
-            save()
-            continue
-        s, msg = _outcome(execute("calendar.delete_event", {"uid": cur["uid"]}, rid))
-        if s == "failed":
-            note(f"delete failed: {k} {cur.get('title')} ({msg[:80]})", True)
+            return self._say(step, f"write failed: {k} {w.title} (failed {MAX_ATTEMPTS} times; waiting for content to change)", True)
+        s, msg = _outcome(self.execute("calendar.create_event", create_params(d, w), rid))
+        # creating on a partial newsletter run (an "exists" day): don't overwrite the record with incomplete sources
+        rec = _add_sources(self.days.get(k) or {}, w) if self.frozen else self._srcrec(k, w)
+        if s == "failed" and _same_day_exists(msg):
+            self.days[k] = {"status": "exists", "title": w.title, "notes": w.notes, **rec}
+            self._say(step, f"already in calendar: {k} {w.title} (same-name all-day event exists; not creating, not editing / deleting it)")
+        elif s == "failed":
+            self._say(step, f"write failed: {k} {w.title} ({msg[:80]})", True)
         else:
-            days.pop(k)
-            missing.pop(k, None)
-            note(f"deleted: {k} {cur.get('title')} (still missing from calendar / newsletters on a later day)" + _unsure(s))
-        save()
-    save()
-    return rep
+            self.days[k] = {"status": "unknown" if s == "unknown" else "ok", "uid": _uid(rid), "rid": rid,
+                            "title": w.title, "notes": w.notes, **rec}
+            self._say(step, f"created: {k} {w.title}" + _unsure(s))
+        self._save()
+
+    def _update(self, step) -> None:
+        k, cur, w = step.data
+        n = int(cur.get("n") or 0)                         # update counter: in A→B→A→B the second →B must not replay the first receipt
+        rid = fresh_rid(f"school-activity-upd-{cur['uid']}-{n}-{_h(w)}", self.get)
+        if rid is None:                                    # most likely deleted manually: stop tracking (don't error every day)
+            self._say(step, f"cannot update, no longer tracking: {k} {cur.get('title')} (failed {MAX_ATTEMPTS} times; probably deleted manually)", True)
+            self.days.pop(k)
+            return self._save()
+        s, msg = _outcome(self.execute("calendar.update_event", {"uid": cur["uid"], "scope": "series",
+                                                                 "title": w.title, "notes": w.notes}, rid))
+        if s == "failed":
+            self._say(step, f"update failed: {k} {w.title} ({msg[:80]})", True)
+        else:
+            self.days[k] = {**cur, "title": w.title, "notes": w.notes, "n": n + 1,
+                            "status": "unknown" if s == "unknown" else cur.get("status", "ok")}
+            self._say(step, f"updated: {k} {cur.get('title')} → {w.title}" + _unsure(s))
+        self._save()
+
+    def _delete(self, step) -> None:
+        k, cur = step.data
+        rid = fresh_rid(_del_base(cur["uid"]), self.get)
+        if rid is None:
+            self._say(step, f"cannot delete, no longer tracking: {k} {cur.get('title')} (failed {MAX_ATTEMPTS} times; probably deleted manually)", True)
+            self.days.pop(k)
+            self.missing.pop(k, None)
+            return self._save()
+        s, msg = _outcome(self.execute("calendar.delete_event", {"uid": cur["uid"]}, rid))
+        if s == "failed":
+            self._say(step, f"delete failed: {k} {cur.get('title')} ({msg[:80]})", True)
+        else:
+            self.days.pop(k)
+            self.missing.pop(k, None)
+            self._say(step, f"deleted: {k} {cur.get('title')} (still missing from calendar / newsletters on a later day)" + _unsure(s))
+        self._save()
+
+    def persist(self) -> None:
+        for step in self.steps:
+            self.rep.lines.extend(step.lines)
+        self._save()

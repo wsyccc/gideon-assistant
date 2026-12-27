@@ -36,7 +36,7 @@ model still finishes the job.
    The three backends are tried in turn sharing that budget (none called below `TIER_MIN_S`).
 8. To the cloud: all text through `scrub_for_cloud`. Web via `web_for`: `consult_web` default = only jargon goes online, sending only the
    term + task name (privacy); True = full web with excerpt; False = offline (Gmail). Online = Codex web_search=live, Claude with only
-   WebSearch/WebFetch; agy skipped when offline.
+   WebSearch/WebFetch; agy skipped when offline (the consult task carries `no_search`).
 9. Write-back: each `entries` item of a jargon answer (one term may use top-level term / meaning) goes to `Glossary.learn` when confident
    (item's flag, else top-level), the answered term or alias normalizes to an asked term (⛔ never unasked terms), meaning 2–300 chars,
    sources http(s) only. Stored as `status=auto` (pending review) with learned_by / learned_for / first_seen; skipped if already present
@@ -44,14 +44,14 @@ model still finishes the job.
 10. Ledger: every consult (incl. hits / rejects / over-limit / no-time) appends to `<state dir>/agents/consult.jsonl`: task, kind, terms,
     question, outcome, who, seconds, learned terms. A summary lands in the Qwen tier's `Attempt.detail`, visible in caller logs.
 
-## agy backend (`agy.AgyBackend`, read-only consults only)
+## agy backend (`agy.AgyBackend`; consults use the none tier)
 
 - Identity = the agy already logged in on that host (Google login stays there, ⛔ no credential copying); if remote, run over ssh with the
-  prompt on stdin; one-shot empty dir, `--mode plan --sandbox --output-format json --print-timeout`, ⛔ `--dangerously-skip-permissions`.
+  prompt on stdin; one-shot empty dir, `--mode plan --sandbox --output-format json --print-timeout` + `--settings` (see `agy-leg.md`), ⛔ `--dangerously-skip-permissions`.
   Tier `agy.default` (seed gemini-4-neon-high).
 - Slot picking / switching tier on quota / host / fallback ledger: `agy-leg.md` (pool `pool.pick("agy")`, ⛔ switching hosts on quota).
   The prompt is still expanded into `-p` remotely (stream-json not yet verified).
-- ⛔ agy is not in the main `CHAIN` (main chain / tools / images: later phase).
+- Consult chain = `runner.CLOUD_CHAIN`.
 
 ## Build vs reuse
 
@@ -65,7 +65,7 @@ model still finishes the job.
 
 ## Sources of truth
 
-- Chain and cap: `consult.CONSULT_CHAIN` / `MAX_CONSULTS` (code only); model tier from NAS `gideon.model_tier` (seed if `agy.default` absent).
+- Chain and cap: `consult.CONSULT_CHAIN` (within the configured window `consult_chain()` puts claude before agy, restored after the window in `engine_prefs.toml`) and `MAX_CONSULTS`; tiers from NAS `gideon.model_tier`.
 - Glossary: curated seed `config/glossary.toml` (versioned, with sources); auto-learned per-host `glossary/learned.json` (pending review,
   periodically merged into the seed).
 - Ledger: `<state dir>/agents/consult.jsonl`; agy pool view / fallback ledger: `bin/gideon agent status`.

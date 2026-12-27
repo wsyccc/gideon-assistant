@@ -23,12 +23,10 @@ blocked (with reason) / dropped (with reason). Never hand-edit the log in files;
 append timestamps.
 
 Items may link feature-card ids (`cards`): `add --card <id>`, or `backlog cards <id> --text 'a,b'` to replace the list
-(comma-separated; ids must be well-formed, and the CLI rejects ids with no real `docs/features/*.md`). `rules.required_for`
-adds open (open/doing/blocked) items linked to a matched card to the write gate's required reading -- before changing a
-piece of code, see which unresolved problems it still has. `open_items_for_card` only reads local cache files
-(`planning/backlog/<id>.toml`), never the DB for this gate; it only reports entries whose cache file really exists (globbed
-and parsed), never forcing an unreadable read. Not counted in the reading budget (`features.over_budget` excludes it; the
-open-item count fluctuates and must not move a static doc budget). See `docs/design/backlog-db.md`.
+(comma-separated; ids must be well-formed, and the CLI rejects ids with no real `docs/features/*.md`). Open
+(open/doing/blocked) items on a matched card are no longer part of the write gate's required reading (too large);
+`rules.open_backlog_hint` only lists their count and ids at the end of the `context` pack. `open_items_for_card`
+only reads local cache files (`planning/backlog/<id>.toml`), never the DB. See `docs/design/backlog-db.md`.
 
 Items may `depends_on` other item ids (used by `intake.py` auto-splitting): set at `add` (each id must exist;
 `Backlog.add` checks with `get()`; shape checked in `validate()`, `^bl-[0-9a-f]{8}$`, same as `backlogdb.ID_RE`).
@@ -231,7 +229,9 @@ def apply_op(cur: Item | None, op: dict) -> Item:
         if verb == "done":
             if not text:
                 raise BacklogError(f"done requires evidence (tests / commit; {LIVE_TEST_HINT})")
-            bad = live_test_problem(text)
+            from . import backlogdedup as DD      # lazy: backlogdedup imports this module
+            # judged here = same step as the write (DB mode reruns this on the latest row by rev): also catches requests merged in after the session checked
+            bad = live_test_problem(text) or DD.unseen_problem(cur, text)
             if bad:
                 raise BacklogError(f"done refused: {bad}")
             it.evidence = text

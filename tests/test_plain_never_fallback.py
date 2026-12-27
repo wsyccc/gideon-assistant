@@ -155,10 +155,10 @@ def test_rewrite_escalates_qwen_codex_claude_until_gate_passes():
 
 
 def test_rewrite_starts_after_the_tier_that_actually_answered():
-    # Qwen unavailable, the runner degraded to Codex itself (non-compliant) -> next attempt starts at Claude, not Codex again
+    # Qwen unavailable, the runner degraded to Codex itself (non-compliant) -> next attempt starts at agy, not Codex again; agy gives nothing -> last tier
     rw = tiered(["不合格 codex", ""], landed=[1, 2])
     out = P.gate(CARD, title=TITLE, rewrite=rw)
-    assert rw.seen == [0, 2]
+    assert rw.seen == [0, 2, 3]
     no_placeholder(out)
 
 
@@ -184,7 +184,7 @@ def test_default_rewrite_runs_runner_from_given_tier(monkeypatch):
     import gideon.agents.runner as R
     monkeypatch.setattr(R, "run_agent", fake_run)
     go = P.default_rewrite()
-    assert go.tiered and go.tiers == len(CHAIN)
+    assert go.tiered and go.tiers == len(CHAIN) + 1     # cap: one extra tier in front of the chain when there is gifted credit
     go("p", 1)
     assert calls[-1] == CHAIN[1:] and go.tier == 1
     monkeypatch.setattr(R, "run_agent", lambda task, chain=CHAIN: AgentResult(ok=False))

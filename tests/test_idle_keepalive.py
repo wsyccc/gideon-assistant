@@ -339,7 +339,8 @@ def test_stale_listing_gets_price_card_with_market_and_only_changes_on_click(sto
     B.save_state({"rules": B.rules_version(B.buyer_rules()), "last_try": clock().isoformat()}, tmp_path / "b.json")
     B.tick(store, deps(muse, cards, clock), state_path=tmp_path / "b.json")
     relay = [t for r, t in muse.said if r.startswith("idle-ask-")]
-    assert len(relay) == 1 and "changed to 170 CAD" in relay[0] and "150" not in relay[0]
+    # the old price is matched as a whole number: random item / order ids containing "150" (e.g. idle-de251503) ⛔ false red
+    assert len(relay) == 1 and "changed to 170 CAD" in relay[0] and not re.search(r"\b150\b", relay[0])
     run(store, deps(muse, cards, clock), tmp_path, market=market_ok)
     assert ka(store, it["id"])["suggest"]["state"] == "approved"
     clock.add(hours=2)
@@ -461,7 +462,7 @@ def test_noexp_renew_waits_cooldown_not_forever(store, tmp_path):
 @pytest.mark.parametrize("rn", [
     {"state": "unknown", "reason": "叫 Muse 续期的消息结果不明(unknown:x)"},
     {"state": "failed", "unverified": True, "reason": "续期后一直没读到新的到期日"},
-    {"state": "failed", "reason": "续期后读回的到期日仍是 读不到"},             # 旧数据没有 unverified 键
+    {"state": "failed", "reason": "续期后读回的到期日仍是 读不到"},             # old data has no unverified key
 ], ids=["unknown", "timeout", "legacy-unverified"])
 def test_noexp_ambiguous_renew_not_resent_after_cooldown(store, tmp_path, rn):
     # Fails if: with unreadable expiry, an unknown / read-back-timeout renewal is requested again after the 3-day cooldown (the last one may have succeeded / be awaiting approval)
@@ -915,3 +916,97 @@ def test_unsent_expired_card_is_dropped_when_listing_active_again(store, tmp_pat
     clock.add(minutes=15)
     run(store, deps(muse, cards, clock), tmp_path)
     assert not [k for k, _ in cards if ":expired:" in k] and not ka(store, it["id"]).get("notices")
+
+
+# ---------- follow-ups fixed along the way: late renewal approvals ----------
+
+def _late_renew(store, tmp_path, *approvals):
+    """The renewal request didn't finish replying that round → later rounds handle the late approval sheet."""
+    it = listed(store)
+    muse, cards, clock = Muse(), [], Clock()
+    muse.status.append(("succeeded", block(it["id"], expires="2026-11-12"), "done"))
+    muse.renew.append(("succeeded", "", "streaming"))
+    d = deps(muse, cards, clock)
+    d.approve = Approver(*approvals)
+    run(store, d, tmp_path)
+    assert ka(store, it["id"])["renew"]["state"] == "claimed"
+    clock.add(minutes=10)
+    return it, d, cards, clock
+
+
+def test_late_renew_approval_never_denies_another_items_sheet(store, tmp_path):
+    # the sheet on screen may be another item's renewal; checked against this item's expectation without mismatch=skip → denies the other item's correct approval → red
+    it, d, _cards, _clock = _late_renew(store, tmp_path, decided("skip", "标题对不上"))
+    run(store, d, tmp_path)
+    (_, expect), = d.approve.calls
+    assert expect["kind"] == "renew" and expect["mismatch"] == "skip"
+
+
+@pytest.mark.parametrize("state", ["SOLD", "REMOVED"])
+def test_late_renew_approval_is_not_clicked_once_listing_is_gone(store, tmp_path, state):
+    # latest reading is sold / removed and the old renewal sheet is still approved → red; tell Alex once, then stop looking
+    it, d, cards, clock = _late_renew(store, tmp_path, decided("allow"))
+    row = store.get(it["id"])
+    k = K._ka(row)
+    K._save(store, row, {**k, "status": {**k["status"], "state": state, "at": clock().isoformat()}})
+    out = run(store, d, tmp_path)
+    assert out[f"renew:{it['id']}"] == "renew_late_gone" and not d.approve.calls
+    assert len([key for key, _ in cards if ":renewgone:" in key]) == 1
+    clock.add(minutes=10)
+    run(store, d, tmp_path)
+    assert not d.approve.calls and len([key for key, _ in cards if ":renewgone:" in key]) == 1
+
+
+def test_late_renew_approval_waits_while_not_due(store, tmp_path):
+    # ⛔ no tap when the reading no longer meets renewal conditions (expiry far off, no Renew)
+    it, d, _cards, clock = _late_renew(store, tmp_path, decided("allow"))
+    row = store.get(it["id"])
+    k = K._ka(row)
+    K._save(store, row, {**k, "status": {**k["status"], "expires": "2026-12-30", "renew": False, "at": clock().isoformat()}})
+    run(store, d, tmp_path)
+    assert not d.approve.calls
+
+
+def test_each_status_question_has_its_own_text(store):
+    # peek matches replies by the question text; two identical asks of the same batch would pick up the pre-renewal RENEW: NO → red
+    items = [listed(store)]
+    assert K.status_prompt(items, "11100900") != K.status_prompt(items, "11101000")
+
+
+@pytest.mark.parametrize("first", [decided("skip", "标题对不上"), ("failed", {}, "手机忙")])
+def test_late_renew_keeps_looking_after_another_sheet_or_busy_phone(store, tmp_path, first):
+    # another item's sheet / a failed tap recorded as "handled", so this item's sheet pops up later unseen → red
+    it, d, cards, clock = _late_renew(store, tmp_path, first, decided("allow"))
+    run(store, d, tmp_path)
+    clock.add(minutes=10)
+    out = run(store, d, tmp_path)
+    assert out[f"renew:{it['id']}"] == "renew_late_allow" and len(d.approve.calls) == 2
+
+
+def test_late_renew_click_without_recorded_result_is_never_repeated(store, tmp_path, monkeypatch):
+    # the process dies after tapping the late sheet, before storing the result: the next round taps with a new request_id = may approve the renewal twice → red
+    it, d, cards, clock = _late_renew(store, tmp_path, decided("allow"), decided("allow"))
+    real, calls = K._save, []
+
+    def dies_after_click(*a, **kw):
+        if d.approve.calls and not calls:
+            calls.append(1)
+            raise RuntimeError("进程中断")
+        return real(*a, **kw)
+    monkeypatch.setattr(K, "_save", dies_after_click)
+    run(store, d, tmp_path)
+    assert calls and len(d.approve.calls) == 1
+    clock.add(minutes=10)
+    out = run(store, d, tmp_path)
+    assert out[f"renew:{it['id']}"] == "renew_late_unknown" and len(d.approve.calls) == 1
+    assert len([key for key, _ in cards if ":renewallow:" in key]) == 1
+    assert ka(store, it["id"])["renew"]["approve"]["decision"] == "unknown"
+
+
+def test_bad_reading_time_never_blocks_pending_status_peek(store, tmp_path):
+    # one item's reading time is broken: looking up the previous line / expiry cleanup ⛔ raising along with it (happened when sorted early in the graph migration) → red
+    it = listed(store)
+    row = store.get(it["id"])
+    K._save(store, row, {**K._ka(row), "status": {"at": "not-a-time", "state": "ACTIVE"}})
+    st = {"pending": {"at": (T0 - timedelta(days=1)).isoformat(), "sent": "x", "rid": "r", "refs": []}}
+    assert K._check(store, store.list("listed"), st, deps(Muse(), [], Clock())) == "status_gave_up" and not st.get("pending")

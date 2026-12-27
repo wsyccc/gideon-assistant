@@ -51,7 +51,8 @@ ATTEMPT_TIMEOUT_S = 420
 RUN_BUDGET_S = 900             # max time per round (shares ingest.lock with extraction; must not delay the next collection)
 MIN_ATTEMPT_S = 90             # don't start a call with less time left than this
 #: Tier unavailable (not a bad answer): not counted as a failure for this batch (else rate limits would stop retries for good)
-TRANSIENT = {"skipped", "unavailable", "rate_limited", "auth"}
+#: unknown = runner Attempt.status when the pool's check API is unreachable (like rate_limited: this tier is unusable right now)
+TRANSIENT = {"skipped", "unavailable", "rate_limited", "auth", "unknown"}
 KEYS = ("plays", "overview")
 NUMS = "①②③④⑤"
 TEXT_FIELDS = ("merchant", "title", "content", "conditions", "reward")
@@ -544,12 +545,12 @@ def make_agent(*, run_agent_fn=None, log=print, timeout_s: int = ATTEMPT_TIMEOUT
     `extract.PROMPT_MAX_BYTES` (E2BIG). Prompts pass `scrub_for_cloud` before leaving the host."""
     def agent(text: str, check_fn, deadline: float | None = None):
         from ..agents.high import scrub_for_cloud
-        from ..agents.runner import REVIEW_CHAIN, AgentTask
+        from ..agents.runner import REVIEW_CHAIN, AgentTask, active_chain
         fn = run_agent_fn
         if fn is None:
             from ..agents.runner import run_agent as fn
         text, notes, judged = scrub_for_cloud(text), [], False
-        for name in REVIEW_CHAIN:
+        for name in active_chain(REVIEW_CHAIN):     # current order codex → agy → claude (claude ahead of agy until month end)
             for k in range(TIER_TRIES):
                 left = timeout_s if deadline is None else deadline - clock()
                 if left < MIN_ATTEMPT_S:

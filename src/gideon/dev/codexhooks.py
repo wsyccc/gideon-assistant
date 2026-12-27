@@ -117,14 +117,17 @@ def _talk(proc: subprocess.Popen, q: "queue.Queue[str | None]", cwd: str, timeou
 
 
 def query(cwd: str, *, codex_bin: str = "codex", timeout: float = DEFAULT_TIMEOUT,
-          popen=subprocess.Popen) -> QueryResult:
+          popen=subprocess.Popen, env: dict | None = None) -> QueryResult:
     """Start one `codex app-server --stdio`, ask `hooks/list`, and get this cwd's hook list (real currentHash /
     trustStatus, computed by Codex). Any failure (codex missing, fails to start, timeout, unparsable) → ok=False; ⛔ callers
-    must not treat that as "fine". `popen` is injected by tests (network / subprocess seal); production uses `subprocess.Popen`."""
+    must not treat that as "fine". `popen` is injected by tests (network / subprocess seal); production uses `subprocess.Popen`.
+    `env` given = the child uses this environment (dispatch sessions point at their own CODEX_HOME, and trust follows
+    CODEX_HOME); None = inherit this process (default ~/.codex)."""
     exe = shutil.which(codex_bin) or codex_bin
+    kw = {} if env is None else {"env": env}
     try:
         proc = popen([exe, "app-server", "--stdio"], stdin=subprocess.PIPE,
-                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, **kw)
     except OSError as e:
         return QueryResult(ok=False, error=f"codex failed to start: {type(e).__name__}: {e}")
     q: "queue.Queue[str | None]" = queue.Queue()
@@ -175,3 +178,30 @@ def status_line(result: QueryResult) -> str:
         return "trusted"
     counts = Counter(bad)
     return "mixed:" + ",".join(f"{k}={v}" for k, v in sorted(counts.items()))
+
+
+def event_label(name: str) -> str:
+    """Event name from hooks.json (`PreToolUse`) / eventName from hooks/list (`preToolUse`) → compared as `pretooluse`."""
+    return str(name or "").replace("_", "").lower()
+
+
+#: hooks a dispatch session must at least have: PreToolUse is the write / shell gate; without it the session starts ungated
+REQUIRED_EVENTS = ("PreToolUse",)
+
+
+def session_status(result: QueryResult, required: tuple[str, ...] = REQUIRED_EVENTS) -> tuple[str, str]:
+    """Pre-start check for a dispatch session: → (one-line status, problem); empty problem = may start.
+    Unreadable / no hooks at all / any hook not trusted|managed / an event in `required` missing → problem (⛔ silently degrade to no gate)."""
+    line = status_line(result)
+    if not result.ok:
+        return line, f"cannot read Codex hook trust status: {result.error}"
+    if not result.entries:
+        return line, "Codex loaded no hooks (project not trusted / no hooks.json)"
+    bad = [f"{e.event_name}={e.trust_status}" for e in result.entries if e.trust_status not in OK_STATUSES]
+    if bad:
+        return line, "Codex hooks not trusted (codex exec skips them silently): " + ", ".join(bad)
+    have = {event_label(e.event_name) for e in result.entries}
+    missing = [ev for ev in required if event_label(ev) not in have]
+    if missing:
+        return "missing:" + ",".join(missing), "Codex did not load these hooks: " + ", ".join(missing)
+    return line, ""

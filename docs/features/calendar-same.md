@@ -4,7 +4,7 @@ title = "Recognise \"already in the calendar\" before writing: compare field by 
 summary = "Before mail / Klasso / EXS writes or suggests a family-calendar entry, read that day of the family calendar first: same day + matching location / keyword / source = the same event; identical -> silent, different -> update_event the existing one with the newer data, unsure -> leave it and report once."
 expert = "gideon-calendar"
 paths = ["src/gideon/calendar_same.py"]
-design = ["docs/design/calendar-same.md"]
+design = ["docs/design/calendar-same.md", "docs/design/calendar-same-write.md"]
 tests = ["tests/test_calendar_same.py"]
 +++
 - All criteria are code (`match`): candidates = same day minus school-day time blocks; see the design doc for what counts as the same event / unsure / compared.

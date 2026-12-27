@@ -1,0 +1,23 @@
+# friday / rusty graphical session self-heal + keeping Spotlight off. Doc: docs/design/gui-session.md; criteria and floors in src/gideon/hostguard/guisession.py.
+# Root-side paths and subcommands are not here (hard-coded in node/gui_session.py); root's own cooldown / count / uptime limits are in the installed script, this file can't change them.
+
+controller = "server"            # only this machine runs the tick (when a target loses its session, its own timers are gone too)
+armed = true                     # false = look and notify only, no reboot, no index switch-off
+
+lost_min_s = 600                 # act only after sitting at the login screen this long (WindowServer restarting itself takes 1-2 min)
+in_use_idle_s = 900              # keyboard / mouse / terminal idle less than this = someone is using it, ⛔ don't touch
+busy_wait_max_s = 3600           # max wait while a push / full test run is going, then proceed
+boot_wait_s = 1200               # window after reboot to wait for auto-login and resident services
+no_reboot_s = 900                # reboot requested but boot time unchanged this long = reboot failed
+takeover_after_s = 1800          # the dev-harness state file untouched this long = it stopped, take over here
+transient_alert_after = 6        # get a human only after the root entry temporarily refuses this many times in a row
+
+[[machine]]
+id = "friday"
+dev_harness_state = "~/Work/Auto/dev_harness/state/gui-selfheal-state.json"
+browser_port = 9333              # Gideon's dedicated ego (Klasso etc.); must be reachable after recovery
+browser_label = "me.gideon.ego-klasso"
+
+[[machine]]
+id = "rusty"
+dev_harness_state = "~/Work/acme/dev_harness/state/gui-selfheal-state.json"

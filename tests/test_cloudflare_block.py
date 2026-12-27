@@ -81,13 +81,19 @@ def test_replayed_1113_records_are_transient_not_auth():
 @pytest.mark.parametrize("text", [
     CF_TEXT,
     "<html><title>Attention Required! | Cloudflare</title> ... Cloudflare Ray ID: 8f00aa11bb22cc33",
-    "403 Forbidden cf-ray: 8f00aa11bb22cc33-YVR",
     "Sorry, you have been blocked",
 ])
 def test_cloudflare_pages_classified_transient_in_runner(text):
-    # Fails if: claude.classify_failure doesn't recognize Cloudflare first -> "auth" -> runner / ask cool the account down 6h
+    # Red if: claude.classify_failure doesn't recognize Cloudflare first → "auth" → runner / ask cool the account down 6h
+    # (the criterion is the pool's classify_text; real replies replayed in tests/fixtures/pool_classify_replay.json)
     assert Q.is_cloudflare(text)
     assert classify_failure(text) == "transient"
+
+
+def test_bare_cf_ray_line_is_not_an_account_fault():
+    # replay difference: a lone "403 Forbidden cf-ray: …" line (no Cloudflare wording / HTML page) is not recognized by the pool → "failed" (the old local fallback judged it transient).
+    # Red if: this line is treated as auth / rate_limited (account cooled 6h); failed is only noted in ask / runner, no cooldown, same effect as transient
+    assert classify_failure("403 Forbidden cf-ray: 8f00aa11bb22cc33-YVR") == "failed"
 
 
 @pytest.mark.parametrize("text", [
@@ -105,14 +111,14 @@ def test_real_auth_failures_still_auth(text):
 
 # ---------- relay: back off and resume, no account cooldown ----------
 
-def test_relay_backs_off_and_resumes_without_cooling_accounts(tmp_path):
+def test_relay_backs_off_and_resumes_without_cooling_accounts(tmp_path, fakepool):
     # The replayed first run stops at the CF record with rc 1: resume after 5 minutes, blocked again -> resume after 15 minutes, third time OK.
-    # Fails if: the AUTH branch is taken (auth_failed cooldown / auth_switch) / backoff isn't 5, 15 minutes / blocked after one resume
+    # Red if: the AUTH branch is taken (auth_failed cooldown / auth_switch) / backoff isn't 5, 15 minutes / blocked after one resume
     ck = Clock()
     cfg = tmp_path / "cfg"
     write_rsession(cfg, [rec_user(), cf_rec("cf0")])
     exe, log = env_claude(tmp_path, cfg, [[cf_rec("cf1")], [END]])
-    a = auth(tmp_path, ck)
+    a = auth(fakepool, ck)
     a.pick()
     r = relay_with(tmp_path, cfg, exe, ck, a)
     t0 = ck.t
@@ -122,23 +128,21 @@ def test_relay_backs_off_and_resumes_without_cooling_accounts(tmp_path):
     assert r.step() is None
     assert ck.t - t1 >= 900
     assert r.cf_n == 0                                               # reset once healthy
-    from model_accounts import claudepool as CP
-    cds = CP.load().get("cooldowns") or {}
-    assert "claude:claude_all:all" not in cds and "claude:claude:all" not in cds   # neither account was cooled down
+    assert fakepool.limits == [] and not fakepool.cool                  # no rate limit / auth failure reported to the pool: neither account cooled down
     ev = (R.session_dir(RSID) / "events.jsonl").read_text()
     assert "auth_switch" not in ev and "marker_blocked" not in ev and ev.count("cloudflare_wait") == 2
     calls = [json.loads(x) for x in log.read_text().splitlines()]
     assert len(calls) == 2 and all(c["token"] for c in calls)
 
 
-def test_relay_blocks_with_cloudflare_tag_after_backoffs_exhausted(tmp_path):
+def test_relay_blocks_with_cloudflare_tag_after_backoffs_exhausted(tmp_path, fakepool):
     # Still blocked after 5 / 15-minute backoffs -> blocked, with the fixed tag in the reason (self-heal recognizes it); accounts still not cooled down.
-    # Fails if: infinite backoff without escalation / blocked reason lacks CF_BLOCK_TAG (self-heal can't recognize it -> pushes the owner) / accounts cooled down
+    # Red if: infinite backoff without escalation / blocked reason lacks CF_BLOCK_TAG (self-heal can't recognize it -> pushes the owner) / accounts cooled down
     ck = Clock()
     cfg = tmp_path / "cfg"
     write_rsession(cfg, [rec_user(), cf_rec("cf0")])
     exe, _ = env_claude(tmp_path, cfg, [[cf_rec(f"cf{i}")] for i in range(1, 6)])
-    a = auth(tmp_path, ck)
+    a = auth(fakepool, ck)
     a.pick()
     r = relay_with(tmp_path, cfg, exe, ck, a)
     why = None
@@ -163,7 +167,7 @@ def led(tmp_path):
 
 def test_decide_cloudflare_backs_off_then_hands_off_never_human(led):
     # Fails if: Cloudflare goes through classify ("needs a human" / unrecognized -> HUMAN) / backoff isn't 5, 15 / persistent failure pushes the owner (human)
-    text = f"blocked: {Q.CF_BLOCK_TAG}:退避重试 2 次仍被拦(不是号的问题,稍后重试):{CF_TEXT};核验没过:排期没 done"
+    text = f"blocked: {Q.CF_BLOCK_TAG}: still blocked after 2 backoff retries (不是号的问题,稍后重试):{CF_TEXT};核验没过:排期没 done"
     a = SH.decide("bl-cf", text, led)
     assert a.action == "retry_later" and "5 分钟" in a.note
     b = SH.decide("bl-cf", text.replace("2 次", "3 次"), led)       # changed numbers in the text are still the same fault
@@ -181,7 +185,7 @@ def test_decide_old_style_auth_marker_with_cloudflare_text_not_human(led):
 
 
 def _run_one(env, seq):
-    it = env.bl.add("系统机器人答问", auto=True)
+    it = env.bl.add("assistant bot Q&A", auto=True)
     env.set_plan(session=True, marker="done", item_file=item_file(env, it))
     d = env.dispatcher(FakeGit(), notify=True, sids=SIDS, max_repairs=0)
     seq_it = iter(seq)
@@ -213,14 +217,14 @@ def test_e2e_cloudflare_block_retries_then_hands_off_without_pushing_alex(env):
 def test_skip_map_released_by_external_reopen(env):
     # The main session manually cleared the cooldown and reopened; within the same queue run next_item(skip=outcomes) still skipped it.
     # Fails if: skipped ignores the reopen count (dict also always skipped) / allowed without a reopen
-    a = env.bl.add("被拦的那条", priority="P1", auto=True)
+    a = env.bl.add("the blocked one", priority="P1", auto=True)
     d = env.dispatcher(FakeGit(), sids=SIDS)
     gen = D.reopen_gen(env.bl.get(a.id))
     assert d.next_item(skip={a.id: gen}) is None                      # not reopened: not dispatched again this round
     assert d.next_item(skip={a.id}) is None                           # the old set shape still always skips
     env.bl.transition(a.id, "start")
     env.bl.transition(a.id, "block", "Cloudflare")
-    env.bl.transition(a.id, "reopen", "主会话:两号 claude -p 实测 ok,解冷却重开")
+    env.bl.transition(a.id, "reopen", "main session: both accounts tested ok with claude -p, cooldown lifted, reopened")
     assert d.next_item(skip={a.id: gen}).id == a.id                   # reopened externally: can be dispatched again this round
     assert D.skipped(env.bl.get(a.id), {a.id}) is True
 
@@ -234,13 +238,13 @@ def test_cloudflare_marker_after_300_chars_still_recognised(tmp_path):
     assert st.state == Q.TRANSIENT and Q.is_cloudflare(st.detail) and len(st.detail) <= 300
 
 
-def test_interrupted_cloudflare_wait_does_not_use_up_a_retry(tmp_path):
-    # Fails if: cf_n isn't decremented when someone else advancing the session interrupts the wait -> blocked after two interruptions without a real resume
+def test_interrupted_cloudflare_wait_does_not_use_up_a_retry(tmp_path, fakepool):
+    # Red if: cf_n isn't decremented when someone else advancing the session interrupts the wait -> blocked after two interruptions without a real resume
     ck = Clock()
     cfg = tmp_path / "cfg"
     p = write_rsession(cfg, [rec_user(), cf_rec("cf0")])
     exe, log = env_claude(tmp_path, cfg, [[END]])
-    a = auth(tmp_path, ck)
+    a = auth(fakepool, ck)
     a.pick()
     r = relay_with(tmp_path, cfg, exe, ck, a)
     orig = ck.sleep
@@ -262,7 +266,7 @@ def test_interrupted_cloudflare_wait_does_not_use_up_a_retry(tmp_path):
 def test_cloudflare_does_not_swallow_other_real_blockers(led, extra, want):
     # Fails if: anything with Cloudflare returns early (real human tasks unreported) / the criterion for stripping CF clauses is too broad (a captcha on the page counted as a human task)
     page = "<title>Attention Required! | Cloudflare</title> please complete the captcha"
-    text = f"blocked: {Q.CF_BLOCK_TAG}:退避重试 2 次仍被拦:{page}" + (f";{extra}" if extra else "")
+    text = f"blocked: {Q.CF_BLOCK_TAG}: still blocked after 2 backoff retries:{page}" + (f";{extra}" if extra else "")
     assert SH.decide("bl-x", text, led).action == want
 
 
@@ -274,7 +278,7 @@ def test_e2e_review_blockers_with_cloudflare_still_redispatch(led):
 
 def test_external_reopen_during_dispatch_is_redispatched_same_run(env):
     # Fails if: this round's skip uses the reopen count read back after dispatch (an external reopen during dispatch is swallowed) / a set skips always
-    it = env.bl.add("被拦的那条", priority="P1", auto=True)
+    it = env.bl.add("the blocked one", priority="P1", auto=True)
     env.set_plan(session=True, marker="done", item_file=item_file(env, it))
     d = env.dispatcher(FakeGit(), notify=False, sids=SIDS, max_repairs=0)
     n = [0]
@@ -282,7 +286,7 @@ def test_external_reopen_during_dispatch_is_redispatched_same_run(env):
     def verify(item_id, where=None, ops=False):
         n[0] += 1
         if n[0] == 1:                               # the main session cleared the blocker and reopened during dispatch
-            env.bl.transition(item_id, "reopen", "主会话:两号实测 ok,重开")
+            env.bl.transition(item_id, "reopen", "main session: both accounts tested ok, reopened")
             return D.Verdict(D.BLOCKED, "block:要 Alex 在手机上点确认", [])
         return D.Verdict(D.VERIFIED, "ok")
     d.verify = verify
@@ -293,7 +297,7 @@ def test_external_reopen_during_dispatch_is_redispatched_same_run(env):
 
 def test_cloudflare_failures_do_not_stop_queue_or_push(env):
     # Fails if: CF backoff / handoff counts toward consecutive failures -> queue stops after the 3rd and pushes "3 consecutive failures" to the owner
-    ids = [env.bl.add(f"单{i}", priority="P1", auto=True).id for i in range(D.MAX_CONSECUTIVE_FAILS + 1)]
+    ids = [env.bl.add(f"item {i}", priority="P1", auto=True).id for i in range(D.MAX_CONSECUTIVE_FAILS + 1)]
     env.set_plan(session=True, marker="done")
     d = env.dispatcher(FakeGit(), notify=True, sids=SIDS, max_repairs=0)
     d.verify = lambda item_id, where=None, ops=False: D.Verdict(D.BLOCKED, f"blocked: {Q.CF_BLOCK_TAG}:x", [])
@@ -305,8 +309,8 @@ def test_cloudflare_failures_do_not_stop_queue_or_push(env):
 def test_own_retry_reopen_not_redispatched_in_same_run(env):
     # Self-heal's own backoff reopen isn't an external reopen: even after the backoff expires it isn't re-picked this round (left to the next tick).
     # Fails if: _reopen doesn't record its own reopen count (seen uses only the starting gen -> its own reopen looks external)
-    a = env.bl.add("先被拦", priority="P0", auto=True)
-    b = env.bl.add("后一条", priority="P1", auto=True)
+    a = env.bl.add("blocked first", priority="P0", auto=True)
+    b = env.bl.add("the next one", priority="P1", auto=True)
     env.set_plan(session=True, marker="done")
     d = env.dispatcher(FakeGit(), notify=False, sids=SIDS, max_repairs=0)
 
@@ -334,13 +338,13 @@ def test_just_a_moment_page_with_captcha_still_backs_off(led):
 
 def test_retry_reopen_failure_still_counts_as_queue_failure(env, monkeypatch):
     # Fails if: _edge marks before the backoff is really scheduled -> reopen failures turned into human tasks don't count as consecutive failures (masking a broken backlog store)
-    ids = [env.bl.add(f"单{i}", priority="P1", auto=True).id for i in range(D.MAX_CONSECUTIVE_FAILS + 1)]
+    ids = [env.bl.add(f"item {i}", priority="P1", auto=True).id for i in range(D.MAX_CONSECUTIVE_FAILS + 1)]
     env.set_plan(session=True, marker="done")
     d = env.dispatcher(FakeGit(), notify=True, sids=SIDS, max_repairs=0)
     d.verify = lambda item_id, where=None, ops=False: D.Verdict(D.BLOCKED, f"blocked: {Q.CF_BLOCK_TAG}:x", [])
 
     def broken(item_id, wt, why):
-        raise OSError("排期库写不进")
+        raise OSError("cannot write the backlog DB")
     monkeypatch.setattr(d, "_reopen", broken)
     outs = d.run(max_items=10)
     # Consecutive failures still count and the queue stops: items with the same fault (backlog store unwritable) -> same-fault breaker stops first, else stop after N in a row
@@ -351,7 +355,7 @@ def test_retry_reopen_failure_still_counts_as_queue_failure(env, monkeypatch):
 def test_ordinary_transient_retries_still_count_toward_queue_stop(env):
     # Fails if: non-Cloudflare backoffs are also treated as "egress network side" and not counted (queue doesn't stop when the environment is really broken)
     for i in range(D.MAX_CONSECUTIVE_FAILS + 1):
-        env.bl.add(f"单{i}", priority="P1", auto=True)
+        env.bl.add(f"item {i}", priority="P1", auto=True)
     env.set_plan(session=True, marker="done")
     d = env.dispatcher(FakeGit(), notify=True, sids=SIDS, max_repairs=0)
     d.verify = lambda item_id, where=None, ops=False: D.Verdict(D.UNVERIFIED, "会话没起来 rc=-3 限流", [])
@@ -379,13 +383,13 @@ def test_cloudflare_beats_reset_after_a_different_fault(led):
     assert d.action == "retry_later" and "5 分钟" in d.note
 
 
-def test_relay_cf_count_cleared_when_session_moved_on_externally(tmp_path):
-    # Fails if: cf_n is cleared only after its own resume -> after an external advance, a new block reuses the old count (blocked early / skipped backoff tier)
+def test_relay_cf_count_cleared_when_session_moved_on_externally(tmp_path, fakepool):
+    # Red if: cf_n is cleared only after its own resume -> after an external advance, a new block reuses the old count (blocked early / skipped backoff tier)
     ck = Clock()
     cfg = tmp_path / "cfg"
     p = write_rsession(cfg, [rec_user(), END])
     exe, _ = env_claude(tmp_path, cfg, [[END]])
-    a = auth(tmp_path, ck)
+    a = auth(fakepool, ck)
     a.pick()
     r = relay_with(tmp_path, cfg, exe, ck, a)
     r.cf_n = len(R.CF_WAIT_SEC)                    # the previous block used up its backoff
@@ -422,9 +426,9 @@ def test_unrecognised_cause_in_same_clause_as_relay_note_is_reported(led):
 
 def test_human_need_inside_relay_note_parentheses_is_kept(led):
     # Fails if: the regex clearing relay's fixed reason removes the whole parenthesis ("需要 Alex 授权" inside is silently ignored)
-    note = f"{Q.CF_BLOCK_TAG}:退避重试 2 次仍被拦({Q.CF_BLOCK_WHY};另需要 Alex 授权 Lark 权限)"
+    note = f"{Q.CF_BLOCK_TAG}: still blocked after 2 backoff retries ({Q.CF_BLOCK_WHY};另需要 Alex 授权 Lark 权限)"
     assert SH.decide("bl-paren", f"blocked: {note}", led).action == "human"
-    note2 = f"{Q.CF_BLOCK_TAG}:退避重试 2 次仍被拦(需要 Alex 授权)"
+    note2 = f"{Q.CF_BLOCK_TAG}: still blocked after 2 backoff retries (需要 Alex 授权)"
     assert SH.decide("bl-paren2", f"blocked: {note2}", led).action == "human"
 
 
@@ -439,7 +443,7 @@ def test_relay_writes_the_reason_selfheal_strips():
     # Fails if: relay changes its fixed-reason wording and selfheal doesn't follow (leftover parentheses count as unrecognized) / someone hard-codes it again
     src = (Path(R.__file__)).read_text(encoding="utf-8")
     assert "({Q.CF_BLOCK_WHY})" in src
-    assert SH._other_causes(f"blocked: {Q.CF_BLOCK_TAG}:退避重试 2 次仍被拦({Q.CF_BLOCK_WHY})", ()) == []
+    assert SH._other_causes(f"blocked: {Q.CF_BLOCK_TAG}: still blocked after 2 backoff retries ({Q.CF_BLOCK_WHY})", ()) == []
 
 
 def test_consequence_labels_match_dispatch_kind_label():

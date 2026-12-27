@@ -45,6 +45,7 @@ PER_SOURCE = {"kb": 8, "methods": 5, "forum": 3, "zsxq": 3, "wechat": 3, "hotmai
 MODEL_MARGIN_S = 120          # time kept between the model returning and the push
 MODEL_TRY_MIN_S = 60
 MODEL_LATER_S = 150           # time each earlier tier leaves for every later tier
+MODEL_RESERVE_TIERS = 2       # reserve for at most this many later tiers (near month end the chain has 4; the last is a spare, do not starve local Qwen for it)
 MODEL_TIER_TRIES = 2
 MODEL_ATTEMPT_MAX_S = 300
 PROMPT_MAX_BYTES = 120_000    # the Claude tier passes the prompt as a single command-line argument
@@ -392,20 +393,21 @@ def _retry_note(text: str, why: str) -> str:
 
 
 def make_agent(deadline: datetime, *, run_agent_fn=None, clock=lambda: datetime.now(timezone.utc), log=_log):
-    """-> agent(prompt, check) -> (validated data | None, info). Tries runner.CHAIN tier by tier (local Qwen -> Codex -> Claude; design decision: local whenever possible),
+    """-> agent(prompt, check) -> (validated data | None, info). Tries runner.CHAIN tier by tier in active_chain order (local Qwen first; design decision: local whenever possible),
     each result must pass check (`buyplan.check`); the rejection reason is written into the prompt and the same tier retries (MODEL_TIER_TRIES), then escalates; a tier with no result escalates immediately.
     Deadline: until deadline, each earlier tier leaves MODEL_LATER_S for every later tier. Cloud-tier prompts go through scrub_for_cloud; tools=none (code fetches and numbers the material)."""
     def agent(prompt: str, check):
         nonlocal run_agent_fn
         from gideon.agents.high import scrub_for_cloud
-        from gideon.agents.runner import CHAIN, AgentTask
+        from gideon.agents.runner import CHAIN, AgentTask, active_chain
         if run_agent_fn is None:
             from gideon.agents.runner import run_agent as run_agent_fn
         notes, text0 = [], prompt
-        for i, name in enumerate(CHAIN):
+        chain = active_chain(CHAIN)                 # current order (agy included; near month end claude before agy)
+        for i, name in enumerate(chain):
             text = text0 if name == "qwen" else scrub_for_cloud(text0)
             for k in range(MODEL_TIER_TRIES):
-                left = int((deadline - clock()).total_seconds() - MODEL_LATER_S * (len(CHAIN) - 1 - i))
+                left = int((deadline - clock()).total_seconds() - MODEL_LATER_S * min(len(chain) - 1 - i, MODEL_RESERVE_TIERS))
                 if left < MODEL_TRY_MIN_S:
                     notes.append(f"{name}: only {max(left, 0)}s left, not called")
                     break

@@ -27,7 +27,7 @@ from pathlib import Path
 from ..config import REPO_ROOT
 
 MARK = "【Gideon 能力目录】"
-LIMIT = 4800                      # total catalog char limit (raised from 2K when the capability section became "all capabilities + one-liner")
+LIMIT = 5400                      # total catalog char limit (English one-liners run longer; raised from 2K when the capability section became "all capabilities + one-liner")
 DETAIL_TOOL = "gideon_catalog_detail"
 SECRET_TTL_S = 6 * 3600
 SECRET_FAIL_RETRY_S = 600         # retry delay after a failed name fetch (do not hit the DB on every chat)

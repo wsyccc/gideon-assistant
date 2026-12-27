@@ -79,4 +79,4 @@ Sample masking may be bypassed by full-width / Chinese periods; a diagnostic IME
 
 ## Returning to automatic publishing
 
-Selling items handed to "manual publish" because of read-back mismatches can be switched back to automatic publishing by the owner on the manual card once the cause is fixed.
+Selling items with read-back mismatches now wait for repair and resume publishing automatically once the repair item is done (`idle-publish-repair.md`).

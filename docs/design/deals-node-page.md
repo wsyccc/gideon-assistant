@@ -29,7 +29,7 @@ Codex (codex.default) → Claude fallback.
 6. **Assemble** (`render`): the model's sections + code-listed "active entries and end dates" (`status_note`; end dates ⛔ from the model),
    "recent updates" (last 5 `deals_history` events: new / which fields changed / status changed), "recently expired".
 7. **Store** (`KB.write_page`): touches only page columns (the code summary remains the fallback); not stored if entries changed during
-   generation; line separators cleaned; read back; server only, sharing `ingest.lock`. Failure counting (rate limits excluded), whole round
+   generation; line separators cleaned; read back; server only, sharing `ingest.lock`. Failure counting (rate limits and `unknown`, i.e. the pool cannot be reached, excluded), whole round
    ≤ 15 minutes — details in `deals-node-page-check.md`.
 
 ## Read time (what Elsa sees)

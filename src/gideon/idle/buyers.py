@@ -24,6 +24,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ..dev.backlogdb import lit
+from . import keepalive_assistant as A
 from . import publish as P
 from . import scrub as S
 from .draft import card, md
@@ -34,6 +35,13 @@ KINDS = {"concession": "让价", "meetup": "约时间地点", "price_change": "�
 NEED_AMOUNT = ("concession", "price_change", "mark_sold", "keepalive_price")
 FLOOR_KINDS = ("concession", "price_change", "mark_sold", "keepalive_price")     # amount below the floor -> declined by code (owner can override)
 RELAY_TRIES = 4           # max explicit executor failures relaying to Muse; afterwards a card tells the owner to tell Muse directly
+# Relaying a price change hits Muse's approval sheet: the amount the owner approved is the new list price -> tap allow ourselves after
+# muse.approve kind=price verifies it (item + new price); mismatch / unrecognized -> send the owner an approval card, ⛔ never auto-allow
+APPROVE_KINDS = ("keepalive_price", "price_change")
+APPROVE_MAX = 2           # max automatic allow taps per confirmation request (Muse popping another after allow = abnormal, hand to the owner)
+APPROVE_CALLS = 6         # max muse.approve calls per confirmation request (including failed taps / no sheet on screen)
+APPROVE_TRIES = 3         # max explicit executor failures tapping a sheet (phone busy not counted)
+AFTER_ALLOW_WAIT = timedelta(hours=2)   # how long to keep looking back for Muse's reply after tapping allow (or finding the sheet already gone)
 INBOX_GAP = timedelta(hours=2)
 INBOX_HOURS = (8, 22)     # local hours between which conversations are read (each read wakes and unlocks the phone)
 INBOX_WAIT = timedelta(hours=6)   # max look-back after the read-conversations message was sent (Muse awaiting approval / incomplete)
@@ -244,13 +252,26 @@ def _pickup_version(address: str) -> str:
     return hashlib.sha256(address.encode()).hexdigest()
 
 
+def listed_price(it: dict) -> float | None:
+    """Current list price: latest status check reading (follows external price changes) > read-back-verified price change > listing read-back > final draft > draft.
+    The "list price" on cards uses only this, so price-drop and confirmation cards share one original price."""
+    d = it.get("draft") or {}
+    ka = d.get("keepalive") or {}
+    pub = d.get("publish") or {}
+    for v in ((ka.get("status") or {}).get("price"), ka.get("price_cad"), (pub.get("listing") or {}).get("price_cad"),
+              (pub.get("final") or {}).get("price_cad"), d.get("price_cad")):
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            return float(v)
+    return None
+
+
 def _ask_lines(it: dict, a: dict, address: str = "") -> str:
     rows = [f"**{KINDS.get(a['kind'], a['kind'])}**:{a['summary']}"]
     if a.get("buyer"):
         rows.append(f"买家:{a['buyer']}")
     if a.get("amount_cad") is not None:
         rows.append(f"金额:C${_money(a['amount_cad'])}")
-        ask_p = (it.get("draft") or {}).get("price_cad")
+        ask_p = listed_price(it)
         floor = floor_of(it)
         if ask_p is not None:
             rows.append(f"标价:C${_money(ask_p)}")
@@ -313,6 +334,30 @@ def relay_failed_card(it: dict, a: dict, why: str) -> dict:
     return card(f"⚠️ Muse 没确认收到你的决定:{it['name']}"[:60], "red",
                 [md(_ask_lines(it, a)), md(f"你的决定({'同意' if a['status'] == 'approved' else '不同意'})Gideon 没能确认 Muse 收到:"
                                           f"{why}\n⛔ Gideon 不会再自动重发,请在 MI 6 的 Meta AI App 里直接告诉 Muse。"),
+                 md(f"确认单 {a['id']}")], subtitle=it["id"])
+
+
+def approval_card(it: dict, a: dict, why: str) -> dict:
+    """A repricing approval sheet Gideon didn't tap for the owner (mismatch / unrecognized / tap failed), or tapped with unknown result: ask them to look on the phone."""
+    tail = "之后 Gideon 查广告状态读回现价核对。" if a["kind"] == "keepalive_price" else ""
+    unknown = (a.get("relay") or {}).get("state") == "unknown"
+    head = "Gideon 可能已点过,但没读回结果" if unknown else "Gideon 这次没替你点"
+    return card(f"Muse 改价的审批要你看一眼:{it['name']}"[:60], "orange",
+                [md(_ask_lines(it, a)),
+                 md(f"你同意了改价到 C${_money(a['amount_cad'])},Muse 在 MI 6 的 Meta AI App 里弹了审批单等批准,{head}:"
+                    f"{why}\n请在手机上看审批单:是这件物品、新价格是 C${_money(a['amount_cad'])} 就点允许,不是就点拒绝"
+                    f"(⛔ 别点始终允许)。{tail}"),
+                 md(f"确认单 {a['id']}")], subtitle=it["id"])
+
+
+def covered_card(it: dict, a: dict) -> dict:
+    """After an allow, another sheet covers the chat and Gideon can't tell which one: only ask the owner to look; the request state is untouched."""
+    return card(f"手机上有张审批单要你看一眼:{it['name']}"[:60], "orange",
+                [md(_ask_lines(it, a)),
+                 md(f"改价到 C${_money(a['amount_cad'])} 的审批 Gideon 处理过一张,之后 MI 6 的 Meta AI App 里又有张审批单盖住聊天,"
+                    "认不出是哪一张,这次没替你点。\n请在手机上看:这张单只改这一件的价格、新价格正是 "
+                    f"C${_money(a['amount_cad'])} 才点允许;还动了标题 / 描述等别的内容,或是别的事,别按这张卡放行,"
+                    "按那件事自己判断(⛔ 别点始终允许)。"),
                  md(f"确认单 {a['id']}")], subtitle=it["id"])
 
 
@@ -540,37 +585,163 @@ def _sale_note(reply: str, status: str) -> str:
     return "⚠️ 没读到 Muse 确认已标,请在 Your listings 看一眼"
 
 
-def _relay(store: Store, asks: Asks, a: dict, deps) -> str:
-    it = store.get(a["item_id"])
+# ---------------- relaying a price change hits an approval sheet ----------------
+
+def approvable(a: dict) -> bool:
+    """The owner approved a new list price (price-drop suggestion / Muse's price_change question): Gideon may verify and tap the repricing approval sheet Muse shows."""
+    return a["status"] == "approved" and a["kind"] in APPROVE_KINDS and a.get("amount_cad") is not None
+
+
+def price_sheet_open(asks: Asks, now: datetime) -> bool:
+    """A repricing approval sheet is still unsettled (awaiting verification / tapped, awaiting Muse; handed to the owner / unknown also count within AFTER_ALLOW_WAIT, the sheet is likely still on the phone
+    waiting for them): meanwhile ⛔ send Muse no new relay / conversation-reading message (a new sheet would cover it, and the conversation peek would take it as its own "awaiting allow" and ping the owner again)."""
+    if asks.list("t.relay->>'state' IN ('approval', 'approving', 'allowed')"):
+        return True
+    for a in asks.list("t.relay->>'state' IN ('owner', 'unknown') AND t.relay ? 'sheet_at'"):
+        try:
+            if now - _iso(a["relay"]["sheet_at"]) <= AFTER_ALLOW_WAIT:
+                return True
+        except (TypeError, ValueError):     # a bad timestamp ⛔ must not take down every round's relay / conversation read
+            continue
+    return False
+
+
+def price_expect(it: dict, a: dict) -> dict:
+    """Expectation for muse.approve kind=price: this item (id / final title / listing link; with a link on the sheet, match by link, the title may have been changed after listing)
+    + the amount the owner approved. On mismatch ⛔ no tapping deny, only hand to the owner
+    (mismatch=skip: the owner already approved the price change; a mismatched sheet most likely means Muse got the item / amount wrong, let them look)."""
+    d = it.get("draft") or {}
+    pub = d.get("publish") or {}
+    title = P.ascii_text((pub.get("final") or {}).get("title") or d.get("title") or "") or ""
+    out = {"kind": "price", "ref": it["id"], "title": title, "price": _money(a["amount_cad"]), "mismatch": "skip"}
+    if (pub.get("listing") or {}).get("url"):
+        out["link"] = pub["listing"]["url"]
+    return out
+
+
+def _notify_approval(it: dict, a: dict, deps, why: str) -> None:
+    try:
+        deps.send_card(approval_card(it, a, why), f"idle-ask:{a['id']}:approval:{a['rev']}")
+    except Exception as e:  # send failure is only logged: the state is already stored (relay.state=owner / unknown)
+        print(f"⛔ {a['id']} repricing approval card not sent: {type(e).__name__}: {e}")
+
+
+def _to_owner(store: Store, asks: Asks, a: dict, deps, why: str, *, state: str = "owner", **extra) -> str:
     relay = dict(a.get("relay") or {})
-    tries = int(relay.get("tries", 0))
-    rid = f"idle-ask-{a['id']}-{a['status']}-{a['rev']}-{tries}"
-    current_meetup = a["kind"] != "meetup" or asks.latest_meetup(it["id"]) == a["id"]
-    text = relay_prompt(it, a, current_meetup=current_meetup)
-    # Persist state=sent first, then ask Muse: a crash in between shows sent next round and counts as unknown; never resent
-    a = asks.update(a, relay={**relay, "state": "sent", "rid": rid})
-    status, res, msg = deps.chat(text, rid)
-    relay = {**relay, "rid": rid, "text": text}
-    if status == "failed":
-        tries += 1
-        if tries < RELAY_TRIES:
-            asks.update(a, relay={**relay, "state": "todo", "tries": tries, "last_error": msg[:200]})
-            return "retry"
-        a = asks.update(a, relay={**relay, "state": "failed", "tries": tries, "last_error": msg[:200]})
-        _notify_relay_failed(store, it, a, deps, f"连续 {tries} 次没发出去:{msg[:120]}")
-        return "failed"
-    if status != "succeeded":
-        a = asks.update(a, relay={**relay, "state": "unknown", "last_error": f"{status}:{msg[:160]}"})
-        _notify_relay_failed(store, it, a, deps, f"发给 Muse 的消息结果不明({status})")
-        return "unknown"
-    reply, rs = str(res.get("reply", "")), str(res.get("reply_status", ""))
-    if not (a["kind"] == "mark_sold" and a["status"] == "approved") and not (rs == "done" and acked(reply)):
-        # Muse didn't reply OK (refused / awaiting approval / incomplete): it may not comply, so tell the owner to say it directly (Muse accepts decisions only from the owner in person)
-        a = asks.update(a, relay={**relay, "state": "refused", "reply": reply[:2000], "reply_status": rs})
-        _notify_relay_failed(store, it, a, deps, f"Muse 没回 OK,原话:{reply[:300] or '(空)'}({rs})")
-        return "refused"
-    a = asks.update(a, relay={**relay, "state": "done", "reply": reply[:2000], "reply_status": rs})
-    return "done"
+    a = asks.update(a, relay={**relay, "state": state, "sheet_at": deps.now().isoformat(), **extra})
+    _notify_approval(store.get(a["item_id"]), a, deps, why)
+    return f"approval_{state}"
+
+
+def _approval(store: Store, asks: Asks, a: dict, deps) -> str:
+    """relay.state=approval: verify the on-screen sheet via muse.approve(kind=price), then tap. Persist approving before tapping (crash in between = unknown result,
+    ⛔ no re-tap); each call uses a new request_id (a failed receipt under the same id would be replayed). allow / none (sheet gone) -> allowed, Muse's reply is followed from the next round
+    (⛔ not read in the same round: Muse has just resumed and the last segment is most likely still the pre-approval one);
+    skip / deny -> send the owner an approval card (owner); failed -> tap again next round (phone busy not counted); unknown -> send a card, ⛔ no more taps.
+    Order and branches are the shared subgraph `approvalflow`; only this place's hooks are given here."""
+    from . import approvalflow as AF
+    return AF.run(_PriceSheet(store, asks, a, deps))
+
+
+class _PriceSheet:
+    """Sheet for repricing approvals (the approvalflow module header lists the methods to provide)."""
+
+    def __init__(self, store: Store, asks: Asks, a: dict, deps):
+        self.store, self.asks, self.a, self.deps = store, asks, a, deps
+        self.it = store.get(a["item_id"])
+        self.relay = dict(a.get("relay") or {})
+        self.ap = dict(self.relay.get("approve") or {})
+        self.k, self.n, self.calls = (int(self.ap.get(x, 0)) for x in ("k", "n", "calls"))
+
+    def _owner(self, why: str, **extra) -> str:
+        return _to_owner(self.store, self.asks, self.a, self.deps, why, **extra)
+
+    def guard(self) -> str | None:
+        if getattr(self.deps, "approve", None) is None:
+            return self._owner("这台机器没接自动点审批")
+        exp = price_expect(self.it, self.a)
+        if not (exp["title"] or exp.get("link")):   # can't tell which listing: muse.approve would reject the parameters (no tap), ⛔ don't keep waking the phone for nothing
+            return self._owner("这件没有能和审批单核对的英文标题 / 广告链接")
+        if self.k >= APPROVE_MAX:
+            return self._owner(f"Gideon 已替这张确认单点过 {self.k} 次允许,Muse 又弹了审批单")
+        if self.n >= APPROVE_TRIES or self.calls >= APPROVE_CALLS:
+            return self._owner(f"叫了 {self.calls} 次没点成:{str(self.ap.get('last_error', ''))[:120] or '审批单一直在'}")
+        return None
+
+    def claim(self) -> tuple[dict, str]:
+        rid = f"{self.relay['rid']}-ap{self.calls}"
+        self.a = self.asks.update(self.a, relay={**self.relay, "state": "approving",
+                                                 "approve": {**self.ap, "calls": self.calls + 1, "rid": rid}})
+        self.relay = dict(self.a["relay"])
+        self.ap = dict(self.relay["approve"])
+        return price_expect(self.it, self.a), rid
+
+    def click(self, expect: dict, rid: str):
+        try:
+            return self.deps.approve(expect, rid)
+        except Exception as e:      # unknown whether it tapped
+            return "unknown", {}, f"{type(e).__name__}: {e}"
+
+    def not_run(self, status: str, msg: str) -> str:     # not tapped: tap again next round
+        busy = P.is_busy_msg(msg)
+        self.ap.update(n=self.n + (0 if busy else 1), last_error=str(msg)[:200])
+        self.asks.update(self.a, relay={**self.relay, "state": "approval", "approve": self.ap})
+        return "approval_busy" if busy else "approval_retry"
+
+    def unknown(self, status: str, msg: str) -> str:
+        return self._owner(f"Gideon 点了审批单但没读回结果({status}),⛔ 不会再点;请看一眼审批单还在不在", state="unknown",
+                           approve={**self.ap, "last_error": str(msg)[:200]}, last_error=f"审批单结果不明:{str(msg)[:160]}")
+
+    def _seen(self, res: dict) -> str:
+        reasons = [str(r) for r in res.get("reasons") or []]
+        self.ap.update(decision=str(res.get("decision") or "skip"), reasons=reasons[:8], card=res.get("card"))
+        return "；".join(reasons)[:300]
+
+    def _allowed(self) -> None:
+        self.a = self.asks.update(self.a, relay={**self.relay, "state": "allowed", "approve": self.ap,
+                                                 "allowed_at": self.deps.now().isoformat(), "polls": 0})
+
+    def allow(self, res: dict) -> str:
+        self._seen(res)
+        self.ap["k"] = self.k + 1
+        self._allowed()
+        return "approval_allow"
+
+    def vanished(self, res: dict) -> str:       # sheet already gone (the owner may have tapped): follow the reply too, ⛔ not counted as a tap
+        self._seen(res)
+        self._allowed()
+        return "approval_none"
+
+    def deny(self, res: dict) -> str:
+        why = self._seen(res)
+        return self._owner(f"审批单对不上,Gideon 点了拒绝(没改价):{why}", approve=self.ap)
+
+    def skip(self, res: dict) -> str:
+        why = self._seen(res)
+        return self._owner(why or "认不出审批单", approve=self.ap)
+
+
+def _covered(store: Store, asks: Asks, a: dict, deps) -> str:
+    """After allowing, peek sees a sheet but can't find the relay message (the sheet covers the chat): can't tell if it is this repricing sheet, ⛔ no tap, ⛔ no change of request state,
+    only send a card asking the owner to look; record covered only once sent."""
+    key = f"idle-ask:{a['id']}:covered:{(a.get('relay') or {}).get('rid')}"     # ⛔ don't use rev: it changes every round, a lost response would resend
+    try:
+        mid = deps.send_card(covered_card(store.get(a["item_id"]), a), key)
+    except Exception as e:
+        print(f"⛔ {a['id']} card for the sheet covering the chat not sent: {type(e).__name__}: {e}")
+        mid = ""
+    if not mid:
+        return "covered_card_pending"       # send again next round
+    asks.update(a, relay={**(a.get("relay") or {}), "covered": True})
+    return "covered_told"
+
+
+def _after_allow(store: Store, asks: Asks, a: dict, deps) -> str:
+    """relay.state=allowed: peek at Muse's reply after the relay message (read-only). OK -> done; CANNOT -> refused + red card; a price-drop suggestion answered with
+    something else -> done (the price counts only once keepalive status checks read it back); another sheet -> verify again; timeout: see graph `idle-relay-followup` (buyersflow).
+    When the sheet was already gone before tapping (none, not tapped), the done record notes that allow wasn't confirmed."""
+    from . import buyersflow as BF
+    return BF.follow(store, asks, a, deps)
 
 
 _OK_RE = re.compile(r"^\W*(OK|RULES OK)\W*$", re.I)
@@ -659,11 +830,11 @@ def inbox_prompt(since: datetime, titles: list[str]) -> str:
     ts = [t for t in (P.ascii_text(x) for x in titles) if t]
     lst = "; ".join(f'"{t[:80]}"' for t in ts)
     return app_safe("Hi Muse, this is Gideon with a read-only status check for Alex: do not send anything to buyers and do "
-            "not call ask_owner or record_sale for this; use only your read-only Marketplace inbox access. Look at the "
-            f"Facebook Marketplace buyer conversations for Alex's listings ({lst}) and "
+            "not call ask_owner or record_sale; use only your read-only Marketplace inbox access. Look at the "
+            f"Marketplace conversations, including Facebook's Marketplace Assistant bot, for Alex's listings ({lst}) and "
             f"report every conversation with any new message since {since.strftime('%Y-%m-%d %H:%M')} UTC. One block "
             "per conversation, blocks separated by a line ---, each block exactly these lines: ITEM: the listing "
-            "title. BUYER: the buyer's first name. BUYER_SAID: the buyer's latest message, verbatim, up to 200 "
+            "title. BUYER: the sender's first name (the bot's full name). BUYER_SAID: the sender's latest message, verbatim, up to 200 "
             "characters. MUSE_REPLIED: your latest reply to that buyer, or NONE. ACTION: NONE, or OWNER and a few "
             "words if it needs Alex (price, time or place, sold). If there is nothing new, reply exactly "
             "NO_NEW_MESSAGES.")
@@ -868,6 +1039,7 @@ def _on_inbox(asks: Asks, listed: list[dict], reply: str, rid: str, st: dict, de
         flush_problems(st, deps, persist)
     elif ok:               # healthy again: report immediately if it breaks again (reported signatures and the pending queue are kept)
         (st.get("inbox_problem") or {}).pop("told", None)
+    rows = _platform_rows(asks, listed, rows, deps)
     for r in rows:
         r["sig"] = convo_sig(r)
         r["item_id"] = _match_item(r["item"], listed)
@@ -876,6 +1048,35 @@ def _on_inbox(asks: Asks, listed: list[dict], reply: str, rid: str, st: dict, de
         _advance_since(st, listed, asked or [], sent_at)
     st.pop("pending", None)
     return f"inbox:{len(rows)}/new:{len(new)}" + ("" if ok else "/unparsed")
+
+
+def _item_titles(it: dict) -> set[str]:
+    lst = ((it.get("draft") or {}).get("publish") or {}).get("listing") or {}
+    return {t for t in (_title(it), str(lst.get("title") or "")) if t}
+
+
+def _platform_rows(asks: Asks, listed: list[dict], rows: list[dict], deps) -> list[dict]:
+    """Messages from platform bots (Facebook Marketplace Assistant) ⛔ are not buyers and ⛔ never produce "needs your decision": action is always cleared.
+    "Have you sold this item?" with a recognizable live item -> registered for keepalive to answer from the record (assistant.note), not in the buyer summary;
+    unrecognized item / other platform message / registration failed -> stays under "other" in the summary (no decision needed, the owner can see it)."""
+    keep, store = [], Store(asks.pg, asks.schema)
+    for r in rows:
+        if not A.is_platform(r):
+            keep.append(r)
+            continue
+        if A.is_auto_reply(r):      # the bot's fixed acknowledgement after a platform question is answered: no information, not in the summary
+            continue
+        r["action"] = ""
+        if A.kind(r) == "sold_prompt":
+            iid = A.match_loose(r["item"], listed, _item_titles)     # not _match_item: it accepts "contains", so Desk Lamp would win over Desk Lamp Holder
+            it = next((x for x in listed if x["id"] == iid), None)
+            try:
+                if it and A.note(store, store.get(iid) or it, r, deps.now()) != "busy":    # busy = this item still has an unfinished question: keep this one in the summary
+                    continue
+            except Exception as e:      # registration failed: keep as an ordinary message, ⛔ don't drop
+                print(f"⛔ failed to register platform question {iid}: {type(e).__name__}: {e}")
+        keep.append(r)
+    return keep
 
 
 def _queue_problem(kind: str, reply: str, st: dict, now: datetime, rid: str = "") -> None:
@@ -973,57 +1174,9 @@ def _archive_peek(deps, rid: str, reply: str, of: str) -> str:
 
 
 def _inbox(store: Store, asks: Asks, listed: list[dict], st: dict, deps, persist=None) -> str:
-    now = deps.now()
-    _seed_since(st, listed, now)
-    pend = st.get("pending")
-    if pend:
-        if now - _iso(pend["at"]) > INBOX_WAIT:
-            st.pop("pending", None)
-            return "inbox_gave_up"
-        try:
-            prid = f"{pend['rid']}-pk{int(pend.get('polls', 0))}"
-            got = deps.peek(pend["sent"], prid)
-        except Exception as e:          # phone not driven (check-in window / held): look again next round
-            return f"inbox_peek_skip:{type(e).__name__}"
-        pend["polls"] = int(pend.get("polls", 0)) + 1
-        if got.get("found") and got.get("status") == "done" and not got.get("truncated"):
-            reply = str(got.get("reply", ""))
-            # peek bypasses the executor, and the Muse reply row under the original rid was incomplete; the full read is archived under peek's request id and the card cites it
-            ref = _archive_peek(deps, prid, reply, pend["rid"])
-            if not ref and getattr(deps, "archive", None):   # not archived: don't process this read (raw text only on the phone); peek and archive again next round
-                return "inbox_archive_failed"
-            return _on_inbox(asks, listed, reply, pend["rid"], st, deps, pend["at"], ref=ref, persist=persist,
-                             asked=pend.get("items"))
-        if got.get("status") == "approval" and not pend.get("told"):
-            pend["told"] = True
-            _tell_allow(deps, pend["rid"])
-        return "inbox_waiting"
-    local = now.astimezone(HOME_TZ)
-    if not INBOX_HOURS[0] <= local.hour < INBOX_HOURS[1]:
-        return "inbox_quiet_hours"
-    last = st.get("last_try") or st.get("last_ok")
-    if last and now - _iso(last) < INBOX_GAP:
-        return "inbox_not_due"
-    batch = inbox_batch(listed, st, now)
-    asked = [it["id"] for it in batch]
-    since = min(_item_since(st, i, now) for i in asked)
-    st.setdefault("item_tried", {}).update({i: now.isoformat() for i in asked})
-    text = inbox_prompt(since, [_title(it) for it in batch])
-    rid = f"idle-inbox-{now.strftime('%Y%m%d%H%M')}"
-    st["last_try"] = now.isoformat()
-    status, res, msg = deps.chat(text, rid)
-    if status == "failed":
-        return f"inbox_failed:{msg[:60]}"
-    rs = str(res.get("reply_status", ""))
-    if status == "succeeded" and rs == "done" and not res.get("truncated"):
-        return _on_inbox(asks, listed, str(res.get("reply", "")), rid, st, deps, now.isoformat(), persist=persist,
-                         asked=asked)
-    # Incomplete / awaiting approval / unknown: reading conversations is read-only, look back over the next few rounds (never resend the same message)
-    st["pending"] = {"sent": text, "rid": rid, "at": now.isoformat(), "polls": 0, "items": asked}
-    if rs == "approval":
-        st["pending"]["told"] = True
-        _tell_allow(deps, rid)
-    return f"inbox_pending:{status}/{rs}"
+    """Read buyer conversations once when due (read-only); if the last one wasn't fully read, look back first. Order and branches are graph `idle-inbox` (buyersflow)."""
+    from . import buyersflow as BF
+    return BF.read_inbox(store, asks, listed, st, deps, persist)
 
 
 def _tell_allow(deps, rid: str) -> None:
@@ -1033,7 +1186,7 @@ def _tell_allow(deps, rid: str) -> None:
     try:
         deps.send_card(c, f"idle-inbox-allow:{rid}")
     except Exception as e:
-        print(f"⛔ 等允许提醒没发出去:{type(e).__name__}: {e}")
+        print(f"⛔ awaiting-allow reminder not sent: {type(e).__name__}: {e}")
 
 
 RULES_RETRY = timedelta(hours=24)
@@ -1047,87 +1200,30 @@ def rules_refused_card(reply: str) -> dict:
                     "DECISION 办」(或把规则写进 Muse 的设置)。Gideon 每天会再发一次规则,回了 RULES OK 就不再发。")])
 
 
-def _rules(st: dict, deps) -> str:
-    """Standing rules: sent while Muse hasn't accepted the version (replied RULES OK); refused -> tell the owner once (per version), resend under a new request_id after 24 hours."""
-    rules = buyer_rules()
-    version = rules_version(rules)
-    r = st.get("rules_try") or {}
-    if st.get("rules") == version and not r:
-        return ""
-    if r.get("ver") != version:
-        generation = int(st.get("rules_generation") or 0) + 1
-        st["rules_generation"] = generation
-        r = {"ver": version, "n": 0, "generation": generation}
-    if r.get("at") and deps.now() - _iso(r["at"]) < RULES_RETRY:
-        return ""
-    rid = f"idle-rules-{version}-g{r.get('generation', 0)}" + (f"-{r['n']}" if r["n"] else "")
-    status, res, msg = deps.chat(rules, rid)
-    if status == "failed":           # not sent: resend next round with a new request_id (the same rid would be replayed by the executor as the old failure)
-        st["rules_try"] = {**r, "n": r["n"] + 1}
-        return f"rules_failed:{msg[:60]}"
-    reply = str(res.get("reply", ""))
-    st["rules_reply"] = {"status": status, "reply_status": res.get("reply_status"), "reply": reply[:300]}
-    if status == "succeeded" and res.get("reply_status") == "done" and acked(reply):
-        st["rules"] = version
-        st.pop("rules_try", None)
-        return "rules:ok"
-    # Refused / incomplete / unknown: no resend this round; tell the owner once, resend under a new id after 24 hours
-    st["rules_try"] = {**r, "n": r["n"] + 1, "at": deps.now().isoformat()}
-    if status == "succeeded" and r.get("told") != version:
-        try:
-            if deps.send_card(rules_refused_card(reply), f"idle-rules-refused:{version}"):
-                st["rules_try"]["told"] = version
-        except Exception as e:
-            print(f"⛔ rules-refused reminder not sent: {type(e).__name__}: {e}")
-    return f"rules_not_acked:{status}/{res.get('reply_status')}"
+def _rules(st: dict, deps, held=lambda: False) -> str:
+    """Standing rules: sent while Muse hasn't accepted the version (replied RULES OK); refused -> tell the owner once (per version), resend under a new request_id after 24 hours.
+    Graph `idle-rules` (buyersflow)."""
+    from . import buyersflow as BF
+    return BF.standing_rules(st, deps, held)
 
 
 # ---------------- every scheduled round ----------------
 
 def tick(store: Store, deps, *, state_path: Path | None = None) -> dict:
     """Each round (idle-run, after publishing, under the same lock): resend confirmation cards -> send standing rules (only on version change) -> relay owner decisions ->
-    sale cards -> read conversations (when due) -> push summaries that failed before. A failing step doesn't block others; the reason is printed."""
-    asks = Asks.of(store)
-    st = load_state(state_path)
-    out: dict = {}
-
-    def persist() -> None:   # save midway (enqueue / dequeue save immediately, so a crash before tick ends loses nothing)
-        save_state(st, state_path)
-    listed = store.list("listed")
-    steps = [("cards", lambda: _ensure_cards(store, asks, deps)), ("reconcile", lambda: _reconcile(store, asks, deps))]
-    if listed:
-        steps.append(("rules", lambda: _rules(st, deps)))
-    steps.append(("relay", lambda: _relays(store, asks, deps)))     # queried fresh (requests just reconciled to todo are relayed this round)
-    steps.append(("sales", lambda: ",".join(filter(None, (_sale_followup(store, asks, a, deps) for a in asks.list(
-        "t.kind = 'mark_sold' AND t.status = 'approved' AND t.relay->>'state' IN ('done', 'failed', 'unknown') "
-        "AND NOT t.relay ? 'sale_card'"))))))
-    if listed:
-        steps.append(("inbox", lambda: _inbox(store, asks, listed, st, deps, persist)))
-    steps.append(("push", lambda: _push_unpushed(asks, deps)))
-    steps.append(("problems", lambda: flush_problems(st, deps, persist)))    # system-problem cards not sent last time
-    for name, fn in steps:
-        try:
-            r = fn()
-            if r:
-                out[name] = r
-        except Exception as e:  # one failing step doesn't block others (UnknownWrite lands here too: read the DB first, never rerun)
-            out[name] = f"error:{type(e).__name__}"
-            print(f"⛔ buyer conversations {name} failed: {type(e).__name__}: {e}")
-    save_state(st, state_path)
-    return out
+    sale cards -> read conversations (when due) -> push summaries that failed before. A failing step doesn't block others; the reason is printed.
+    Graph `idle-buyers` (buyersflow; doc docs/design/idle-buyers-graph.md)."""
+    from . import buyersflow as BF
+    return BF.tick(store, deps, state_path=state_path)
 
 
 def _relays(store: Store, asks: Asks, deps) -> str:
+    """One step of graph `idle-relay` for every request to relay / follow; one failing request doesn't block others (Conflict = the owner just tapped; next round)."""
+    from . import buyersflow as BF
     out = []
-    for a in asks.list("t.status <> 'pending' AND t.relay->>'state' IN ('todo', 'sent')"):
+    for a in asks.list("t.status <> 'pending' AND t.relay->>'state' IN ('todo', 'sent', 'approval', 'approving', 'allowed')"):
         try:
-            if (a.get("relay") or {}).get("state") == "sent":     # last round asked Muse without recording a result: never resend
-                r = _relay_crashed(store, asks, a, deps)
-            elif a["kind"] == "keepalive_price" and a["status"] == "declined":   # a price drop proposed by Gideon was declined: no buyer to turn down, don't bother Muse
-                asks.update(a, relay={**(a.get("relay") or {}), "state": "skipped"})
-                r = "skipped"
-            else:
-                r = _relay(store, asks, a, deps)
+            r = BF.relay_one(store, asks, a, deps)
         except Exception as e:  # one failing request doesn't block others (Conflict = the owner just tapped; next round)
             r = f"error:{type(e).__name__}"
             print(f"⛔ relaying {a['id']} failed: {type(e).__name__}: {e}")

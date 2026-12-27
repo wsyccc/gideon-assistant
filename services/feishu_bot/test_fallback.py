@@ -14,7 +14,7 @@ dirs = TS.dirs
 class LimitedLlm:
     def chat(self, *a, **k):
         from gideon.gateway.llm import LLMRateLimited
-        raise LLMRateLimited("Qwen 不可用:rate_limited", "30")
+        raise LLMRateLimited("Qwen unavailable: rate_limited", "30")
 
 
 def test_family_rate_limited_falls_to_codex(reg, tmp_path, monkeypatch):
@@ -59,7 +59,7 @@ def test_system_qwen_last_does_not_redo_cloud(reg, dirs, monkeypatch):
 
 
 def chain_ok(seen):
-    return bool(seen) and seen[0][1] == ("codex", "claude")
+    return bool(seen) and seen[0][1] == ("codex", "agy", "claude")       # cloud fallback chain = runner.CLOUD_CHAIN
 
 
 def test_system_all_backends_fail_says_plain_when_to_retry(reg, dirs, monkeypatch):

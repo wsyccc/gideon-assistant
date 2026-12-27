@@ -24,7 +24,7 @@ import re
 from datetime import date, datetime, time, timedelta, timezone
 from urllib.parse import quote, urlparse
 
-from ..core.executor import BeforeEffectError
+from ..core.executor import BeforeEffectError, RetryableBeforeEffectError
 from ..timeutil import home_tz
 from . import calendar_recur as R
 from . import ics as I
@@ -57,8 +57,20 @@ def _prepare(fn, *a, **kw):
         return fn(*a, **kw)
     except BeforeEffectError:
         raise
+    except (TimeoutError, ConnectionError) as e:      # timeout / dropped connection while reading the calendar / duplicate check: nothing written, may queue a retry
+        raise RetryableBeforeEffectError(f"准备修改时出错(没有写入):{type(e).__name__}: {e}",
+                                         "read_timeout" if isinstance(e, TimeoutError) else "connect") from e
     except Exception as e:  # noqa: BLE001
         raise BeforeEffectError(f"准备修改时出错(没有写入):{type(e).__name__}: {e}") from e
+
+
+def reject_write(r: dict, msg: str) -> BeforeEffectError:
+    """iCloud did not accept the write request (`ok` false, not 412) -> the exception to raise: 5xx = server busy, not accepted -> retryable (write_5xx,
+    only capabilities registered in writeretry.TABLE really queue); 4xx etc. = explicitly refused, BeforeEffectError as before."""
+    status = r.get("status")
+    if isinstance(status, int) and 500 <= status < 600:
+        return RetryableBeforeEffectError(msg, "write_5xx")
+    return BeforeEffectError(msg)
 
 
 def collection_path() -> str:
@@ -331,7 +343,7 @@ def create_event(params: dict, ctx) -> dict:
         # UID already exists: only possible if this request_id created it before -> let read-back decide, never overwrite
         return {"href": href, "uid": uid, "already_existed": True}
     if not r.get("ok"):
-        raise BeforeEffectError(f"iCloud 拒绝新建(HTTP {r.get('status')})")
+        raise reject_write(r, f"iCloud 拒绝新建(HTTP {r.get('status')})")
     return {"href": href, "uid": uid, "etag": r.get("etag", "")}
 
 
@@ -429,9 +441,19 @@ def _plan_recurring(params: dict, ctx) -> dict:
         dups = find_series_duplicates(ctx, params["title"], first, uid=uid)
         if dups:
             raise BeforeEffectError(_series_advice(params["title"], dups))
+    fol = follow_decision(params, parts, start, end)            # is this an activity that follows school days (decision subgraph school-follow)
+    skipped: list[date] = []
+    if fol["follows"]:
+        try:
+            parts, skipped = _follow_parts(ctx, parts, first, fol["follows"], tz)
+            occ_all = R.expand(parts, first, tz, horizon_end=first + timedelta(days=3650))
+        except BeforeEffectError as e:
+            if fol["by"] == "param":                            # explicitly asked to follow: if it can't attach, don't create (say why)
+                raise
+            fol = {"follows": "", "by": fol["by"], "why": f"判为跟学校走但挂不上({e}),按普通系列建"}
     shifts: list[dict] = []
     unplaced: list[dict] = []
-    if params.get("holiday_shift"):
+    if params.get("holiday_shift") and not fol["follows"]:     # one that follows school days simply doesn't occur that day, ⛔ no shifting
         if len(occ) > SHIFT_MAX_OCC:
             raise BeforeEffectError(f"{SHIFT_HORIZON_DAYS} 天内有 {len(occ)} 次发生,太密了不做逐日顺延(上限 {SHIFT_MAX_OCC});"
                                     "顺延只适合每周 / 每月这类规则")
@@ -449,22 +471,99 @@ def _plan_recurring(params: dict, ctx) -> dict:
     for un in unplaced:                     # no school day that week to move to: just add EXDATE (cancel this one)
         d0 = date.fromisoformat(un["date"])
         text = I.add_exdate(text, datetime.combine(d0, start.time(), tzinfo=tz), now=now)
+    if fol["follows"]:                      # follow marker + EXDATE + SKIP for EXS no-school / not-yet-scheduled days (reconciled daily afterwards)
+        from . import school_follow as F
+        f = F.parse(text, tz, need_mark=False)
+        text = F.rewrite(text, f, target=fol["follows"], exdates=set(skipped), skip=set(skipped), drop=set(),
+                         until=f.until, tz=tz, now=now)
     if utc_ok:                              # iCloud rewrites TZID with its outdated tz database (1 h late in winter); write UTC when safe
         text = to_utc_text(text, tz)
     return {"uid": uid, "href": href_for(uid), "text": text, "rrule": R.rrule_text(parts), "utc": utc_ok, "utc_note": utc_why,
-            "shifts": shifts, "unplaced": unplaced, "horizon_end": horizon.isoformat()}
+            "shifts": shifts, "unplaced": unplaced, "horizon_end": horizon.isoformat(), "follows": fol["follows"],
+            "follow_by": fol["by"], "follow_why": fol["why"], "skipped": [d.isoformat() for d in skipped]}
+
+
+def follow_decision(params: dict, parts: dict, start: datetime, end: datetime) -> dict:
+    """Decision subgraph school-follow (school_follow.APP): code decides first; only an unclear source within class hours asks the local model; no answer falls back on class hours."""
+    from . import school_day as SD
+    from . import school_follow as F
+    req = {"title": params["title"], "days": parts.get("BYDAY", "").split(",") if parts.get("FREQ") == "WEEKLY" and
+           parts.get("BYDAY") else [], "start": start.strftime("%H:%M"), "end": end.strftime("%H:%M"),
+           "location": params.get("location") or "", "notes": params.get("notes") or "",
+           "source": params.get("source") or "", "follows": params.get("follows") or "auto",
+           "holiday_shift": bool(params.get("holiday_shift"))}
+    try:
+        conf = SD.load_conf()
+    except (OSError, ValueError, KeyError, TypeError) as e:   # a broken school-day config ⛔ must not stop all recurring events; refuse only if asked to follow
+        if req["follows"].strip().lower() == "exs":
+            raise BeforeEffectError(f"上学日配置读不了({e}),挂不上 EXS") from e
+        return {"follows": "", "by": "fallback", "why": f"上学日配置读不了({e}),按普通系列建"}
+    return F.classify(req, conf)
+
+
+def _follow_parts(ctx, parts: dict, first: date, target: str, tz) -> tuple[dict, list[date]]:
+    """Attach: only weekly on those school days; UNTIL capped at the school year end (COUNT becomes UNTIL); no-school / not-yet-scheduled days (per the current EXS series) are removed."""
+    from . import school_day as SD
+    from . import school_follow as F
+    try:
+        conf = SD.load_conf()
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise BeforeEffectError(f"上学日配置读不了:{e}") from e
+    days = set(parts.get("BYDAY", "").split(","))
+    if parts.get("FREQ") != "WEEKLY" or not days <= set(F.school_hours(F.targets(conf).get(target, ()))):
+        raise BeforeEffectError(f"只有每周固定在 {target.upper()} 上学日的安排能跟着上学日走(BYDAY={parts.get('BYDAY')})")
+    _sy, _lo, year_end = SD.school_year_bounds(first, conf)
+    if year_end < first:
+        raise BeforeEffectError(f"{first} 在学年末 {year_end} 之后,新学年的上学日还没排,先别建跟着上学日走的安排")
+    p = dict(parts)
+    last = R._until_date(p, tz)
+    if "COUNT" in p:
+        occ = R.expand(p, first, tz, horizon_end=first + timedelta(days=3650))
+        last = occ[-1] if occ else first
+        p.pop("COUNT")
+    p["UNTIL"] = F.until_stamp(min(last, year_end) if last else year_end, tz)
+    rdays, _hi = F.current_days(ctx, conf, target, first, tz)
+    return p, [d for d in R.expand(p, first, tz, horizon_end=year_end) if d not in rdays]
 
 
 def create_recurring(params: dict, ctx) -> dict:
     plan = _prepare(_plan_recurring, params, ctx)
     r = caldav(ctx, "put", href=plan["href"], ics=plan["text"], if_match=None)
     base = {"href": plan["href"], "uid": plan["uid"], "rrule": plan["rrule"], "utc": plan["utc"], "utc_note": plan["utc_note"], "shifts": plan["shifts"],
-            "unplaced": plan["unplaced"], "shift_horizon_end": plan["horizon_end"] if params.get("holiday_shift") else None}
-    if r.get("precondition_failed"):
-        return {**base, "already_existed": True}        # this request_id already created it -> read-back decides, never overwrite
+            "unplaced": plan["unplaced"], "shift_horizon_end": plan["horizon_end"] if params.get("holiday_shift") and not plan["follows"] else None,
+            "follows": plan["follows"], "follow_by": plan["follow_by"], "follow_why": plan["follow_why"], "skipped": plan["skipped"]}
+    if r.get("precondition_failed"):                   # this request_id already created it -> read-back decides, never overwrite
+        stored = _as_stored(ctx, plan["href"])
+        if stored.get("follows"):                       # the last PUT succeeded but crashed before registering -> register now
+            from . import school_follow as F
+            F.remember([plan["href"]])
+        return {**base, **stored, "already_existed": True}
     if not r.get("ok"):
-        raise BeforeEffectError(f"iCloud 拒绝新建(HTTP {r.get('status')})")
+        raise reject_write(r, f"iCloud 拒绝新建(HTTP {r.get('status')})")
+    if plan["follows"]:
+        from . import school_follow as F
+        F.remember([plan["href"]])                      # register the following series: reconciliation still finds it when all its days get removed
     return {**base, "etag": r.get("etag", "")}
+
+
+def _as_stored(ctx, href: str) -> dict:
+    """Already created (412): follow decision / RRULE / removed days / shift coverage all come from the copy in iCloud (the two decisions can differ: model / fallback / reconciliation changed,
+    recomputing would falsely report a mismatch; needed in both directions)."""
+    from . import school_follow as F
+    g = caldav(ctx, "get", href=href)
+    if not g.get("found"):
+        return {}
+    tz = home_tz()
+    cal = I.parse(g["ics"])
+    m = I.master(cal)
+    mark = _follow_mark(m)
+    ex = sorted(d.isoformat() for d in F.exdates_of(m, tz))
+    shifts = [{"from": F.local_date(I.parse_when(e.get("RECURRENCE-ID"), tz), tz).isoformat(),
+               "to": F.local_date(I.parse_when(e.get("DTSTART"), tz), tz).isoformat()}
+              for e in cal.events() if e.get("RECURRENCE-ID") is not None and e.get("DTSTART") is not None]
+    return {"follows": mark, "rrule": m.get("RRULE").value if m.get("RRULE") else "",
+            "skipped": ex if mark else [], "unplaced": [] if mark else [{"date": d} for d in ex], "shifts": shifts,
+            "utc": bool(m.get("DTSTART") and m.get("DTSTART").value.endswith("Z"))}
 
 
 def verify_create_recurring(params: dict, result: dict, ctx) -> tuple[bool, dict]:
@@ -484,6 +583,8 @@ def verify_create_recurring(params: dict, result: dict, ctx) -> tuple[bool, dict
     cal = I.parse(texts[0])
     m = I.master(cal)
     want_rr = R.parse_rrule(params["rrule"], params["date"], until=params.get("until"), tz=tz)
+    if result.get("follows"):               # follows school days: UNTIL was capped at the school year end, the computed one wins
+        want_rr = dict(x.split("=", 1) for x in result["rrule"].split(";"))
     got_rr = dict(x.split("=", 1) for x in m.get("RRULE").value.split(";") if "=" in x) if m.get("RRULE") else {}
     first_last_ok = True
     if result.get("utc"):                  # first and last occurrence read back as HA does (UTC -> home tz); clock time must equal the request
@@ -502,9 +603,16 @@ def verify_create_recurring(params: dict, result: dict, ctx) -> tuple[bool, dict
           and (m.get("DTSTART").params.get("TZID") is None if result.get("utc") else m.get("DTSTART").params.get("TZID") == tz.key)
           and not I.has_alarm(texts[0]) and first_last_ok
           and ov == {s["from"]: s["to"] for s in result.get("shifts", [])}
-          and ex == sorted(u["date"] for u in result.get("unplaced", [])))
+          and ex == sorted([u["date"] for u in result.get("unplaced", [])] + list(result.get("skipped") or []))
+          and _follow_mark(m) == (result.get("follows") or ""))
     return ok, {"readback": "ok(3 次一致)" if ok else "内容不符", "etag": etags[-1], "rrule": m.get("RRULE").value if m.get("RRULE") else None,
-                "overrides": ov, "exdates": ex}
+                "overrides": ov, "exdates": ex,
+                "dtstart": str(I.parse_when(m.get("DTSTART")))}      # a successful-retry notice carries the start time read back
+
+
+def _follow_mark(m) -> str:
+    p = m.get("X-GIDEON-FOLLOWS")
+    return p.value.strip().lower() if p is not None else ""
 
 
 # ---------------- locating a series ----------------
@@ -534,7 +642,7 @@ def _put_modified(ctx, res: dict, new_text: str) -> dict:
     if r.get("precondition_failed"):
         raise BeforeEffectError("日历刚被别人改过(ETag 不符),没有写入;重读后再决定")
     if not r.get("ok"):
-        raise BeforeEffectError(f"iCloud 拒绝修改(HTTP {r.get('status')})")
+        raise reject_write(r, f"iCloud 拒绝修改(HTTP {r.get('status')})")
     return {"href": res["href"], "old_etag": res["etag"], "etag": r.get("etag", "")}
 
 
@@ -542,7 +650,10 @@ def _put_new_series(ctx, href: str, text: str) -> dict:
     """Step two of update_series (create the new series): step one already changed the old series, so an error here must
     never be recorded as failed. No BeforeEffectError: let it propagate as a normal exception so the executor records
     unknown (do not rerun the same request_id; read back first)."""
-    r = caldav(ctx, "put", href=href, ics=text, if_match=None)
+    try:
+        r = caldav(ctx, "put", href=href, ics=text, if_match=None)
+    except BeforeEffectError as e:     # incl. transient ones (handshake timeout / no connect): step one took effect, ⛔ don't queue a full redo as side-effect free (it would misjudge because the old series now has UNTIL)
+        raise RuntimeError(f"旧系列已经加了 UNTIL,但新系列创建没成({e}):状态不确定,⛔ 别用同一个 request_id 重跑,先读回核对再决定怎么补") from e
     if r.get("precondition_failed"):
         return {"etag": "", "already_existed": True}          # replay of the same request_id: new series already created
     if not r.get("ok"):
@@ -706,7 +817,7 @@ def delete_event(params: dict, ctx) -> dict:
     if r.get("precondition_failed"):
         raise BeforeEffectError("日历刚被别人改过(ETag 不符),没有删除;重读后再决定")
     if not r.get("ok"):
-        raise BeforeEffectError(f"iCloud 拒绝删除(HTTP {r.get('status')})")
+        raise reject_write(r, f"iCloud 拒绝删除(HTTP {r.get('status')})")
     return {"href": res["href"], "uid": uid, "deleted_etag": res["etag"]}
 
 
@@ -742,7 +853,7 @@ def delete_series(params: dict, ctx) -> dict:
     if r.get("precondition_failed"):
         raise BeforeEffectError("日历刚被别人改过(ETag 不符),没有删除;重读后再决定")
     if not r.get("ok"):
-        raise BeforeEffectError(f"iCloud 拒绝删除(HTTP {r.get('status')})")
+        raise reject_write(r, f"iCloud 拒绝删除(HTTP {r.get('status')})")
     return {"href": res["href"], "uid": uid, "title": title, "deleted_etag": res["etag"], "deleted_ics": res["ics"]}
 
 
@@ -763,6 +874,17 @@ FIELDS = ("title", "location", "notes", "notes_append")
 #: refusal marker when require_single=true hits a recurring series (an edit meant for a one-off event must never
 #: change a whole series via scope=series); calendar_same matches on it
 SINGLE_ONLY_MARK = "这是重复安排,require_single 不按一次性事件改"
+#: refusal text when expect_start doesn't match the resource's start at write time (moved after being read, ⛔ don't overwrite with the old date)
+MOVED_MARK = "这条的开始时间和读到时不一样(刚被人挪过),没改"
+
+
+def _start_moved(m, expect: str) -> bool:
+    """expect = the start the caller read (calendar.events start: an instant with offset, a date for all-day)."""
+    want = date.fromisoformat(expect) if len(expect) <= 10 else datetime.fromisoformat(expect)
+    cur = I.parse_when(m.get("DTSTART"), home_tz())              # floating times use the home timezone (same as calendar.events)
+    if isinstance(cur, datetime) and isinstance(want, datetime):
+        return cur.timestamp() != want.timestamp()                # compare instants: repeated fall-back hours never compare equal directly across timezones
+    return cur != want
 
 
 def _fields(params: dict) -> dict:
@@ -818,6 +940,11 @@ def update_event(params: dict, ctx) -> dict:
         # caller assumes a one-off (expanded instances may lack recurrence_id): RRULE / RDATE / extra override events all mean recurring
         if params.get("require_single") and (recurring or m.get("RDATE") is not None or len(I.parse(res["ics"]).events()) > 1):
             raise BeforeEffectError(SINGLE_ONLY_MARK)
+        expect = params.get("expect_start")
+        if expect and scope != "series":
+            raise BeforeEffectError("expect_start 只配 scope=series")
+        if expect and _start_moved(m, expect):
+            raise BeforeEffectError(MOVED_MARK)
         if scope != "series" and not recurring:
             raise BeforeEffectError("这是一次性事件,没有「某一次 / 从此以后」,用 scope=series")
         if not recurring or scope == "series":

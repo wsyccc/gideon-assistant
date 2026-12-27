@@ -37,6 +37,8 @@ import digest as DG  # thread -> human-readable full text (same format)
 import topic as TP  # Discourse post HTML -> text
 import watch as W  # read-only fetch / safe parsing (source of truth there)
 from gideon.deals import catalog as C
+from gideon.deals import exread as ER
+from gideon.deals import exsearch as ES
 from gideon.deals import extract as X
 from gideon.deals import jargon as J
 from gideon.deals import kb as K
@@ -51,6 +53,8 @@ CONFIG = ROOT / "config" / "deals_kb.toml"
 GAP_S = 3                   # delay between forum requests (back-to-back requests trigger a Cloudflare challenge, deals-digest.md)
 MAX_READ_TRIES = 3          # unreadable hot thread (challenge page / redesign) stays in the inbox for this many runs, then dropped and logged
 MAX_PAGES = 3               # max web pages read during enrichment (links in the thread + official sites in search results)
+#: WeChat articles only give the body to a desktop browser UA (js_content needs the full share parameters + desktop UA; missing ones give a 302 error page)
+READER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 MAX_SNIPPETS = 3            # max search-result snippets used during enrichment
 FEED_HOSTS = ("forums.redflagdeals.com",)
 ATOM_NS = "{http://www.w3.org/2005/Atom}"
@@ -407,7 +411,7 @@ class PublicHTTPS(urllib.request.HTTPSHandler):
 PAGE_TOTAL_S = 40          # max time to read one page (socket timeout only covers a single read; a slow-drip peer could hold the ingest lock)
 
 
-def fetch_page_real(url: str, ua: str, *, resolver=None, opener=None, clock=time.monotonic) -> tuple[bytes, str]:
+def fetch_page_real(url: str, ua: str, *, resolver=None, opener=None, clock=time.monotonic, max_bytes: int | None = None) -> tuple[bytes, str]:
     """Enrichment page read -> (body bytes, final URL after redirects). Read-only GET, no cookies (default opener keeps none), each redirect hop checked and its body unread,
     peer checked as public on TCP connect, <= watch.MAX_BYTES, whole page <= PAGE_TOTAL_S s. Provenance records the final URL (⛔ the pre-redirect URL after a cross-site hop)."""
     op = opener or urllib.request.build_opener(PublicHTTPS(), SafeRedirect(resolver))
@@ -422,8 +426,8 @@ def fetch_page_real(url: str, ua: str, *, resolver=None, opener=None, clock=time
                     break
                 chunks.append(b)
                 n += len(b)
-                if n > W.MAX_BYTES:
-                    raise W.FeedError(f"page exceeds {W.MAX_BYTES} bytes", "http")
+                if n > (max_bytes or W.MAX_BYTES):
+                    raise W.FeedError(f"page exceeds {max_bytes or W.MAX_BYTES} bytes", "http")
                 if clock() > deadline:
                     raise W.FeedError(f"page read exceeded {PAGE_TOTAL_S}s", "http")
     except W.FeedError:
@@ -433,9 +437,36 @@ def fetch_page_real(url: str, ua: str, *, resolver=None, opener=None, clock=time
     return b"".join(chunks), final or url
 
 
+def make_read_article(*, fetch_page, registry, log=_log, resolver=_public_host):
+    """-> read_article(url) → {"url", "title", "text", "author", "images", "error"}: pre-reads articles forwarded in group chats (WeChat / USCardForum101 / DoC / Frugal Flyer,
+    registered as [[reader]] in config/deals_extsearch.toml). If unreadable, error says why (kept in the extraction record, never treated as if the article did not exist);
+    read-only GET, each redirect checked, no cookies; fetch_page(url, max_bytes, ua) is injected, the real one is fetch_page_real."""
+    def read_article(url: str) -> dict:
+        rd = registry.reader_for(url)
+        if rd is None:
+            return {"url": url, "error": "no reader registered for this site"}
+        if not safe_link(url, resolver=resolver):
+            return {"url": url, "error": "unsafe / intranet link, not read"}
+        try:
+            got = fetch_page(url, rd.max_bytes, READER_UA)
+            data, final = got if isinstance(got, tuple) else (got, url)
+        except Exception as e:  # unreadable only means this article was not read; the reason goes into the extraction record
+            log(f"article read failed: {url[:80]} ({type(e).__name__}: {str(e)[:100]})")
+            return {"url": url, "error": f"page read failed: {type(e).__name__}: {str(e)[:100]}"}
+        if rd.kind == "mp":
+            a = ER.mp_article(data)
+            return {"url": final or url, "title": a["title"], "text": a["text"] if a["ok"] else "", "author": a["author"],
+                    "images": len(a["images"]), "error": a["reason"] if not a["ok"] else "", "kind": "page",
+                    "fetched_at": datetime.now(timezone.utc).isoformat()}
+        title, text = X.page_text(data)
+        return {"url": final or url, "title": title, "text": text, "author": "", "images": 0,
+                "error": "" if text else "no body text found in the page", "kind": "page", "fetched_at": datetime.now(timezone.utc).isoformat()}
+    return read_article
+
+
 def make_enrich(*, fetch_page, search, log=_log, resolver=_public_host, aliases=lambda node: (),
-                now=lambda: datetime.now(timezone.utc)):
-    """→ enrich(lookups, query, offers) → [{"url", "title", "text", "kind": page / search, "fetched_at"}]。
+                now=lambda: datetime.now(timezone.utc), registry=None, read_article=None):
+    """→ enrich(lookups, query, offers, queries, trace) → [{"url", "title", "text", "kind": page / search, "fetched_at"}].
     First read URLs named by the model that appear in the material (at most MAX_PAGES pages, read-only GET, each redirect checked, <=2MB); then one web search (query goes through live._scrub:
     emails / links / long numbers removed), keeping only results whose title / snippet mentions the merchants of these offers (merchant name or catalog node aliases(node)) - e.g.
     "American Express Delta" returned aa.com / American Eagle; at most MAX_SNIPPETS snippets, and one official merchant page is read if pages remain. Unreadable pages are skipped."""
@@ -452,7 +483,32 @@ def make_enrich(*, fetch_page, search, log=_log, resolver=_public_host, aliases=
             return None
         return {"url": final or url, "title": title, "text": text, "kind": "page", "fetched_at": now().isoformat()} if text else None
 
-    def enrich(lookups: list[str], query: str, offers: list[dict]) -> list[dict]:
+    def by_source(queries, offers, out: list, trace: list | None) -> bool:
+        """Queries the model gave per source: code checks them (merchant name present, country added), then searches / reads the registered sources. -> whether anything was actually searched (else fall back to the old single query)."""
+        terms = ES.terms_of(offers, aliases)
+        planned, dropped = ES.plan(queries, registry, offers, terms, scrub=L._scrub)
+        if trace is not None:
+            trace += [{"dropped": d} for d in dropped]
+        if not planned:
+            return False
+
+        def read_one(url: str) -> dict | None:
+            if read_article is not None and registry.reader_for(url):
+                p = read_article(url)
+                return p if p.get("text") and not p.get("error") else None
+            return page(url)
+
+        def search_page(url: str) -> bytes:
+            got = fetch_page(url)
+            return got[0] if isinstance(got, tuple) else got
+        pages, recs = ES.run(planned, registry, offers, terms, search=search, fetch_search_page=search_page, read_page=read_one,
+                             now=now, log=log)
+        out += pages
+        if trace is not None:
+            trace += recs
+        return True
+
+    def enrich(lookups: list[str], query: str, offers: list[dict], queries=None, trace=None) -> list[dict]:
         out, seen, tried = [], set(), [0]            # tried: page requests sent (failed ones count too, ⛔ timeouts / empty pages do not use up slots)
 
         def page_counted(u: str) -> dict | None:
@@ -465,6 +521,8 @@ def make_enrich(*, fetch_page, search, log=_log, resolver=_public_host, aliases=
             p = page_counted(u)
             if p:
                 out.append(p)
+        if queries and registry is not None and by_source(queries, offers, out, trace):
+            return out                                # searched by source already: do not search again with the old single query (quota is tight)
         q = " ".join(L._scrub(query or "").split()[:MAX_QUERY_WORDS])[:160]   # a 15-word query sent Bing off track, no result mentioned the merchant
         if not q:
             return out
@@ -572,14 +630,27 @@ def put_all(kb: K.KB, store: R.RawStore, row: dict, *, now: datetime, log=_log) 
     return store.update(row, status="done", offer_refs=refs, note=";".join(notes))
 
 
-def process(row: dict, *, kb: K.KB, store: R.RawStore, agent, enrich, now: datetime, max_tries: int, log=_log) -> dict:
+def share_links_of(raw_mats: list[dict], read_article) -> list[str] | None:
+    """Article links forwarded in the group, found in the materials **before redaction** (redaction cuts long link parameters, without which WeChat links are unreadable); None without read_article."""
+    if read_article is None:
+        return None
+    try:
+        return ER.share_links(raw_mats, ER.load())
+    except ER.ExConfigError:
+        return []
+
+
+def process(row: dict, *, kb: K.KB, store: R.RawStore, agent, enrich, now: datetime, max_tries: int, log=_log, read_article=None) -> dict:
     """One raw message: not extracted yet -> extract (result stored first, status extracted) -> store. -> updated row."""
     if row["status"] != "extracted":
         try:
-            mats = X.cloud_safe(materials_of(row))
+            raw_mats = materials_of(row)
+            mats = X.cloud_safe(raw_mats)
         except X.ExtractError as e:
             return store.update(row, status="gave_up", tries=int(row["tries"]) + 1, note=str(e))
-        rec = X.extract(mats, agent=agent, cat=kb.cat, known=known_for(kb, mats), today=K._today(now), enrich=enrich, log=log)
+        rec = X.extract(mats, agent=agent, cat=kb.cat, known=known_for(kb, mats), today=K._today(now), enrich=enrich, log=log,
+                        read_article=read_article, links=share_links_of(raw_mats, read_article),
+                        known_fn=lambda ms: known_for(kb, ms))
         tries = int(row["tries"]) + 1
         if not rec["ok"]:
             st = "gave_up" if tries >= max_tries else "failed"
@@ -594,7 +665,8 @@ def process(row: dict, *, kb: K.KB, store: R.RawStore, agent, enrich, now: datet
 
 
 def run(*, kb: K.KB, store: R.RawStore, cfg: dict, agent, enrich, fetch, inbox: Path, now: datetime, max_n: int | None = None,
-        extract_too: bool = True, sleep=time.sleep, log=_log, page_agent=None, method_agent=None, jargon_resolver=None) -> dict:
+        extract_too: bool = True, sleep=time.sleep, log=_log, page_agent=None, method_agent=None, jargon_resolver=None,
+        read_article=None) -> dict:
     """Collect -> extract -> store -> rewrite model summaries of changed nodes (page_agent) -> extract methods into the method library (method_agent)
     -> look up a batch from the jargon pending queue (jargon_resolver(seconds); only uses the time left in this run).
     An error affects only that entry (logged, retried next run), ⛔ take down the whole run."""
@@ -616,7 +688,8 @@ def run(*, kb: K.KB, store: R.RawStore, cfg: dict, agent, enrich, fetch, inbox: 
         return out
     for row in store.todo(max_n or cfg["max_per_run"], cfg["max_tries"]):
         try:
-            got = process(row, kb=kb, store=store, agent=agent, enrich=enrich, now=now, max_tries=cfg["max_tries"], log=log)
+            got = process(row, kb=kb, store=store, agent=agent, enrich=enrich, now=now, max_tries=cfg["max_tries"], log=log,
+                          read_article=read_article)
             out["processed"].append({"id": got["id"], "status": got["status"], "offers": got.get("offer_refs") or []})
         except (K.UnknownWrite, R.RawConflict, BD.DbError, K.KBError) as e:
             out["errors"] += 1
@@ -668,6 +741,43 @@ def _show(store: R.RawStore, rid: int, out) -> int:
     return 0
 
 
+def field_fill(rec: dict) -> dict:
+    """Field fill rate of one extraction: how many wanted offer fields (extract.WANTED) have a value -> {"offers", "filled", "wanted", "rate"}."""
+    offers = (rec or {}).get("offers") or []
+    wanted = len(offers) * len(X.WANTED)
+    filled = sum(len(X.WANTED) - len(X.missing(o)) for o in offers)
+    return {"offers": len(offers), "filled": filled, "wanted": wanted, "rate": round(filled / wanted, 2) if wanted else None}
+
+
+def _replay(store: R.RawStore, rid: int, *, kb, agent, enrich, read_article, now, out) -> int:
+    """Replay (acceptance): re-extract a stored raw message with the current flow (pre-read articles -> extract -> per-source search -> judge -> check conflicts), display only, never write the DB / change status;
+    also shows the stored previous result, fill rates side by side."""
+    row = store.get(rid)
+    if row is None:
+        print(f"no #{rid}", file=sys.stderr)
+        return 1
+    try:
+        raw_mats = materials_of(row)
+        mats = X.cloud_safe(raw_mats)
+    except X.ExtractError as e:
+        print(f"cannot build materials: {e}", file=sys.stderr)
+        return 1
+    new = X.extract(mats, agent=agent, cat=kb.cat, known=known_for(kb, mats), today=K._today(now), enrich=enrich, read_article=read_article,
+                    links=share_links_of(raw_mats, read_article), note_jargon=False,
+                    known_fn=lambda ms: known_for(kb, ms),
+                    log=lambda m: print(m, file=sys.stderr))   # logs go to stderr, stdout carries only JSON
+    old = row.get("result") or {}
+    brief = lambda r: [{k: o.get(k) for k in ("node", "merchant", "title", "reward", "end_day")} | {"missing": X.missing(o)}
+                       for o in (r or {}).get("offers") or []]
+    print(json.dumps({"id": rid, "status": row["status"], "before": {"fill": field_fill(old), "offers": brief(old)},
+                      "after": {"fill": field_fill(new), "offers": brief(new), "ok": new["ok"], "why": new["why"], "reads": new.get("reads"),
+                                "queries": new.get("queries"), "dropped": new.get("dropped"), "conflicts": new.get("conflicts"),
+                                "doubts": new.get("doubts"), "unread_images": new.get("unread_images"),
+                                "pages": new.get("pages"), "note": new.get("note"), "fill_note": new.get("fill_note")}},
+                     ensure_ascii=False, indent=1, default=str), file=out)
+    return 0 if new["ok"] else 1
+
+
 def _positive(v: str) -> int:
     """--max: 1–20 (⛔ 0 falling back to the default and still calling the model, or a negative value only rejected by SQL after a collect pass)."""
     try:
@@ -681,7 +791,7 @@ def _positive(v: str) -> int:
 
 def main(argv: list[str] | None = None, *, kb=None, store=None, agent=None, fetch=None, enrich=None, inbox: Path | None = None,
          now: datetime | None = None, sleep=time.sleep, out=sys.stdout, page_agent=None, method_agent=None,
-         jargon_resolver=None) -> int:
+         jargon_resolver=None, read_article=None) -> int:
     ap = argparse.ArgumentParser(prog="ingest", description="Deals knowledge base extraction pipeline")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="collect -> extract -> store (cron job)")
@@ -690,6 +800,8 @@ def main(argv: list[str] | None = None, *, kb=None, store=None, agent=None, fetc
     ex = sub.add_parser("extract", help="read one thread now and show the extraction")
     ex.add_argument("--url", required=True)
     ex.add_argument("--write", action="store_true", help="store raw text and ingest (default: show only)")
+    rp = sub.add_parser("replay", help="re-extract a stored raw message with the current flow, show + compare with the stored result only, never write the DB")
+    rp.add_argument("id", type=int)
     sh = sub.add_parser("show", help="show one raw message")
     sh.add_argument("id", type=int)
     a = ap.parse_args(argv)
@@ -706,14 +818,26 @@ def main(argv: list[str] | None = None, *, kb=None, store=None, agent=None, fetc
     store = store or R.RawStore(kb.pg, kb.schema)
     fetch = fetch or (lambda u: W.fetch_real(u, cfg["user_agent"]))
     agent = agent or X.make_agent(log=_log)
-    enrich = enrich or make_enrich(fetch_page=lambda u: fetch_page_real(u, cfg["user_agent"]), search=_real_search,
+    def _page(u, mb=None, ua=None):
+        return fetch_page_real(u, ua or cfg["user_agent"], max_bytes=mb)
+    try:
+        reg = ER.load()
+    except ER.ExConfigError as e:
+        _log(f"cannot read the source registry, treated as unregistered: {e}")
+        reg = None
+    if reg is not None and read_article is None:
+        read_article = make_read_article(fetch_page=_page, registry=reg)
+    enrich = enrich or make_enrich(fetch_page=_page, search=_real_search, registry=reg, read_article=read_article,
                                    aliases=lambda node: kb.cat.node(node).aliases if kb.cat.node(node) else ())
     inbox = inbox or R.inbox_path()
     try:
         if a.cmd == "show":
             return _show(store, a.id, out)
+        if a.cmd == "replay":
+            return _replay(store, a.id, kb=kb, agent=agent, enrich=enrich, read_article=read_article, now=now, out=out)
         if a.cmd == "extract" and not a.write:          # display only: no DB write, no lock
-            return _extract_one(a.url, False, kb=kb, store=store, agent=agent, enrich=enrich, fetch=fetch, cfg=cfg, now=now, out=out)
+            return _extract_one(a.url, False, kb=kb, store=store, agent=agent, enrich=enrich, fetch=fetch, cfg=cfg, now=now, out=out,
+                              read_article=read_article)
         path = inbox.parent / "ingest.lock"
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "w") as lk:                      # extract --write takes the same lock (⛔ racing the cron job on the same row)
@@ -723,12 +847,14 @@ def main(argv: list[str] | None = None, *, kb=None, store=None, agent=None, fetc
                 print("previous run still in progress, skipping this run", file=out)
                 return 0
             if a.cmd == "extract":
-                return _extract_one(a.url, True, kb=kb, store=store, agent=agent, enrich=enrich, fetch=fetch, cfg=cfg, now=now, out=out)
+                return _extract_one(a.url, True, kb=kb, store=store, agent=agent, enrich=enrich, fetch=fetch, cfg=cfg, now=now, out=out,
+                              read_article=read_article)
             res = run(kb=kb, store=store, cfg=cfg, agent=agent, enrich=enrich, fetch=fetch, inbox=inbox, now=now, max_n=getattr(a, "max", None),
                       extract_too=a.cmd == "run", sleep=sleep,
                       page_agent=(page_agent or NP.make_agent(log=_log)) if a.cmd == "run" else None,
                       method_agent=(method_agent or MX.make_agent(log=_log)) if a.cmd == "run" else None,
-                      jargon_resolver=(jargon_resolver or J.make_resolver(log=_log)) if a.cmd == "run" else None)
+                      jargon_resolver=(jargon_resolver or J.make_resolver(log=_log)) if a.cmd == "run" else None,
+                      read_article=read_article)
         np_ = res.get("node_pages") or {}
         mr = res.get("methods") or {}
         _log(f"{a.cmd} collected={res['collected']} processed={res['processed']} errors={res['errors']}"
@@ -744,7 +870,7 @@ def main(argv: list[str] | None = None, *, kb=None, store=None, agent=None, fetc
         return 1
 
 
-def _extract_one(url: str, write: bool, *, kb, store, agent, enrich, fetch, cfg, now, out) -> int:
+def _extract_one(url: str, write: bool, *, kb, store, agent, enrich, fetch, cfg, now, out, read_article=None) -> int:
     """Operator / acceptance: read one thread (forum URL) now -> extract -> show; --write stores the raw text (deals_raw) and ingests, same path as the cron job."""
     try:
         th, latest = read_thread(url, "https://www.uscardforum.com/", fetch)
@@ -759,10 +885,10 @@ def _extract_one(url: str, write: bool, *, kb, store, agent, enrich, fetch, cfg,
         if not new and row["status"] in ("done", "skipped", "unknown", "gave_up"):
             print(f"thread already collected (#{row['id']}, status {row['status']}), not extracted again", file=out)
             return _show(store, int(row["id"]), out)
-        got = process(row, kb=kb, store=store, agent=agent, enrich=enrich, now=now, max_tries=cfg["max_tries"])
+        got = process(row, kb=kb, store=store, agent=agent, enrich=enrich, now=now, max_tries=cfg["max_tries"], read_article=read_article)
         return _show(store, int(got["id"]), out)
     mats = X.cloud_safe(X.thread_materials(th, url))
-    rec = X.extract(mats, agent=agent, cat=kb.cat, known=known_for(kb, mats), today=K._today(now), enrich=enrich)
+    rec = X.extract(mats, agent=agent, cat=kb.cat, known=known_for(kb, mats), today=K._today(now), enrich=enrich, read_article=read_article)
     print(json.dumps(rec, ensure_ascii=False, indent=1, default=str), file=out)
     return 0 if rec["ok"] else 1
 

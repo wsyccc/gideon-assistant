@@ -108,7 +108,7 @@ def test_fleet_failure_reported_and_success_has_row_per_host(tmp_path):
     rep = F.run_fleet(cfg, remote_run=rr, push=lambda t, b, c, r: pushes.append((t, b)) or "succeeded", path=tmp_path / "f.json", now=1.0)
     assert rep["hosts"]["nas"]["ok"] and len(rep["hosts"]["nas"]["findings"]) == 1
     assert not rep["hosts"]["ha"]["ok"] and "ssh rc=255" in rep["hosts"]["ha"]["error"]
-    assert not F.ok_overall(rep) and "升级步骤:DSM 网页" in pushes[0][1] and "ssh nas" not in pushes[0][1]
+    assert not F.ok_overall(rep) and "在 nas 上升级 DSM:DSM 网页" in pushes[0][1] and "ssh nas" not in pushes[0][1]
 
 
 def test_router_ssh_json_argv(tmp_path):
@@ -193,7 +193,7 @@ def test_parse_unattended_real_sample():
     ("timer=enabled/active", "timer=enabled/inactive", "timer 是 enabled/inactive"),                          # enabled but not running
     ("timer=enabled/active", "timer=disabled/inactive", "timer 是 disabled/inactive"),
     ("hold=\n", "hold-failed\n", "读不到 apt-mark hold"),                                                     # read failure != no holds
-    ("INFO Allowed origins are", "INFO Something else", "读不到最近一跑放行的源"),
+    ("INFO Allowed origins are", "INFO Something else", "读不到放行的源"),                                  # sample has no codename = config can't expand, only the log is left
     ("INFO All upgrades installed", "ERROR Installing the upgrades failed!", "最近一次自动装失败"),
     ("INFO All upgrades installed", "INFO Packages that will be upgraded: libexpat1", "只有安装计划"),         # planned != installed
     ("2026-12-08 06:49:31,523 INFO All upgrades installed\n", "", "读不到最近一跑的结果"),

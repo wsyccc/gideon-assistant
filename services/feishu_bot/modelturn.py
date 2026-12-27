@@ -9,6 +9,7 @@ from gideon.agents.high import scrub_for_cloud
 from gideon.agents.runner import AgentTask, run_agent
 from gideon.idle import scrub as privacy
 from gideon.idle.sell import hide_floor
+from gideon.sitelogin.intent import mask_tokens
 
 # SIMPLIFIED is a user-facing reply prefix; the routing prompt and action descriptions below stay Chinese to match the
 # Chinese chat they classify (tests match fragments of them).
@@ -17,7 +18,7 @@ SIMPLIFIED = "这次是简化处理。"
 TOOLS = {
     "dialogue": "普通问答或用已登记能力（包括日历、学校、回邮件、查排期），沿用工具与确认卡。",
     "mail_draft": "为这条特定邮件起草回复，先看原邮件，再由确认卡决定是否发送。",
-    "clarify": "原话不清楚、确认对象不明确，追问。单说「好」不授权发布或执行。",
+    "clarify": "原话不清楚、确认对象不明确，追问。没有在等确认的对象时,只有一个应答词不算授权。",
     "idle_start": "新开一件代卖，可使用图片收件箱。",
     "idle_inbox": "将本条未指定用途的图片留在收件箱。",
     "idle_add": "把本条附带或刚才收到的照片加到当前物品。",
@@ -49,6 +50,8 @@ TOOLS = {
     "investigate_file": "查当前通知的根因，并按 Alex 的明确要求登记排期。",
     "diagnose": "系统机器人只读诊断当前问题。",
     "propose": "系统机器人拟执行方案，先审查再请 Alex 确认。",
+    "site_login": "Alex 说他在某个网站登录好了或重新登录了（如「知识星球登好了」「美卡101 我重新登了」，或回应快过期的登录提醒说「登了」），"
+                  "要系统去 friday 的 ego 浏览器取登录凭证入库；只是问怎么登录、说登录失败了不选它。",
 }
 
 IDLE_COMBINATIONS = {
@@ -59,7 +62,7 @@ IDLE_COMBINATIONS = {
 }
 
 
-def redact(text: str) -> str:
+def _mask_shapes(text: str) -> str:
     # Run the investigation scanner's shapes on full text before truncation.
     # Its case-insensitive rules are compiled for a lowercase byte buffer.
     data = scrub_for_cloud(text).encode()
@@ -67,11 +70,20 @@ def redact(text: str) -> str:
         if lower:
             pattern = re.compile(pattern.pattern, pattern.flags | re.IGNORECASE)
         data = pattern.sub(b"<redacted>", data)
-    text = data.decode()
+    return data.decode()
+
+
+def mask_secrets(text: str) -> str:
+    """Mask credentials only (incl. user:password in URLs), everything else unchanged: plans / fix results are executed as written, ⛔ no redact that would alter floor price and address."""
+    return mask_tokens(_mask_shapes(text or ""))
+
+
+def redact(text: str) -> str:
+    text = _mask_shapes(text)
     try:
         # Hide only the floor-price amount and keep the "底价" (floor price) intent: replacing the whole phrase made "底价10块" reach the model as "[hidden]块",
         # so the model could not tell it was a floor-price edit, chose dialogue, answered "no way to change the floor", and proposed a capability gap.
-        return privacy.hide_deal_pickup(hide_floor(text))
+        return mask_tokens(privacy.hide_deal_pickup(hide_floor(text)))      # cookie / token values pasted into the message do not leave either
     except (OSError, ValueError):
         return "[上下文暂无法安全读取]"
 

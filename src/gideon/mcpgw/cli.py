@@ -15,7 +15,7 @@ from pathlib import Path
 from . import server as S
 from .state import PW_FILE, STATE_DIR, State, check_password, hash_password, write_private
 
-KEY_PROFILES = ("muse",)   # profiles allowed to get long-lived keys (design decision); ⛔ the grok profile controls home devices and only uses OAuth (1-hour access)
+KEY_PROFILES = ("muse",)   # profiles allowed long-lived keys (design decision); ⛔ the owner profile can read home data and control devices: OAuth only (1-hour access)
 
 
 def _open_tty():
@@ -88,76 +88,16 @@ def _executor():
 ALERT_DRAIN_S = 25.0   # max wait before exit for background alerts: > Feishu's 20 s per-request timeout (ecosystem kill_timeout of 30 s must be longer)
 
 
-def _lark_rejected(e) -> bool:
-    """Did Feishu **explicitly reject** it (not sent)? The connector marks api only for Feishu business error codes (≥ `feishu.LARK_CODE_MIN`); non-JSON HTTP errors
-    or a 502 from the reverse proxy aren't marked — Feishu may have accepted it then, so the result is unknown."""
-    return bool(getattr(e, "api", False))
-
-
-CARD_DEDUPE_S = 3000.0   # Feishu's uuid dedup window is 1 hour; keep a 10-minute margin: resending the same uuid later may produce a duplicate
-
-
 def _alert_send(title: str, body: str, rid: str = "", *, state: dict | None = None, mark=None, push=None, now=time.time) -> None:
     """An alert = **one** Lark one-tap shutdown card for the owner, whose content is the plain-language body (previously a push + a card meant two messages per event).
     body was already written by Alerter in the plain three parts, ⛔ never rewritten by a model; called on Alerter's background thread, so slowness doesn't delay requests.
 
-    rid = the fixed id Alerter assigned this alert (same for retries / restart replays); state / mark = this alert's channel ledger (record before acting).
-    - Card: uuid derived from rid (Feishu dedupes). card_at (the earliest moment it may have been sent) is recorded before sending; later attempts only use the card, ⛔ never switching to push
-      (the first attempt may have arrived); after CARD_DEDUPE_S it isn't sent again (Feishu no longer dedupes the uuid; better missing than duplicated).
-    - Fallback push only when the card **could never have been sent**: failure before sending (config / recipient / secret / token exchange = Feishu itself unusable) → straight to Bark
-      (`mcpgw.alert.bark`, no more Feishu); Feishu explicitly rejected this card (`_lark_rejected`, Feishu itself works) → Feishu text DM (`mcpgw.alert`,
-      falling back to Bark only if nothing went out via Feishu). via=push + the chosen category are recorded before pushing, and only that category is used afterwards; request_id = rid + push attempt number;
-      the number advances only on an explicit executor failed (replaying an old number just returns the old failed receipt); unknown results keep the number (same-number replay = dedup).
-    - If the ledger can't be written (AlertJournalError) it stops at that step and raises, without the next action. All failures are raised back to Alerter (which counts and retries later)."""
-    from . import killswitch as KS
-    from ..connectors.feishu import FeishuError
-    state = dict(state or {})
-    mark = mark or (lambda **f: None)
-    cat = KS.ALERT_FALLBACK_CATEGORY
-    if state.get("via") != "push":
-        card_at = float(state.get("card_at") or 0)
-        if card_at and now() - card_at > CARD_DEDUPE_S:
-            print(f"gideon-mcp: alert card may have arrived on first send and the Feishu dedup window has passed; not resending: {title[:60]}", file=sys.stderr)
-            return
-        try:                               # (1) before sending: target + token (the token is cached on fs and not fetched again when sending)
-            prepared = KS.alex_target()
-            prepared[0].token()
-        except Exception as e:
-            if card_at:
-                raise                      # an earlier attempt may have been sent: only the card can be retried
-            prepared = None
-            cat = KS.ALERT_BARK_CATEGORY   # Feishu itself unusable (secret / token / recipient): the fallback must avoid Feishu
-            print(f"gideon-mcp: alert card failed before sending ({type(e).__name__}); switching to Bark", file=sys.stderr)
-        if prepared is not None:
-            if not card_at:
-                mark(card_at=now())
-            try:                           # (2) send
-                mid = KS.send_card(KS.kill_card(f"**{title}**\n{body}"), f"mcpgw-alert:{rid}" if rid else
-                                   KS.card_key("mcpgw-alert", title + body), prepared=prepared)
-                if not mid:                # no message_id in the response = delivery unconfirmed: treat as unknown and retry later with the same uuid (Feishu dedupes)
-                    raise RuntimeError("alert card response has no message_id; delivery unconfirmed")
-                return
-            except FeishuError as e:
-                if card_at or not _lark_rejected(e):
-                    raise                  # unknown result / may have been sent before: don't switch to push
-                mark(card_at=0)            # definitely not sent this time, nor before
-                print(f"gideon-mcp: alert card rejected by Feishu ({type(e).__name__}); switching to push", file=sys.stderr)
-    else:
-        cat = state.get("cat") or cat          # already switched to push: keep the category chosen then (same request_id needs the same params)
-    mark(via="push", cat=cat)
-    n = int(state.get("push_n") or 0)
-    if push is None:
-        from .. import notifyclient
-        push = notifyclient.push
-    text = body + f"\n(一键关闭卡片没发出;要关入口:ssh server 跑 {S.CLI} kill)"
-    # force: skip the "same title + body within 24 h" dedup — the same alert text after cooldown is a new event and must not be swallowed as already pushed;
-    # no-resend is guaranteed by request_id (rid + sequence; the executor replays the same number)
-    st = push(title, text, cat, f"mcpgw-alert-{rid}-{n}" if rid else None, force=True)
-    if st == "succeeded":
-        return
-    if st == "failed":
-        mark(push_n=n + 1)                 # definitely not sent: next time a new number really resends
-    raise RuntimeError(f"neither the alert card nor the push was sent: {st}")
+    The flow is the graph `alertflow.AlertFlow`: check ledger → prepare → card → [rejected / Feishu unusable → push] → finish, each downgrade a named edge;
+    semantics in the alertflow module docstring and docs/design/notify-flow.md. rid = the fixed id Alerter assigned this alert (same for retries / restart replays);
+    state / mark = this alert's channel ledger (record before acting). All failures are raised back to Alerter (which counts and retries later).
+    alertflow (→ langgraph) is imported only here: subcommands like `gideon-mcp kill` ⛔ depend on it (the emergency stop must start even if the graph library is broken)."""
+    from . import alertflow as AF
+    AF.send(title, body, rid, state=state, mark=mark, push=push, now=now)
 
 
 ALERTS_PENDING = "alerts_pending.json"   # alerts not sent before exit (in the state dir, 600); replayed first at next start
@@ -210,6 +150,8 @@ def main(argv=None) -> int:
     pw_file = Path(a.pw_file).expanduser() if a.pw_file else (sd / "gateway.pw" if temp else PW_FILE)
     if a.cmd == "serve":
         gw, cfg = build_gateway(st=st, pw_file=pw_file)
+        if st.migrate_profiles():
+            st.audit(ev="profiles_migrated")
         # Take over the alert journal first (exclusive lock: only obtainable once the old gateway and its exit drain are fully gone), then open the door — no requests before takeover,
         # so no alerts exist only in memory; only one process sends / edits the journal at a time
         print("gideon-mcp: taking over the alert journal (waiting if the old gateway is still exiting)…", flush=True)

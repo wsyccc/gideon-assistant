@@ -60,13 +60,21 @@ def _day(v) -> date | None:
     return K._day(v) if v else None
 
 
-def status_problem(ln: str, v: dict) -> str | None:
-    """Does the [M<n>] line (or the line when only this one is discussed) state its status correctly; OK -> None."""
+#: Relative days ("昨天又有人反馈做成了" = someone reported success yesterday): checked even if an earlier line gave the date, never waved through as dated
+REL_DAY_RE = re.compile(r"昨天|前天|今天|今早|刚刚|刚才|前几天|前些天|这几天|上周|上星期|这周|本周|上个?月|近日|日前"
+                        r"|[一二两三四五六七八九十几半\d]+\s*(?:天|日|周|星期|个?月)(?:以?前|之前)|yesterday|today|last week|\bago\b", re.I)
+
+
+def status_problem(ln: str, v: dict, dated: bool = False) -> str | None:
+    """Does the [M<n>] line (or the line when only this one is discussed) state its status correctly; OK -> None.
+    dated: an earlier line of this reply citing the method already gave the conversation date (a follow-up citing [M3] again
+    must not have to repeat it on every line); a line that writes a date of its own is still checked."""
     from . import gate as G
     st, r = v.get("status"), v.get("ref", "")
     if st == "active":
         d = _day(v.get("status_day"))
-        if d and not any(x[1:] == (d.month, d.day) and x[0] in (None, d.year) for x in G.dates_in(ln)):
+        # an earlier line gave the date: this one may omit it; another date (today / another source's day as the report day) is still checked
+        if d and not (dated and not G.dates_in(ln) and not REL_DAY_RE.search(ln)) and not any(x[1:] == (d.month, d.day) and x[0] in (None, d.year) for x in G.dates_in(ln)):
             return f"〔{r}〕那行要写对话日期「{v.get('status_note', '')}」({d.month}月{d.day}日),⛔ 只说能用不说哪天有人说的"
         if not v.get("ok_day") and _has(WORKS_RE, G._own_slots(ln, v)):
             return f"〔{r}〕还没人反馈做成过(只是有人提到):⛔ 说「有人说有效 / 做成了」"

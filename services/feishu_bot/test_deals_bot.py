@@ -39,6 +39,12 @@ RES["answer"] = G.render(RES)
 PLAIN_FAIL = f"〔O12〕携号转网送 iPhone 16(月供减 $20):截止 11月30日。\n〔O7〕黑五 iPhone 15 半价:11月15日已过期。\n细节:〔O12〕{URL}"
 #: rewrite: valid three-part form, but recommends an expired offer as valid
 BAD_REWRITE = ("结论:Rogers 有 iPhone 优惠。\n发生了什么:〔O7〕黑五 iPhone 15 半价,赶紧办。\n要你做什么:去门店办。")
+#: rewrite: valid answer format (deals answers go through the answer gate too), but recommends the expired one as valid
+BAD_ANSWER_REWRITE = "# Rogers iPhone 优惠\nRogers 有两条 iPhone 优惠。\n## 怎么办\n〔O7〕黑五 iPhone 15 半价,赶紧办。"
+#: passes the deals gate but opens with a list (the answer gate wants a summary paragraph first; code cannot convert it → model rewrite)
+LIST_FIRST = ("- 〔O12〕携号转网送 iPhone 16(月供减 $20):截止 11月30日。\n- 〔O7〕黑五 iPhone 15 半价:11月15日已过期。\n"
+              "- Rogers 这边库里就这两条。\n- 想要我接着盯就说一声。\n- 别的运营商要查也可以说。\n来源:〔O12〕" + URL)
+HEADS3 = ("结论:", "发生了什么:", "要你做什么:")
 
 
 class DealsEx(FakeEx):
@@ -57,14 +63,27 @@ def _run(tmp_path, reg, llm_factory, q=Q):
 
 
 def test_plain_rewrite_must_keep_deals_facts(reg, tmp_path, monkeypatch):
-    # Fails if: bot.say does not hand the deals gate to the plain-language rewrite (check / fallback) -> the rewrite recommends expired O7 and is sent to the user as-is
+    # Red if: bot.say does not hand the deals gate to the answer-gate rewrite (check) -> the rewrite recommends expired O7 as valid and it is sent to Alex as-is;
+    # or deals answers go back to the three-section exit (no templated replies)
+    monkeypatch.delenv("GIDEON_PLAIN", raising=False)
+    monkeypatch.setattr(plainout, "default_rewrite", lambda: (lambda prompt: BAD_ANSWER_REWRITE))
+    llm = FakeLlm(call(G.TOOL, {"query": "Rogers iPhone"}), {"content": LIST_FIRST})
+    tag, fs, ex = _run(tmp_path, reg, lambda: llm)
+    out = fs.replies[-1][1]
+    assert tag == "replied" and out != RES["answer"]
+    assert "赶紧办" not in out and "11月15日已过期" in out and URL in out
+    assert not any(h in out for h in HEADS3)
+
+
+def test_deals_answer_uses_answer_exit_not_three_sections(reg, tmp_path, monkeypatch):
+    # Red if: deals answers still take the three-section exit (answer = not deals in bot.say), wrapping the model's direct answer in the 「结论 / 发生了什么 / 要你做什么」 template
     monkeypatch.delenv("GIDEON_PLAIN", raising=False)
     monkeypatch.setattr(plainout, "default_rewrite", lambda: (lambda prompt: BAD_REWRITE))
     llm = FakeLlm(call(G.TOOL, {"query": "Rogers iPhone"}), {"content": PLAIN_FAIL})
     tag, fs, ex = _run(tmp_path, reg, lambda: llm)
     out = fs.replies[-1][1]
-    assert tag == "replied" and out == RES["answer"]
-    assert "赶紧办" not in out and "11月15日已过期" in out and URL in out
+    assert tag == "replied" and not any(h in out for h in HEADS3) and "细节:" not in out
+    assert out.startswith("# ") and f"来源:〔O12〕{URL}" in out and "11月15日已过期" in out
 
 
 def test_qwen_down_answers_from_kb_not_cloud(reg, tmp_path, monkeypatch):
@@ -110,9 +129,10 @@ def test_unsure_deals_answer_is_not_escalated(reg, tmp_path, monkeypatch):
     # Fails if: a "not sure" deals answer escalates to Codex -> Claude as usual (the cloud would answer stale offers from the web / memory)
     called = []
     monkeypatch.setattr(B, "DEEP_AGENT", lambda *a, **k: called.append(1) or "云端:编的 offer")
-    llm = FakeLlm(call(G.TOOL, {"query": "Rogers iPhone"}), {"content": "我不确定,建议去官网看看"}, {"content": "还是不确定"})
+    llm = FakeLlm(call(G.TOOL, {"query": "Rogers iPhone"}), {"content": "我不确定,建议去官网看看"}, *[{"content": "还是不确定"}] * G.RETRIES)
     tag, fs, _ = _run(tmp_path, reg, lambda: llm)
-    assert called == [] and fs.replies[-1][1] == RES["answer"]
+    # the fallback is ⛔ not the whole offer list but "nothing in the store verified to answer directly" + the single most relevant one (with deadline + source)
+    assert called == [] and fs.replies[-1][1] == G.direct_fallback(G.ctx_of(RES, Q)) != RES["answer"]
 
 
 def test_non_deals_question_still_uses_cloud_when_qwen_down(reg, tmp_path, monkeypatch):
@@ -128,9 +148,9 @@ def test_non_deals_question_still_uses_cloud_when_qwen_down(reg, tmp_path, monke
 def test_bot_hands_question_to_gate_even_if_model_never_searches(reg, tmp_path):
     # Fails if: bot does not pass the original question to the agent (deals_question) -> the model never queries the KB and a from-memory offer is sent to the user
     guess = "Rogers 现在 iPhone 16 携号转网月供减 $40,截止 12月31日。"
-    llm = FakeLlm({"content": guess}, {"content": guess})
+    llm = FakeLlm(*[{"content": guess}] * (G.RETRIES + 1))
     tag, fs, ex = _run(tmp_path, reg, lambda: llm)
-    assert fs.replies[-1][1] == RES["answer"] and "$40" not in fs.replies[-1][1]
+    assert fs.replies[-1][1] == G.direct_fallback(G.ctx_of(RES, Q)) and "$40" not in fs.replies[-1][1]
     assert [c[1] for c in ex.calls if c[0] == G.CAP] == [{"query": Q}]
 
 
@@ -158,14 +178,17 @@ def test_followup_in_deals_thread_when_qwen_down(reg, tmp_path, monkeypatch):
 
 def _qwen_down_followup(reg, tmp_path, monkeypatch, q, answer):
     monkeypatch.setattr(fallback, "cloud_answer", lambda *a, **k: "云端:编的步骤")
-    fs = FakeFs(thread=[{"id": "om_0", "from_bot": True, "text": answer}])
+    fs = FakeFs(thread=[{"id": "om_0", "from_bot": True, "text": answer}, {"id": "om_1", "from_bot": False, "text": q, "sender": _tb.ALEX}])
 
     def down():
         raise LLMUnavailable("qwen down")
     ex = DealsEx(reg)
     tmp_path.mkdir()
     tag = B.handle_event(ev(q), fs=fs, reg=reg, executor=ex, llm_factory=down, state=tmp_path)
-    assert tag == "fallback-deals" and fs.replies[-1][1] == RES["answer"]
+    out = fs.replies[-1][1]
+    assert tag == "fallback-deals"
+    # the fake executor returns RES whatever the arguments: if the code answer equals the previous one in the thread ⛔ do not paste it again, otherwise it is still the code-built answer
+    assert (out != RES["answer"] and G.DIRECT_HEAD in out) if answer == RES["answer"] else out == RES["answer"]
     return [c[1] for c in ex.calls if c[0] == G.CAP]
 
 

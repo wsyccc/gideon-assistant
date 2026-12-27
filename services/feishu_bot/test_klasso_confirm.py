@@ -13,7 +13,7 @@ from feishu_bot import klassoreply as SR
 from gideon import config as C
 
 ROOT = Path(__file__).resolve().parents[2]
-CONV = "conv.01M3SYH8EBDD76BBW2KA4NJNQ4"
+CONV = "conv.01EXAMPLECONVERSATION00003"
 TID = "person.00000000-0000-4000-8000-000000000002"
 BODY = "Hi Ms. Morgan,\n\nThanks for the note.\n\nBest,\nAlex"
 CTX = {"category": "klasso", "title": "Klasso·消息", "body": "Morgan 老师说明天不在",
@@ -71,7 +71,7 @@ def test_not_a_klasso_thread_refuses_and_says_copy_text(reg, fill):
 
 def test_target_only_from_structured_ctx():
     # red if: guesses the conversation from the body / accepts a bad id / carries a malformed teacher_id
-    assert SR.target(None) == {} and SR.target({"body": "conv.01M3SYH8EBDD76BBW2KA4NJNQ4"}) == {}
+    assert SR.target(None) == {} and SR.target({"body": "conv.01EXAMPLECONVERSATION00003"}) == {}
     assert SR.target({"klasso": {"conv_id": "conv.x"}}) == {}
     assert SR.target({"klasso": {"conv_id": CONV, "teacher_id": "person.bad"}}) == {"conv_id": CONV}
 

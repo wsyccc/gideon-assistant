@@ -151,6 +151,27 @@ def test_rollback_failed_unknown_holds_readback_version_not_next_scan(tmp_path):
     assert len([c for c in w.calls if c[0] == "inst"]) == n + 1 and w.v["deno"] == "24.2.0"
 
 
+# bl-1191d01f: plan read the version, apply_one's first probe failed briefly → nothing done (before_effect), upgraded as usual next round.
+# Fails without before_effect on the first mismatch → tried records failed and this installed version is never auto-upgraded again.
+def test_first_probe_glitch_is_before_effect_and_retried(tmp_path):
+    w = World(latest_deno='["24.1.0","24.2.0"]')
+    base, probes = w.run, []
+
+    def run(argv, timeout=60):
+        if argv == ["deno", "-v"]:
+            probes.append(1)
+            if len(probes) == 2:   # 1st = plan, 2nd = apply_one before acting
+                return 1, "resource temporarily unavailable"
+        return base(argv, timeout)
+    p = tmp_path / "g.json"
+    r = G.run_global("server", CFG, run=run, path=p, apply=True)
+    deno = [x for x in r["results"] if x["name"] == "deno"][0]
+    assert deno["status"] == "failed" and deno["before_effect"] and not [c for c in w.calls if c[0] == "inst"]
+    assert json.loads(p.read_text())["tried"] == {}
+    G.run_global("server", CFG, run=run, path=p, apply=True)
+    assert w.v["deno"] == "24.2.0"
+
+
 # Display / fleet wiring: server injected via global_runner, results land in fleet.json with one push; friday reports scan-only.
 def test_fleet_pushes_global(tmp_path):
     cfg = {"fleet": [{"id": "server", "local": True, "autofix": True}], **CFG}
@@ -225,15 +246,14 @@ def test_apply_one_refuses_dev_harness_owned_tool():
     assert r["status"] == "failed" and r.get("before_effect") and w.calls == []
 
 
-# Real config: pm2 / node carry no upgrade / rollback / post / pm2 keys and are recognised as dev-harness-owned; [global] has no pm2 flow params.
-# Fails if pm2's upgrade is uncommented in swscan.toml / owner removed and renamed to escape DEV_HARNESS_OWNED.
-def test_real_config_pm2_node_have_no_upgrade_keys():
+# Real config: pm2 / node are still recognised as dev-harness-owned (handoff only while it is awake); [global] has no pm2_ flow params.
+# The upgrade steps after dormancy are locked by tests/test_swscan_dormant.py (bl-ef07ed2a). Fails if owner is removed and renamed to escape DEV_HARNESS_OWNED.
+def test_real_config_pm2_node_still_dev_harness_owned_when_awake():
     from gideon.dev import swscan as SW
     g = SW.load_config()["global"]
-    tools = {t["name"]: t for t in g["tool"]}
-    for n in ("pm2", "node"):
-        assert G.dev_harness_owned(tools[n]) and tools[n].get("owner") == "dev-harness"
-        assert not {"upgrade", "rollback", "post", "pm2", "selfcheck"} & set(tools[n]), tools[n]
+    for t in g["tool"]:
+        if t["name"] in ("pm2", "node"):
+            assert G.dev_harness_owned(t) and t.get("owner") == "dev-harness"
     assert not [k for k in g if k.startswith("pm2_")]
 
 

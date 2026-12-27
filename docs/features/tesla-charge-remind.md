@@ -17,5 +17,5 @@ tests = ["tests/test_tesla_charge.py", "tests/test_chargepoint.py", "tests/test_
 - Classification: active session (starting ≥ plug-in − 1h) = cp; none after `cp_wait_min` = other (no nudge); unreadable = fallback (fixed 3h).
   Incomplete pricing (`parse_price` ok=False) also uses fixed 3h, ⛔ no guessing. Nudge = 10 min before session start + initialFee.duration.
 - `cp_enabled = 0` → pure fixed-3h behaviour (`_legacy`).
-- Echo: unplug / cpover announced via `ha.echo_announce` before the push; after the free period one slot per 15 min, ≤6 repeats, stops on
+- Echo: unplug / cpover / the fixed-3h warn·overdue are announced via `ha.echo_announce` before the push; after the free period one slot per 15 min, ≤6 repeats, stops on
   unplug / session done; each slot tried once, never made up; Echo offline → push says so, ⛔ no fallback speaker.

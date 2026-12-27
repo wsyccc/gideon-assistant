@@ -1,25 +1,68 @@
-# Moving dispatch to friday — evaluated, not adopted
+# Moving the dispatch host to friday (server kept as a switch-back target)
 
-> **Decision**: friday is only a host for local models (Qwen inference, a dedicated ego browser), **not** a Gideon dev / dispatch host.
-> Dispatch, test runs and pre-push stay on the server. Rationale: friday's memory and compute are reserved for local models and the dev harness; no Gideon clone, launchd jobs or PG test DB on top.
-> The generic pieces built during the evaluation stay (a single `dispatcher = true` switch in code, `dispatch_host` / `server_gate`, a macOS `vm_stat` memory guard); everything deployed on friday was rolled back.
+> **Status**: server (4 cores / 3.8G) is too small for dev work, so it moved to friday (18 cores / 64G).
+> **Split**: server = gateway (Feishu bot / MCP / notification intake / small scheduled jobs); coding, full tests, pre-push and dispatch sessions = friday.
+> server's dev clone, venv and PG test runtime are **kept**, so you can switch back at any time (same command).
 
-## Measurements at evaluation time (same commit, full non-slow unit suite, serial pytest)
+## One switch
 
-| | server (4 cores / 3.8G) | friday (M5 Pro 18 cores / 64G) |
+The dispatch host = the one machine with `dispatcher = true` in `config/machines.toml` (exactly one; any other count -> fall back to server). Everything else follows it:
+
+| Who | How it follows | Code |
 | --- | --- | --- |
-| Full suite wall clock (no PG tests) | 9 min 09 s | 1 min 05 s (~8.4x; 94 PG tests skipped for lack of PG) |
-| Full suite with PG installed | server pre-push 16 min 27 s (contended) | 2 min 44 s (unit) / 2 min 50 s (real pre-push) |
-| pytest peak RSS | 137 MB | 130 MB |
+| `dispatch run/start/queue` | refused on non-dispatch hosts (rc 2, prints the right way) | `dispatch.server_gate` |
+| `dispatch tick` (installed on both: server cron `dispatch-queue`, friday launchd `dispatch-queue-friday`) | on a non-dispatch host rc 0 "skipped" (rc 2 would make service health alert daily) | `cli._dispatch` |
+| `dispatch status/order/pause/resume` | a non-dispatch host runs the same command on the dispatch host over ssh (with `--forwarded`: a receiver that is not the dispatch host refuses, ⛔ no bouncing); `--local` reads this machine only; `drain` is always a local switch (on a non-dispatch host it says it affects only this machine) | `dispatchhost.forward` |
+| Coordinator `queue.* / dispatch.status` (capability runs_on server = gateway) | a non-dispatch host runs `dispatch coord <op>` over ssh (`ops.run_local` there, ⛔ not forwarded again; refuses if it is not the dispatch host); only stdout is parsed; read failure = failed, write failure / unreadable output = unknown (⛔ rerun); connector readback is forwarded too | `coord/ops.py::_forwarded` |
+| Managed accounts | `MANAGED_AUTH_HOSTS` holds server / friday | `dispatch.default_auth_mode` |
+| Cross-host single flight | NAS DB advisory lock (`dblock.py`), both machines connect | unchanged |
 
-With Qwen3.8-27B-8bit and the dev harness running, friday had ~13 GB free, so memory was fine; the speed gap is real, but the trade-off chosen was to keep friday free.
+ssh aliases come from the `ssh` field of machines.toml (server→friday uses `friday`, friday→server uses `server-remote`).
+The test identity is mac (not the dispatch host); the repo-root `conftest.py` pins `forward_alias` to "do not forward"; tests of forwarding itself (`tests/test_dispatchhost.py`) inject their own.
 
-## Rollback checklist (done)
+## friday memory guard
 
-- config: removed `repo-autosync-friday` / `logship-friday`, friday's `dev_clone`, the friday transport in `backlog.toml`, friday in `MANAGED_AUTH_HOSTS`; `dispatcher` remains server-only.
-- friday: removed both launchd plists, the repo clone, `~/.config/gideon/host.toml`, the pyenv python-build plugin / 3.15.1 (installed only for this), brew `postgresql@17` and manual symlinks; `me.gideon.ego-klasso` and its state dir are untouched.
-- swscan for friday: no clone; read-only ssh pulls the software list and checks it on the server.
+Starting a session needs free memory ≥ `dispatchhost.host_mem_need()`: unlisted machines = `dispatch.MIN_FREE_MB` (server 800 MB);
+friday = base 6144 + free dev-harness autodev slots × 3072 (max 2 lanes; `-m autodevdispatch drive <id>` in `ps`, deduplicated by id;
+can't tell -> treat all as free). The numbers live only in `HOST_MEM`.
+Free memory is read as macOS `vm_stat` free + inactive + speculative + purgeable (`dispatch._darwin_available_mb`).
 
-## If the migration is ever revisited
+## Parallel pre-push
 
-The dispatch host = the one machine with `dispatcher = true` in `machines.toml` (exactly one; any other count -> fall back to server). `server_gate` refuses non-dispatch hosts at the CLI entry; the NAS DB cross-host advisory lock (`dblock`) is the second line. To redo: clone + interpreter, `repo-autosync` / `logship` services, `backlog.toml` transport, managed-account host, `dispatch-queue` as launchd, migrate `order.txt` / history.
+`pushgate.parallel_args`: when the caller passes no pytest args, friday uses `-n min(12, cores − 6)` (6 cores left for omlx-server and dev-harness),
+other machines run serially, as does one without pytest-xdist (in `requirements-dev.txt`). friday full non-slow `-n 12` takes about 90 s
+(server serial about 16 min). Each parallel worker has its own tmp state dir (repo-root conftest) and temporary PG cluster (`pg_cluster` is session-scoped).
+
+## Notification exit
+
+friday is not in the runs_on of `notify.owner_push`: `notifyclient.push` ssh-forwards to server's executor; undelivered reminders are deduplicated and summarized on resend (see `dispatch-selfheal-park.md`).
+
+## Move / switch back: `bin/gideon-dev dispatch move-to <new> --from <old>`
+
+> Dispatch state now lives in the NAS DB (`dispatch-state-db.md`): once there, step 4 copies no files and draining is a shared DB switch, so move-to is just drain → wait for the old host to stop → check the switch → release. Below is the full pre-DB flow.
+
+Precondition: `dispatcher` in `machines.toml` already points at the new host, committed, pushed, and **pulled by both**. If the new host already has tick installed (true when switching back to server),
+**first** run `dispatch drain --note 'move-to:派活机迁移中'` on it, then push the switch — otherwise after it pulls the switch and before move-to, its tick dispatches from
+its stale order.txt (the DB lock only prevents two hosts dispatching at once, not an old order). On the **new** host:
+
+1. Drain locally first (marker `move-to:派活机迁移中`; tick does not start until done); read-only check that the old host's `dispatch host` names the new one (not pulled -> stop, nothing changed);
+2. ssh to the old host: read `dispatch status --local` (if it was manually paused, its words go into the migration marker `〔原暂停:…〕` (= "was paused: …"), recoverable after an interrupted run) → `dispatch drain`;
+3. **Read status again** after draining (tick may have started a queue in between) and wait until the old host is idle (`--wait-min`, default 30 min; on timeout stop — the old host stops after its current item; then rerun as is);
+   if local progress `move-to.json` says this run completed and the old host carries the marker = already migrated, refuse to copy again (old state must not overwrite new; not judged by the drain file, pause rewrites it); before import re-check this host is still drained and idle;
+4. old host `dispatch export-state` → unpack here: `order.txt` / `history.jsonl` / `events.jsonl` / `blocked/` / `heal/`
+   (**all** local ones move to `premove-<time>/` as backup, including ones the old host lacks; account home `codex-home`, logs and locks ⛔ not copied);
+5. lift the local drain (stays paused if the old host was manually paused); read back that `server_gate` lets it through.
+
+A failure at any step stops in a safe state (both drained); fix and rerun as is (idempotent). The old host's drain marker stays (no longer the dispatch host, tick skips anyway).
+Worktrees of parked items on the old host are not moved; re-dispatch rebuilds them from origin/main.
+
+## Migration checklist (main session, on friday)
+
+1. friday: `git pull`; `bin/gideon-venv ensure` (installs pytest-xdist); `brew install postgresql@17` (PG tests must really run on a dev_clone machine, `tests/pgtmp.py`);
+   `bin/gideon-dev knowledge sync` (knowledge cache; without it `test_experts` etc. are red); Codex hook trust (`docs/features/codex-hook-trust.md`; fleet probe `codex_hooks=none` = default `~/.codex` does not trust the Gideon project, affects interactive codex only; dispatch writes and reads back trust for its session dirs itself (when choosing an engine, on leg switch, before each first turn; a failed write counts as not passing and the next engine is tried, see `codex_session_hooks`)). For headless sessions without `LC_ALL`, `tests/pgtmp.py` adds `LC_ALL=C` (otherwise the macOS postmaster FATALs).
+2. server: `git pull` (autosync does it within 5 min; after that server's tick skips, once its current item finishes).
+3. friday: `bin/gideon-dev dispatch move-to friday --from server`, expect "✅ 迁移完成" (= migration done) (move-to before installing tick, so friday never dispatches from an empty order).
+4. friday: `bin/gideon-dev deploy apply` (installs launchd `repo-autosync-friday` / `logship-friday` / `dispatch-queue-friday`), `deploy check` shows no drift; server `deploy apply` (only the dispatch-queue title changed).
+5. friday: one real pre-push, note the wall clock; watch the first dispatched item until verified.
+
+To switch back: on server `dispatch drain --note 'move-to:派活机迁移中'`, move `dispatcher = true` back to server, push, pull on both, then `dispatch move-to server --from friday` on server.

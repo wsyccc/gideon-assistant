@@ -3,7 +3,8 @@
 candidates.
 
 ## Deterministic part (code)
-- Personal sessions only (`archive.classify` == personal); only Alex's own messages (user text), never tool output;
+- Only personal sessions under `~/Personal` (or named); personal projects / dispatch sessions additionally recognized by the archive ⛔ are not distilled (their user
+  messages are task briefs written by the dispatcher, not Alex's words); only Alex's own messages (user text), never tool output;
 - watermark: `<state>/sessions/distilled.json` maps session id -> file size at distill time; unchanged size = skip;
 - candidates go to `<state>/sessions/candidates.jsonl`, each tagged with its source `session_id` (+ engine);
 - dedup: dropped when word overlap (`similar`) with an existing knowledge card or candidate >= threshold.
@@ -119,9 +120,11 @@ def distill(home: Path, sdir: Path, *, overrides: dict[str, str] | None = None, 
     cards = K.load() if cards is None else cards
     existing = load_candidates(cand_path)
     rep: dict = {"sessions": 0, "added": [], "duplicates": [], "failed": {}, "skipped_short": 0}
-    for s in sorted(A.discover(home), key=lambda s: s.path.stat().st_mtime, reverse=True):
-        if s.engine != "claude" or A.classify(s.cwd, home, overrides, s.session_id, s.hint) != A.PERSONAL:
-            continue
+    roots = A.Roots()                        # empty: don't accept the extra personal projects the archive recognizes
+    mine = [s for s in A.discover(home, roots)          # filter before stat: a session we shouldn't read being deleted ⛔ must not fail the whole run
+            if s.engine == "claude" and not s.private
+            and A.classify(s.cwd, home, overrides, s.session_id, s.hint, roots) == A.PERSONAL]
+    for s in sorted(mine, key=lambda s: s.path.stat().st_mtime, reverse=True):
         size = s.path.stat().st_size
         if marks.get(s.session_id) == size:
             continue

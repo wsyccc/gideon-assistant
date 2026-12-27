@@ -556,6 +556,28 @@ RC_ENV_GATE = 4            # env registry gate (envreg.py): new env key unregist
 #: their own rc (5/6/7/8); prepush() passes it to git unchanged instead of re-assigning another set here.
 JUNIT_REL = Path(".rules-gate") / "prepush-junit.xml"
 
+#: Full run in parallel per machine: machine -> cores left for others.
+#: friday, 18 cores: 6 left for omlx-server (local models) and dev-harness autodev; mac, 10 cores: 2 for the foreground;
+#: at most PARALLEL_MAX workers; unregistered machines (server, 4 cores) run serially.
+PARALLEL_RESERVE = {"friday": 6, "mac": 2}
+PARALLEL_MAX = 12
+
+
+def parallel_args(host: str | None = None, cpus: int | None = None, have_xdist: bool | None = None) -> list[str]:
+    """Whether to parallelize the full pre-push run -> pytest args (`-n N` or empty). No pytest-xdist / unknown machine / fewer than 2 workers -> serial."""
+    from .. import hostid
+    try:
+        me = host or hostid.host_id()
+    except hostid.HostUnknown:
+        return []
+    if me not in PARALLEL_RESERVE:
+        return []
+    if have_xdist is None:
+        import importlib.util
+        have_xdist = importlib.util.find_spec("xdist") is not None
+    n = min(PARALLEL_MAX, (cpus if cpus is not None else (os.cpu_count() or 1)) - PARALLEL_RESERVE[me])
+    return ["-n", str(n)] if have_xdist and n >= 2 else []
+
 
 def working_tree_dirty(root: Path, git: GitFn = default_git) -> bool:
     """`git status --porcelain` non-empty = dirty. Undecidable (git error) counts as dirty — fail closed;
@@ -648,6 +670,8 @@ def prepush(root: Path, ref_text: str, *, pytest_args: list[str] | None = None, 
     if res.rc:
         return res.rc
     limit = wait_budget(env)
+    if pytest_args is None:
+        pytest_args = parallel_args()          # friday parallelizes by core count, other machines run serially
     _, branch = git(root, "rev-parse", "--abbrev-ref", "HEAD")
     with prepush_lock(wait_s=limit, cwd=str(root), branch=branch.strip(), log=log) as (got, waited, desc):
         if not got:

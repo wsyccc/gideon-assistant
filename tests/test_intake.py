@@ -134,6 +134,9 @@ class FlakyBacklog:
     def __init__(self, real: B.Backlog, exc: type[Exception] = B.BacklogError, fail_at: int = 2):
         self.real, self.calls, self.exc, self.fail_at = real, 0, exc, fail_at
 
+    def items(self):
+        return self.real.items()
+
     def add(self, *a, **kw):
         self.calls += 1
         if self.calls == self.fail_at:
@@ -147,6 +150,9 @@ class FlakyTransitionBacklog:
 
     def __init__(self, real: B.Backlog):
         self.real, self.calls = real, 0
+
+    def items(self):
+        return self.real.items()
 
     def add(self, *a, **kw):
         return self.real.add(*a, **kw)
@@ -211,6 +217,9 @@ def test_intake_reports_write_failure_on_the_first_add_too(tmp_path):
 def test_intake_ops_only_write_failure_does_not_falsely_claim_code_was_built(tmp_path):
     # Fails if: with needs_code=False there is no code item, yet the error message claims one was created
     class AlwaysFailBacklog:
+        def items(self):
+            return []
+
         def add(self, *a, **kw):
             raise B.BacklogError("backlog unreachable (simulated)")
     db = FakeDb([HA_ROW])

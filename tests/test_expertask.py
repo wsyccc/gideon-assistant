@@ -41,7 +41,8 @@ def test_backlog_add_normalizes_expert_alias(tmp_path):
         backlog = object()
     from gideon.coord import ops
     orig = ops.add
-    ops.add = lambda bl, **k: seen.update(k) or type("I", (), {"id": "bl-x", "title": k["title"], "auto": False})()
+    from gideon.coord import filing
+    ops.add = lambda bl, **k: seen.update(k) or filing.Filed(type("I", (), {"id": "bl-x", "title": k["title"], "auto": False})(), True)
     try:
         coord.backlog_add({"title": "t", "expert": "ha"}, Ctx())
         assert seen["expert"] == "gideon-ha"

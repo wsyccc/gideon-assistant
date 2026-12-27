@@ -352,6 +352,7 @@ class Page:
     def __init__(self, port: int, tab: dict, timeout: float = 30.0):
         self.port, self.timeout, self._id, self.tab_id = port, timeout, 0, tab["id"]
         self.events: list[dict] = []        # CDP events collected while call() reads frames (for Network.* capture)
+        self.req_at: dict[str, float] = {}  # requestId → when the page sent it (wallTime of requestWillBeSent; not subject to the events cap)
         self.ws = WS("127.0.0.1", port, "/devtools/page/" + tab["id"], timeout)
 
     def call(self, method: str, **params):
@@ -361,13 +362,23 @@ class Page:
         deadline = time.monotonic() + self.timeout
         while time.monotonic() < deadline:
             msg = json.loads(self.ws.recv())
-            if "method" in msg and len(self.events) < 5000:
-                self.events.append(msg)
+            self._keep(msg)
             if msg.get("id") == mid:
                 if "error" in msg:
                     raise CDPError(f"{method}: {msg['error']}")
                 return msg.get("result", {})
         raise CDPError(f"{method} timed out")
+
+    def _keep(self, msg: dict) -> None:
+        """Keep the event; note separately when each request was sent (after opening a thread, "new responses sent after the click" are told by send time)."""
+        if "method" not in msg:
+            return
+        if msg["method"] == "Network.requestWillBeSent":
+            p = msg.get("params") or {}
+            if isinstance(p.get("wallTime"), (int, float)) and p.get("requestId"):
+                self.req_at.setdefault(p["requestId"], float(p["wallTime"]))   # a redirect reuses the requestId: only the first send counts
+        if len(self.events) < 5000:
+            self.events.append(msg)
 
     def evaluate(self, expr: str):
         r = self.call("Runtime.evaluate", expression=expr, returnByValue=True, awaitPromise=True)
@@ -423,13 +434,13 @@ class Page:
                     msg = json.loads(self.ws.recv())
                 except (socket.timeout, TimeoutError):
                     break
-                if "method" in msg and len(self.events) < 5000:
-                    self.events.append(msg)
+                self._keep(msg)
         finally:
             self.ws.sock.settimeout(old)
 
     def net_bodies(self, url_re, *, limit: int = 40) -> list[dict]:
-        """Return [{"url","body"}]: bodies of collected responses whose URL matches url_re (Network.getResponseBody, read-only). Already-fetched ones are skipped."""
+        """Return [{"url","body"[,"sent"]}]: bodies of collected responses whose URL matches url_re (Network.getResponseBody, read-only). Already-fetched ones are skipped.
+        sent = when the page sent the request (epoch seconds, same clock as the page's Date.now(); absent if requestWillBeSent was not captured)."""
         import re as _re
         pat = _re.compile(url_re)
         out = []
@@ -455,7 +466,8 @@ class Page:
             body = b.get("body", "")
             if b.get("base64Encoded"):
                 body = base64.b64decode(body).decode("utf-8", "replace")
-            out.append({"url": r.get("url", ""), "body": body})
+            sent = getattr(self, "req_at", {}).get(rid)
+            out.append({"url": r.get("url", ""), "body": body, **({"sent": sent} if sent is not None else {})})
             if len(out) >= limit:
                 break
         return out

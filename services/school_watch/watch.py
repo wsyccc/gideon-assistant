@@ -24,6 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))                     # services.school_watch.school_flow (the repo root is not on the path when this script runs directly)
 sys.path.insert(0, str(ROOT / "src"))
 
 REMINDER_MONTHS = {6, 7, 8}
@@ -101,48 +102,13 @@ def family_days(execute, push, events_list: list[dict], today: date, campus, *, 
     """School family days for Mia's campus in the school calendar -> all-day calendar events (school_family_day;
     request_id shared with Klasso / Gmail / EXS so it is written once). Only a fresh write gets a push line; writes by
     other sources (replays) are not announced.
-    "Fresh" = the request_id was absent from the receipt store before writing; it is persisted to path's pending
-    before writing (so a crash after writing still pushes). A failed push stays pending and retries next run with a
-    new request_id. A failed write is not pushed, is removed from pending, exits 1 and retries next run. -> exit code."""
-    from gideon import school_family_day as FD
-    from gideon.connectors import school as S
-    st = load_state(path)
-    pending: dict = {d: s for d, s in (st.get("pending") or {}).items() if d >= today.isoformat()}
-    n_try = int(st.get("note_try") or 0)
-
-    def save():
-        save_state(path, {"pending": pending, "note_try": n_try})
-    days = FD.days_from_events(events_list, today, lambda e: S.applies_to_campus(e, campus))
-    fresh = [d for d in days if real and get is not None and get(FD.request_id(d)) is None and d.isoformat() not in pending]
-    for d in fresh:                                            # record "to push" before writing: crash after write = still pending next run
-        pending[d.isoformat()] = "writing"
-    save()
-    failed = 0
-    for r in (FD.write(days, execute, get=get, real=real) if days else []):
-        k = f"{r.day:%Y-%m-%d}"
-        if r.status == "failed":
-            failed += 1
-            print(f"family day not written: {r.line()}")
-            pending.pop(k, None)
-        elif k in pending:
-            pending[k] = r.status                              # succeeded / replayed (crashed after last write) / unknown / exists
-    save()
-    if not pending or any(s == "writing" for s in pending.values()):
-        return 1 if failed else 0
-    res = [FD.Result(date.fromisoformat(d), s if s != "replayed" else "succeeded") for d, s in sorted(pending.items())]
-    added, unsure = FD.lines(res)
-    body = "\n".join(x for x in (added, unsure) if x)
-    stp = push("EXS 校历:学校家庭日", body, "school-familyday-note-" + "-".join(d.replace("-", "") for d in sorted(pending))
-               + (f"-t{n_try}" if n_try else ""))
-    print(f"family day: {body} (push {stp})")
-    if stp in ("succeeded", "unknown"):
-        pending.clear()
-        n_try = 0
-        save()
-        return 1 if failed else 0
-    n_try += 1
-    save()
-    return 1
+    "Fresh" = before writing, the receipt store did not have the request_id **this round will use** (a -r2 after a first
+    failure and a -rN re-check of an expired "exists" count too); it is persisted to path's pending before writing (so a
+    crash after writing still pushes); a re-check that is still "exists" says nothing. A failed push stays pending and
+    retries next run with a new request_id. A failed write is not pushed, is removed from pending, exits 1 and retries
+    with a new id next run. -> exit code."""
+    from services.school_watch import family_flow as F        # graph `school-familyday`; imported on demand (langgraph import takes seconds)
+    return F.run(F.Deps(execute=execute, push=push, path=path, get=get, real=real), list(events_list), today, campus)
 
 
 def activity_days(execute, events_list: list[dict], today: date, campus, *, path: Path, get=None, real: bool = True,
@@ -236,6 +202,14 @@ def _settle(pending: list, get) -> list[dict]:
     return out
 
 
+def _pause_notes(clear: list | None = None) -> list[dict]:
+    from gideon.connectors import school_day as SD
+    if clear is not None:
+        SD.clear_notes(clear)
+        return []
+    return SD.take_notes()
+
+
 def school_days(execute, push, today: date, *, path: Path, real: bool = True, get=None, nonce=None) -> int:
     """School-day time-block reconciliation (connectors/school_day.py).
     1. dry-run computes the plan (fresh request_id each time, no write); 2. per-day changes -> persist to path's
@@ -247,10 +221,18 @@ def school_days(execute, push, today: date, *, path: Path, real: bool = True, ge
     import uuid
     st = load_state(path)
     n_try = int(st.get("note_try") or 0)
-    pending: list[dict] = list(st.get("pending") or []) if not real else _settle(st.get("pending") or [], get)
+    # changes noted by the pause capability (calendar.school_day_pause) before writing: merged into pending, verified by their receipts and pushed with this round
+    taken = _pause_notes() if real else []
+    raw = list(st.get("pending") or [])
+    raw += [{"line": n["line"], "rid": n["rid"], "sure": False} for n in taken
+            if not any(isinstance(p, dict) and p.get("line") == n["line"] and p.get("rid") == n["rid"] for p in raw)]
+    pending: list[dict] = raw if not real else _settle(raw, get)
 
     def save():
         save_state(path, {"pending": pending, "note_try": n_try})
+    if taken:
+        save()                                                     # merge into our own state before deleting theirs (delete without remembering = never pushed)
+        _pause_notes(clear=taken)
     plan_rid = f"schoolday-plan-{today:%Y%m%d}-{nonce or uuid.uuid4().hex[:10]}"
     # observe: only the daily reconciliation counts toward "exception revert needs two consecutive days" (manual runs don't); dev sessions don't record
     po = execute("calendar.school_day_sync", {"dry_run": True, "observe": real}, plan_rid)
@@ -289,6 +271,12 @@ def school_days(execute, push, today: date, *, path: Path, real: bool = True, ge
             elif out.status == "failed":
                 pending = [p for p in pending if p["rid"] != rid]  # failed before any side effect: calendar unchanged, say nothing
                 rc = 1
+            elif getattr(out, "pending", False) and getattr(getattr(out, "receipt", None), "phase", None) in ("rhandover", "retry"):
+                # failed before writing (calendar read timeout etc.), auto retry queued at 1/5/10/15/20 min: calendar unchanged, do not push "may have changed";
+                # pending stays, next round _settle verifies by receipt (succeeded -> confirmed, failed -> silent)
+                print("school-day blocks write: failed before writing, auto retry queued; notice waits for the next round's receipt check")
+                save()
+                return rc
             else:
                 rc = 1                                             # unknown: may have changed; push but mark unconfirmed
             save()
@@ -310,120 +298,18 @@ def school_days(execute, push, today: date, *, path: Path, real: bool = True, ge
 
 
 def run(execute, push, *, state_path: Path, today: date, agent_judge=None, family=None, school_day=None,
-        activity=None) -> int:
-    """execute(cap_id, params, request_id) -> Outcome-like; push(title, body, request_id) -> status.
+        activity=None, get) -> int:
+    """One round = graph `school-watch` (school_flow.py).
+    execute(cap_id, params, request_id) -> Outcome-like; push(title, body, request_id) -> status.
+    get(request_id) -> executor receipt or None: read back before sending a push (failed -> -t<n>, sent ones not resent).
     `agent_judge` defaults to `calendar_fallback.judge` (injectable for tests).
     family(events_list, today, campus) -> exit code: write school family days to the calendar (None = skip).
     school_day(today) -> exit code: school-day time-block reconciliation (None = skip).
     activity(events_list, today, campus) -> exit code: write school activity days as all-day events (None = skip).
     Returns the exit code."""
-    from gideon.connectors import calendar_fallback as CF   # deferred import inside the function: same convention as
-    from gideon.connectors import school as S                # calendar_tz_audit/audit.py, avoiding module-level imports after
-                                                               # sys.path.insert hitting E402 (no noqa exceptions)
-    judge = agent_judge or CF.judge
-    out = execute("school.calendar_snapshot", {}, "school-watch-fetch-" + today.isoformat())
-    if out.status != "succeeded":
-        print(f"school calendar fetch failed: {out.status} {out.message}")
-        return 1
-    events_list = out.receipt.result["events"]
-    new_digest = S.events_digest(events_list)
-    campus = S.campus_for_grade(S.grade_for_date(today))
-
-    state = load_state(state_path)
-    fam_rc = 0
-    if family is not None:
-        from gideon import school_family_day as FD
-        try:
-            fam_rc = family(events_list, today, campus)
-        except FD.ERRORS as e:                                 # family-day calendar errors don't block the calendar diff
-            print(f"family-day calendar write failed: {type(e).__name__}: {e}")
-            fam_rc = 1
-    act_rc = 0
-    if activity is not None:
-        from gideon import school_family_day as FD
-        try:
-            act_rc = activity(events_list, today, campus)
-        except FD.ERRORS as e:                                 # activity-day calendar errors don't block the calendar diff
-            print(f"activity-day calendar write failed: {type(e).__name__}: {e}")
-            act_rc = 1
-    sd_rc = 0
-    if school_day is not None:                                 # family days first (their all-day events feed the school-day family-day hours)
-        try:
-            sd_rc = school_day(today)
-        except (OSError, ValueError, LookupError, RuntimeError, TypeError) as e:   # never blocks the calendar diff
-            print(f"school-day blocks error: {type(e).__name__}: {e}")
-            sd_rc = 1
-    old_digest = state.get("digest")
-    last_campus = state.get("last_campus")
-    rc = 0
-
-    if old_digest is None:
-        print(f"first run: baseline snapshot of {len(new_digest)} events, nothing pushed")
-        digest_to_save, campus_to_save = new_digest, campus
-    else:
-        diff = S.diff_digests(old_digest, new_digest)
-        # The 400-day window slides daily: past events dropping out is normal, not an EXS cancellation.
-        diff["removed"] = [e for e in diff["removed"] if not S.is_past(e, today)]
-        worthy = S.notify_worthy(diff, campus)
-        if last_campus is not None and last_campus != campus:
-            # Campus changed (moving up a grade across campuses): the diff only sees what changed in this run;
-            # events already in the snapshot that become relevant only via the new campus would be missed, so rescan all.
-            seen_uids = {e["uid"] for e in worthy["added"]} | {o["uid"] for o, _ in worthy["changed"]}
-            catch_up = [e for e in new_digest.values() if e.get("uid") not in seen_uids
-                        and S.applies_to_campus(e, campus) and S.is_closure_event(e)]
-            worthy = {**worthy, "added": worthy["added"] + catch_up}
-        # Unrecognized entries: added / moved / removed items that look like closures but match no known keyword
-        # and are relevant to Mia's campus go to an agent for judgment instead of being silently dropped. Items
-        # already in worthy (known closures) are skipped. Removed items are checked too: an unrecognized wording
-        # withdrawn by EXS would otherwise never reach worthy["removed"] nor the candidates, losing the cancellation
-        # (same scenario notify_worthy handles for known closures).
-        def _maybe(e):
-            return S.applies_to_campus(e, campus) and S.possibly_closure_event(e)
-
-        worthy_uids = ({e["uid"] for e in worthy["added"]} | {n["uid"] for _, n in worthy["changed"]}
-                      | {e["uid"] for e in worthy["removed"]})
-        maybe_closure = [e for e in diff["added"] + diff["removed"] if e.get("uid") not in worthy_uids and _maybe(e)]
-        # Check both sides of changed: if a closure-like wording is edited into a normal event, the old version o
-        # must still trigger the fallback or the withdrawal is never reported (mirrors notify_worthy's
-        # relevant(o) or relevant(n)).
-        maybe_closure += [n for o, n in diff["changed"] if n.get("uid") not in worthy_uids and (_maybe(o) or _maybe(n))]
-        fallback = None
-        if maybe_closure:
-            fallback = judge(
-                name="school-calendar-watch", today=today,
-                # situation feeds a Chinese LLM prompt and the owner's Bark fallback (Chinese by design)
-                situation=f"{len(maybe_closure)} 条校历改动看着像停课类但没匹配到已知关键词(可能是新说法)",
-                evidence=json.dumps(maybe_closure, ensure_ascii=False))
-        if S.notify_worthy_empty(worthy) and fallback is None:
-            print("school calendar: no new changes relevant to Mia")
-            digest_to_save, campus_to_save = new_digest, campus
-        else:
-            title, body = message(worthy, fallback)
-            st = push(title, body, request_id_for(worthy, fallback, maybe_closure))
-            print(f"push: {st} -- {title}")
-            if st in ("succeeded", "unknown"):
-                digest_to_save, campus_to_save = new_digest, campus
-            else:
-                # push not confirmed: don't fold this diff into the baseline; keep the old digest / campus so the
-                # same diff is recomputed and retried next run (otherwise a failed push is lost forever).
-                digest_to_save, campus_to_save = old_digest, last_campus
-                rc = 1
-
-    last_reminder_year = state.get("last_reminder_year")
-    if today.month in REMINDER_MONTHS and last_reminder_year != today.year:
-        upcoming = S.school_year_start(today) + 1
-        published = S.calendar_published_for_school_year(events_list, upcoming)
-        title, body = year_reminder_message(upcoming, published)
-        st = push(title, body, f"school-year-reminder-{upcoming}")
-        print(f"new school year reminder: {st}")
-        if st in ("succeeded", "unknown"):
-            last_reminder_year = today.year
-        elif rc == 0:
-            rc = 1
-
-    save_state(state_path, {"digest": digest_to_save, "last_campus": campus_to_save,
-                             "last_reminder_year": last_reminder_year})
-    return rc or fam_rc or sd_rc or act_rc
+    from services.school_watch import school_flow as F        # imported on demand (langgraph import takes seconds)
+    return F.run(F.Deps(execute=execute, push=push, state_path=state_path, judge=agent_judge, family=family,
+                        activity=activity, school_day=school_day, get=get), today)
 
 
 def main() -> int:
@@ -442,7 +328,7 @@ def main() -> int:
     today = datetime.now(timezone.utc).astimezone().date()
     push = functools.partial(executor_push, category="school")
     real = not os.environ.get(DISPATCH_SESSION_ENV)                       # dev / dispatch sessions don't write the calendar (same as gmail-watch)
-    return run(execute, push, state_path=default_state_path(), today=today,
+    return run(execute, push, state_path=default_state_path(), today=today, get=store.get,
                family=lambda evs, td, campus: family_days(execute, push, evs, td, campus, path=family_state_path(), get=store.get, real=real),
                activity=lambda evs, td, campus: activity_days(execute, evs, td, campus, path=A.state_path(), get=store.get, real=real),
                school_day=lambda td: school_days(execute, push, td, path=school_day_state_path(), real=real, get=store.get))

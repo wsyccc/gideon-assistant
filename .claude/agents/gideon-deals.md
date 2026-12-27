@@ -45,4 +45,4 @@ Call via the executor `bin/gideon run <capability> k=v ...` (write capabilities 
 - Secrets (tokens, passwords) are never printed, written to files, or put in the conversation.
 
 ## Dev discipline (same as gideon-dev)
-- Read `docs/dev/dev-discipline.md` before writing code; only change code whose feature-card expert is you; split shared / others' work out via `backlog add --expert <owner>`.
+- First read `docs/dev/dev-discipline.md`, `docs/design/langgraph-start.md` (graph or not); change only code whose card expert is you, else `backlog add --expert <owner>`.

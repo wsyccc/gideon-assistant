@@ -47,7 +47,7 @@ follow-ups in a thread like "amazon.com 呢" (what about amazon.com). See `deals
 
 ## Feishu bot wiring (feishu-bot card)
 
-`bot._handle` passes `deals_question` to `agent.handle`; `say(deals=…)` uses the deals gate as the `check` of the
+`turnprompt`'s `Turn.ask` passes `deals_question` to `agent.handle`; `say(deals=…)` uses the deals gate as the `check` of the
 plain-language rewrite and the code answer as `fallback`. When Qwen is unavailable, `deals_down` answers by querying the
 knowledge base in code (follow-ups read 〔O<number>〕 from the thread); never the tool-less `cloud_answer`.
 Both code-query paths pass thread context to `params_for(question, thread)`: "第二个的链接" / "那个怎么申请" (the
@@ -64,8 +64,8 @@ drop-off) does not count), so school times, teacher-message dates, school links 
 ## Agent wiring (gateway card)
 
 Deals questions: `handle(deals_question=original question)` -> the reply goes through `deals.gate` (no store query /
-number not in store / deadline, link or amount mismatch / expired offer not called expired); rejected once, then the
-code answer; `Reply.deals` hands the same checks to the plain-language rewrite; no verify-then-answer escalation. See
+number not in store / deadline, link or amount mismatch / expired offer not called expired); rejected `RETRIES` times, then another tier; still failing ->
+`direct_fallback` (⛔ a whole card of code answer); `Reply.deals` hands the same checks to the Q&A gate rewrite; no verify-then-answer escalation. See
 `deals-kb.md`.
 The deals gate is final only when **the question itself is a deals question** (`Ctx.asked`) or the code answer was
 substituted. Non-deals question where the model called deals.search -> after the deals gate passes, continue with
@@ -82,3 +82,17 @@ the table if no query succeeded). If the original question is an offer question,
 let it bypass offer checks. Jargon results (qtype = jargon) neither count as an offer-store query nor serve as an offer
 fallback; unknown words in the question are checked against the question (never trusting only words the tool looked
 up).
+
+Follow-ups (`deals-followup.md`): the fallback gives the item the previous message in the thread explained, ⛔ never the
+first item that didn't match the keywords; the method-talk date is written once per answer; the rewritten draft after a
+rejection drops the "改动:" (changes) line (apologies carrying a new link or content stay).
+
+Card-opening tasks asking about their own already opened card: rejections are checked against the original question,
+only that card may be cited, and the answer must say where to see progress; "有效" (valid) in lists counts only active
+ones. See `deals-owncard.md`.
+
+Live-search results go back to the original thread: with view `in_thread` / `other_topic` the answer says "posted in
+this thread / in the thread you asked in"; saying DM or naming the wrong place is rejected (`DM_SAY_RE` / `WHERE_BAN`),
+see `reply-to-thread.md`.
+
+Continued: `deals-kb-gate-echo.md`

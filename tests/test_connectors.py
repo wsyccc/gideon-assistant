@@ -440,7 +440,8 @@ def test_owner_push_dedup_skips_real_send_within_24h(tmp_path):
     seen = []
     out = notify.owner_push({"title": "t", "body": "b", "level": "active"},
                             Ctx(fake_run({"ok": True, "code": 200}, seen), store=store))
-    assert out == {"ok": True, "deduped": True, "dedup_of": "old1",
+    assert out == {"ok": True, "deduped": True, "dedup_of": "old1", "dedup_status": "succeeded", "message_ids": [],
+                   "dedup_via": "",
                    "note": "same title+body already pushed within 24h, not re-pushed (to re-push: force=true, recorded)"}
     assert not seen   # no remote call was really made
 

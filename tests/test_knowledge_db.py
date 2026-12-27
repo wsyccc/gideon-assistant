@@ -581,19 +581,20 @@ def db_root(tmp_path, mdb, monkeypatch) -> Path:
     (root / "config").mkdir(parents=True)
     shutil.copy(REPO / BD.CONFIG, root / BD.CONFIG)
     monkeypatch.setenv(BD.STORE_ENV, "")
-    monkeypatch.setattr(BD, "pg_for", lambda conf, host, admin=False, runner=None: c.pg("gideon_rw", name))
+    monkeypatch.setattr(BD, "pg_for", lambda conf, host, admin=False, runner=None, **kw: c.pg("gideon_rw", name))
     return root
 
 
 def test_cli_recall_and_list_print_stale_cache_warning_when_db_unreachable(mdb, tmp_path, monkeypatch, capsys):
     # Fails if recall/list use a throwaway Store (module-level K.recall()/K.load()), so the "reading the cache"
     # warning never reaches stderr when the DB is unreachable and stale results look current.
+    # --no-embed: recall by default connects to friday's embeddings (blocked by the outbound seal).
     from gideon.dev import cli as DCLI
     root = db_root(tmp_path, mdb, monkeypatch)
     monkeypatch.setattr(C, "REPO_ROOT", root)
     K.Store(root).add(expert="gideon-ha", slug="cli-stale-cache-card", kind="fact", title="t", summary="s")
-    monkeypatch.setattr(BD, "pg_for", lambda conf, host, admin=False, runner=None: BD.Pg(["/nonexistent/no-such-pg-client"]))
-    assert DCLI.main(["knowledge", "recall", "t", "--expert", "gideon-ha"]) == 0
+    monkeypatch.setattr(BD, "pg_for", lambda conf, host, admin=False, runner=None, **kw: BD.Pg(["/nonexistent/no-such-pg-client"]))
+    assert DCLI.main(["knowledge", "recall", "t", "--expert", "gideon-ha", "--no-embed"]) == 0
     err = capsys.readouterr().err
     assert "unreachable" in err and "cache" in err
     assert DCLI.main(["knowledge", "list", "--expert", "gideon-ha"]) == 0

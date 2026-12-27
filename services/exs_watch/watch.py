@@ -3,10 +3,11 @@
 read-only POST /graphql pulls announcements -> new ones (deduped by id) have body + PDF text + images summarized by a
 model (Qwen first, falling back to Codex -> Claude when busy) -> pushed to the "EXS" family Feishu group (no DMs).
 Calendar entries are only suggested.
+One round = one LangGraph graph (`exs_flow.ExsFlow`): pushes go through the family message entry graph, so an announcement Klasso already pushed in full is pushed only once.
 
 Reuses services/klasso_watch (cdp / state I/O / retry / image-caption checks). Never reads cookies, never clicks
 submit / sign-up / pay, sends queries only.
-Design: docs/design/exs-watch.md.
+Design: docs/design/exs-watch.md, docs/design/exs-watch-flow.md.
 """
 from __future__ import annotations
 
@@ -17,7 +18,6 @@ import logging
 import os
 import re
 import sys
-import tempfile
 import time
 import urllib.request
 from datetime import date
@@ -34,6 +34,7 @@ SW = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(SW)
 sys.path.insert(0, str(ROOT))
 from services.exs_portal import session as P     # single login entry point
+from gideon import actionlinks as AL              # links to click: extracted by code, redirects resolved, personal links kept out of the group
 
 TZ = ZoneInfo("America/Vancouver")
 FRIDAY_SSH = "friday"
@@ -184,10 +185,11 @@ def fetch_real(*, log=print) -> list[dict]:
 # ---------------------------------------------------------------- body / attachments
 
 class _Text(HTMLParser):
-    def __init__(self):
+    def __init__(self, links: bool = True):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self.imgs: list[str] = []
+        self.links = links
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -195,8 +197,8 @@ class _Text(HTMLParser):
             self.imgs.append(a["src"])
         elif tag in ("br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4"):
             self.parts.append("\n")
-        elif tag == "a" and (a.get("href") or "").startswith("http"):
-            self.parts.append(f" ({a['href']}) ")
+        elif self.links and tag == "a" and (a.get("href") or "").startswith("http"):
+            self.parts.append(f" ({AL.unwrap(a['href'])}) ")      # tracking redirect resolved to the real address
 
     def handle_data(self, data):
         self.parts.append(data)
@@ -207,6 +209,13 @@ def html_to_text(html: str) -> tuple[str, list[str]]:
     p.feed(html or "")
     text = re.sub(r"[ \t\xa0]+", " ", "".join(p.parts))
     return re.sub(r"\n\s*\n+", "\n", text).strip(), list(dict.fromkeys(p.imgs))
+
+
+def plain_body(html: str) -> str:
+    """Announcement body as plain text (no inline link URLs): for same-text matching across sources (the copy posted in Klasso has no href)."""
+    p = _Text(links=False)
+    p.feed(html or "")
+    return re.sub(r"\s+", " ", "".join(p.parts)).strip()
 
 
 def host_ok(url: str) -> bool:
@@ -305,12 +314,13 @@ def build_prompt(item: dict, att: dict, today: date, n_images: int) -> str:
                'useful:logo / 软件图标 / 装饰边框 / 广告 / 贴纸 / 纯背景=false,通知单 / 日程 / 清单 / 活动照片=true;\n' if n_images else "")
     return (f"{SYSTEM}\n今天是 {today.isoformat()}(本地)。孩子 Mia 在 EXS。{img_line}\n"
             f"公告:{item['subject']}\n发布者:{item['author']}  发布时间:{item['published']}  标签:{', '.join(t for t in item['tags'] if t)}\n"
-            f"正文:\n{att['text'][:BODY_CHARS]}\n{pdfs}\n\n"
+            f"正文:\n{AL.mask_private(att['text'][:BODY_CHARS])}\n{pdfs}\n\n"
             "只输出一个 JSON 对象,键:\n"
             '  "title": 推送标题,≤20 字中文;\n'
             '  "summary": 中文总结,≤350 字:活动、时间地点、截止日期、费用、需要家长做的事(附件里的也要写);\n'
             '  "todo": 数组,家长 / 孩子要做的事(每条一句中文,没有就 []);\n'
             '  "deadline": 截止日期 YYYY-MM-DD,没有写 "";\n'
+            '  "links": 数组,家长要点的报名 / 表单 / 付款 / 详情链接地址(只抄原文里有的,没有 []);\n'
             '  "calendar": 涉及具体日期 / 时间 / 地点、值得记进家庭出行日历时,写一句建议(含日期时间地点,拿不准的也写并注明不确定),不值得写 "";\n'
             f"{img_key}"
             "不要编造原文里没有的信息。")
@@ -339,6 +349,11 @@ def render(item: dict, summary: dict, att: dict, family: tuple[str, str] = ("", 
         parts.append("待办:\n" + "\n".join(f"· {t}" for t in todo))
     if summary.get("deadline"):
         parts.append(f"截止:{summary['deadline']}")
+    rows = summary.get("_link_rows")                      # checked by AL.attach; no link section for summaries that did not go through attach
+    if rows:
+        parts.append("链接:\n" + AL.rows_text(rows))
+    if summary.get("_held"):
+        parts.append(f"(另有 {summary['_held']} 个带个人凭据的链接没发群,去门户看)")
     added, bad = family
     parts += [x for x in (added, bad) if x]
     sugg = str(summary.get("calendar") or "").strip()
@@ -379,94 +394,44 @@ def raw_text(it: dict, att: dict) -> str:
 
 
 def run(*, fetch, summarize, push, alert_push, state_path: Path, today: date, sleep=time.sleep, gather=gather_attachments,
-        family_cal=None, cal_lookup=None) -> int:
-    """fetch()->[announcement]; summarize(item,att,today)->dict|None; push(title,body,rid,images,skip)->{actor:status};
-    alert_push(title,body,rid)->status (alerts go to Alex only); cal_lookup(day)->that day's family calendar | None
-    (checked before suggesting a calendar entry; an event already there is not suggested again; None = skip check).
-    Returns the exit code."""
-    state = load_state(state_path)
-    seen = list(state.get("seen", []))
-    sent: dict = dict(state.get("sent", {}))              # {announcement id: [delivered actors]} -- only retry undelivered ones
-    first = "seen" not in state
-    fails = int(state.get("fails", 0))
-    alerted = dict(state.get("alerted", {}))
-    day = today.isoformat()
+        family_cal=None, cal_lookup=None, ledger=None, now=None) -> int:
+    """Run one round = one LangGraph graph (`exs_flow.ExsFlow`, manual docs/design/exs-watch-flow.md).
+    fetch()->[announcement]; summarize(item,att,today)->dict|None; push(title,body,rid,images,skip)->{actor:status};
+    alert_push(title,body,rid)->status (alerts go to Alex only); cal_lookup(day)->that day's family calendar | None (checked before suggesting a calendar entry,
+    an event already there is not suggested again; None = skip check); ledger()->shared processing record context (entry graph + cross-source same text,
+    None = an in-process one); now()->epoch seconds (time window for same-text matching). Returns the exit code."""
+    if str(ROOT) not in sys.path:                          # graph modules are imported by package path (the commit gate recognizes "graph handed elsewhere")
+        sys.path.insert(0, str(ROOT))
+    from services.exs_watch import exs_flow as RF
+    return RF.run_round(_Here(), fetch=fetch, summarize=summarize, push=push, alert_push=alert_push, state_path=state_path,
+                        today=today, sleep=sleep, gather=gather, family_cal=family_cal, cal_lookup=cal_lookup, ledger=ledger, now=now)
 
-    def alert(kind: str, title: str, body: str) -> None:
-        if alerted.get(kind) == day:
-            return
-        st = alert_push(title, body, f"exs-alert-{kind}-{day}")
-        print(f"alert push: {st} -- {title}")
-        if st in ("succeeded", "unknown"):
-            alerted[kind] = day
 
-    try:
-        items = SW.fetch_with_retry(set(), fetch=lambda _k: fetch(), sleep=sleep)
-    except FetchError as e:
-        fails += 1
-        print(f"EXS fetch failed ({fails} consecutive runs): {e}")
-        if e.kind == "login":
-            if fails >= FAIL_ALERT_AFTER:
-                # Alert texts below go to the owner via Feishu (Chinese by design).
-                alert("login", "EXS 门户登录失效", "friday 上 Gideon 专用窗口需要重新登录 EXS 家长门户(自动重登没成功或已到当日上限,需人工)。" + str(e)[:80])
-        elif fails >= FAIL_ALERT_AFTER:
-            alert("fetch", "EXS 监看连续抓不到", f"已连续 {fails} 轮抓取失败:{str(e)[:120]}")
-        save_state(state_path, {**state, "fails": fails, "alerted": alerted})
-        return 1
+class _Here:
+    """Attribute view of this module (tests load it by file path, not in sys.modules): graph modules get helpers through it, so monkeypatching W.xxx still works."""
 
-    new_ids = set() if first else {it["id"] for it in sorted((i for i in items if i["id"] not in set(seen)), key=lambda i: i["published"])[:MAX_UNITS]}
-    _cache([it for it in items if it["id"] not in new_ids], {})   # every scanned announcement (incl. first baseline) goes into the school content cache; new ones are ingested after gather with PDF text (avoids two versions); failures never block the watcher
-    if first:
-        print(f"first run: baseline of {len(items)} items, nothing pushed")
-        save_state(state_path, {"seen": [it["id"] for it in items][-SEEN_CAP:], "sent": {}, "fails": 0, "alerted": alerted})
-        return 0
+    def __getattr__(self, name: str):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
 
-    fresh = sorted((it for it in items if it["id"] not in set(seen)), key=lambda it: it["published"])[:MAX_UNITS]
-    rc = 0
 
-    def commit() -> None:
-        save_state(state_path, {"seen": seen[-SEEN_CAP:], "sent": sent, "fails": 0, "alerted": alerted})
-
-    if not fresh:
-        print("EXS: no new announcements")
-        commit()
-        return 0
-
-    for it in fresh:
-        with tempfile.TemporaryDirectory(prefix="exs-att-") as td:
-            att = gather(it, Path(td))
-            # include PDF text; unread attachments (skipped>0) = partial: keep cached attachment text if any, else store this partial text
-            _cache([it], {str(it["id"]): "\n".join(f"[{n}] {t}" for n, t in att.get("pdfs", []))}, partial=bool(att.get("skipped")))
-            summary = summarize(it, att, today)
-            if summary is None:                            # model unavailable: don't push raw text or mark seen; retry next run
-                print(f"announcement {it['id'][:8]} '{it['subject'][:20]}' not summarized (Qwen unavailable?); retrying next run")
-                rc = 1
-                continue
-            fam = ("", "")
-            if family_cal is not None:                     # school family day -> write calendar first (one write per request_id across sources); push says it was added
-                try:
-                    fam = family_cal(raw_text(it, att), SW.model_text(summary), today)
-                except SW.FD.ERRORS as e:                  # calendar errors never block the push
-                    print(f"family-day calendar write failed: {type(e).__name__}: {e}")
-            # don't suggest what the calendar already has; an EXS deadline is a due date, not the event date
-            summary = SW.drop_known_cal(summary, today, cal_lookup, deadline_is_day=False)
-            title, body = render(it, summary, att, family=fam)
-            verdicts = SW.image_verdicts(summary, len(att["images"])) if att["images"] else []
-            attach = [(p, c) for p, (c, ok) in zip(att["images"], verdicts) if ok]
-            done = list(sent.get(it["id"], []))
-            res = push(title, body, f"exs-{it['id']}", attach, done)
-        print(f"push: {res} -- {title} ({len(attach)} images)")
-        for a, st in res.items():
-            if st in ("succeeded", "unknown") and a not in done:
-                done.append(a)
-        if all(a in done for a in ACTORS):
-            seen.append(it["id"])
-            sent.pop(it["id"], None)
-        else:
-            sent[it["id"]] = done
-            rc = 1
-        commit()
-    return rc
+def forget(path: Path, prefix: str, *, ledger=None, now=time.time) -> int:
+    """Manual replay (acceptance): drop announcements matching the id prefix (the first 8 chars in logs work) from seen / sent / retry counts, delete the exs.item keys in the processing record,
+    and give them a new replay number (`replay`, request_id gets ~r<time>): ⛔ deleting records alone — with the same id the executor only replays the last succeeded and does not resend."""
+    from gideon.msgentry import ledger as L
+    st = load_state(path)
+    ids = {i for i in [*st.get("seen", []), *st.get("sent", {}), *st.get("tries", {}), *st.get("replay", {})] if str(i).startswith(prefix)} or {prefix}
+    st["seen"] = [i for i in st.get("seen", []) if i not in ids]
+    for k in ("sent", "tries"):
+        st[k] = {i: v for i, v in dict(st.get(k, {})).items() if i not in ids}
+    st["replay"] = {**dict(st.get("replay", {})), **{i: str(int(now())) for i in ids}}
+    with (ledger or L.open_ledger)() as lg:              # delete the processing-record keys too: otherwise the entry graph judges dup and the rerun still does not push
+        n = lg.forget(f"exs.item:{prefix}")
+    save_state(path, st)
+    print(f"removed {', '.join(sorted(ids))} from seen / processing record ({n} record keys); pushed as new next round")
+    return 0
 
 
 def should_run(now, *, force: bool = False) -> bool:
@@ -479,7 +444,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--real", action="store_true", help="send Feishu / write family-day calendar for real even in dev sessions (default: dry-run)")
     ap.add_argument("--force", action="store_true", help="pretend it is the local run hour (manual acceptance)")
-    ap.add_argument("--forget", metavar="ID", help="remove an announcement id from seen (re-run pushes it as new; for acceptance)")
+    ap.add_argument("--forget", metavar="ID", help="remove an announcement id from seen / the processing record (re-run pushes it as new; for acceptance)")
     a = ap.parse_args(argv)
     from datetime import datetime as _dt
     now = _dt.now(TZ)
@@ -490,12 +455,7 @@ def main(argv=None) -> int:
     path = default_state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     if a.forget:
-        st = load_state(path)
-        st["seen"] = [i for i in st.get("seen", []) if not i.startswith(a.forget)]
-        st.get("sent", {}).pop(a.forget, None)
-        save_state(path, st)
-        print(f"removed {a.forget}* from seen")
-        return 0
+        return forget(path, a.forget)
     with open(path.parent / "watch.lock", "w") as lk:
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -510,8 +470,11 @@ def main(argv=None) -> int:
             return SW.feishu_push(title, body, rid, real=a.real, to="alex", category="klasso.ops")
         from gideon.core.executor import DISPATCH_SESSION_ENV
         cal_real = a.real or not os.environ.get(DISPATCH_SESSION_ENV)        # dev / dispatch sessions don't write the calendar by default
+        from gideon.msgentry import ledger as L
+        lg = L.open_ledger if cal_real else L.snapshot_ledger()             # dry-run: read-only snapshot of the processing record (⛔ no writing, same as klasso-watch)
         return run(fetch=fetch_real, summarize=summarize_real, push=push, alert_push=alert_push, state_path=path, today=today,
-                   family_cal=lambda raw, mt, td: SW.family_cal_real(raw, mt, td, real=cal_real), cal_lookup=SW.CS.lookup_real)
+                   family_cal=lambda raw, mt, td: SW.family_cal_real(raw, mt, td, real=cal_real), cal_lookup=SW.CS.lookup_real,
+                   ledger=lg)
 
 
 if __name__ == "__main__":

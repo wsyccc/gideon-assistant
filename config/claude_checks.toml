@@ -1,0 +1,18 @@
+# Install / verify of the global Claude common checks on the four machines. Doc: docs/design/claude-checks.md;
+# which checks are hooked is in src/gideon/node/claude_checks/registry.py (shipped to each machine with the check scripts).
+armed = true                  # false = the timer only looks and reports, no automatic reinstall
+offline_alert_days = 3        # report an optional machine only after this many days unreachable
+
+[[host]]
+id = "friday"
+
+[[host]]
+id = "rusty"
+
+[[host]]
+id = "server"
+
+[[host]]
+id = "mac"
+ssh = "macbook"
+optional = true

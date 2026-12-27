@@ -536,3 +536,133 @@ def test_git_repo_appearing_after_plan_kept(env):
     age(rv, 30)
     D._execute(rep, env.repo, D.git_runner(), lambda: D.OpenFiles(frozenset()))
     assert (rv / "sub" / ".git").is_dir() and rep.deleted == []
+
+
+# ---------------------------------------------------------------- dropped counts as abandoned; "blocked" in the report
+
+def _commit(wt: Path, name: str) -> str:
+    (wt / name).write_text(name)
+    sh(wt, "add", name)
+    sh(wt, "commit", "-q", "-m", name)
+    return sh(wt, "rev-parse", "HEAD").strip()
+
+
+def test_dropped_worktree_unpushed_commit_abandoned_after_noting(env):
+    """Replay (item dropped, worktree has 1 commit that was never meant to be pushed): no longer kept as "unpushed commits",
+    full commit ids noted on the item before deleting, branch still there afterwards (commits recoverable). Done items' unpushed commits are still kept.
+    Red: dropped still kept as unpushed / not noted before deleting / noted, not verified, deleted / branch deleted too."""
+    wt = env.add_wt("bl-21470212", "dropped", 50)
+    sha = _commit(wt, "budget.txt")
+    keep = env.add_wt("bl-dddddd01", "done", 9)
+    _commit(keep, "x.txt")
+    notes = []
+    rep = env.run(note_item=lambda i, t: notes.append((i, t)) or "")
+    assert rep.deleted == [str(wt)] and not wt.exists() and rep.errors == []
+    assert notes == [("bl-21470212", D.abandon_note("bl-21470212", [sha]))] and sha in notes[0][1]
+    assert "dispatch/bl-21470212" in sh(env.repo, "branch", "--list")
+    why = {Path(k["path"]).name: k["why"] for k in rep.kept}
+    assert "unpushed commits" in why["bl-dddddd01"]
+    s = D.summarize(rep)
+    assert "bl-21470212 1 commits not on main recorded in the backlog note" in s and "bl-21470212 has" not in s
+
+
+def test_dropped_worktree_note_not_landed_kept(env):
+    """Note didn't reach the backlog DB (went to outbox / DB down) → don't delete, record an error. Red: deletes anyway and nobody knows what was lost."""
+    wt = env.add_wt("bl-dddddd02", "dropped", 9)
+    _commit(wt, "y.txt")
+    rep = env.run(note_item=lambda i, t: "backlog DB didn't read back this note")
+    assert wt.is_dir() and rep.deleted == [] and any("not recorded in the backlog" in e for e in rep.errors)
+    rep = env.run(note_item=None)
+    assert wt.is_dir() and rep.deleted == []
+
+
+def test_dropped_worktree_new_commit_after_plan_kept(env):
+    """More commits after listing / item reopened → kept by the pre-delete recheck. Red: recheck doesn't compare commit ids / ignores dropped."""
+    wt = env.add_wt("bl-dddddd03", "dropped", 9)
+    _commit(wt, "a1.txt")
+    rep = env.run(execute=False, record=False)
+    assert rep.candidates[0]["abandon"]
+    _commit(wt, "a2.txt")
+    notes = []
+    D._execute(rep, env.repo, D.git_runner(), lambda: D.OpenFiles(frozenset()), get_item=env.get_item,
+               note_item=lambda i, t: notes.append(i) or "")
+    assert wt.is_dir() and rep.deleted == [] and notes == []
+    assert "unpushed commits changed since listing" in rep.kept[-1]["why"]
+
+
+def test_report_stuck_lists_only_blocked_with_point(env):
+    """The report's "blocked" lists only items really blocked, with a one-line blocker; open / doing are "in progress", not blocked.
+    Red: back to "backlog blocked" / open counted as blocked too / no blocker."""
+    env.add_wt("bl-eeeeee01", "blocked", 30)
+    env.items["bl-eeeeee01"].log = [{"at": iso(30), "text": "block:等实测:下次充电时看一眼 Elsa 私信。已上线 abc123"}]
+    env.add_wt("bl-eeeeee02", "open", 30)
+    env.add_wt("bl-eeeeee03", "doing", 30)
+    rep = env.run(execute=False, record=False)
+    why = {Path(k["path"]).name: k["why"] for k in rep.kept}
+    assert why == {"bl-eeeeee01": "blocked: 等实测:下次充电时看一眼 Elsa 私信", "bl-eeeeee02": "in progress (open)",
+                   "bl-eeeeee03": "in progress (doing)"}
+    s = D.summarize(rep)
+    assert "1 blocked: bl-eeeeee01 等实测:下次充电时看一眼 Elsa 私信" in s
+    assert "bl-eeeeee02" not in s and "2 worktrees in progress" in s
+
+
+def test_dropped_detached_unpushed_commit_kept(env):
+    """Dropped item's worktree with detached HEAD and commits on no local branch → don't delete (reflog goes too, unrecoverable after gc).
+    Red: deletes as abandoned looking only at --remotes."""
+    wt = env.add_wt("bl-dddddd04", "dropped", 9)
+    sh(wt, "checkout", "-q", "--detach")
+    _commit(wt, "z.txt")
+    notes = []
+    rep = env.run(note_item=lambda i, t: notes.append(i) or "")
+    assert wt.is_dir() and rep.deleted == [] and notes == []
+    assert "are on no local branch" in {Path(k["path"]).name: k["why"] for k in rep.kept}["bl-dddddd04"]
+
+
+def test_backlog_noter_does_not_repeat_landed_note(tmp_path):
+    """Abandon note recorded last round but delete failed → no identical note next round. Red: appends the note every round."""
+    from gideon.dev import backlog as B
+    bl = B.Backlog(tmp_path)
+    it = bl.add("x")
+    note = D.backlog_noter(bl)
+    assert note(it.id, "[abandoned commits] abc") == "" and note(it.id, "[abandoned commits] abc") == ""
+    assert [e["text"] for e in bl.get(it.id).log].count("note:[abandoned commits] abc") == 1
+
+
+def test_age_counts_from_drop_not_later_notes(env):
+    """Grace counts from the latest done / drop: a later note (e.g. abandon note) bumping updated doesn't postpone deletion.
+    Red: age computed from updated (after a failed delete, another grace period of waiting)."""
+    wt = env.add_wt("bl-dddddd05", "dropped", 0)
+    env.items["bl-dddddd05"].log = [{"at": iso(10), "text": "drop:not doing it"}, {"at": iso(0), "text": "note:[abandoned commits] x"}]
+    rep = env.run(note_item=lambda i, t: "")
+    assert rep.deleted == [str(wt)]
+
+
+def test_unreadable_external_worktree_base_is_skipped_not_hung(env, monkeypatch, tmp_path):
+    """External drive's worktrees dir unreadable (hung / not mounted) → record one error and skip it, old location cleaned as usual, cleanup doesn't hang.
+    Red: iterdir without a timed probe first (when the drive refuses read/write the whole disk clean hangs in open)."""
+    from gideon.dev import dispatch as DSP
+    from gideon.dev import scratch as SC
+    gone = env.add_wt("bl-eeeeeee1", "done", 5)
+    ext = tmp_path / "ext-worktrees"
+    monkeypatch.setattr(DSP, "worktree_bases", lambda: [env.base, ext])
+    monkeypatch.setattr(SC, "listdir_guard", lambda p, timeout=5.0: None)
+    rep = env.run(worktree_base=None)
+    assert any("external drive" in e and str(ext) in e for e in rep.errors)
+    assert rep.deleted == [str(gone)]
+
+
+def test_prune_skipped_when_external_disk_unmounted(env, monkeypatch):
+    """With the external drive unmounted, deleting a worktree in the old location doesn't `git worktree prune` either (would remove registrations of worktrees on the drive as stale).
+    Red: prunes unconditionally after deleting; the prunable readback error isn't exempted with it."""
+    from gideon.dev import scratch as SC
+    gone = env.add_wt("bl-fffffff1", "done", 5)
+    monkeypatch.setattr(SC, "safe_to_prune", lambda host=None: False)
+    calls, real = [], D.git_runner()
+
+    def git(cwd, *a):
+        calls.append(a)
+        return real(cwd, *a)
+    rep = env.run(git=git)
+    assert rep.deleted == [str(gone)]
+    assert ("worktree", "prune") not in calls
+    assert any("skipping git worktree prune" in e for e in rep.errors)

@@ -24,6 +24,7 @@ from gideon.dev import backlogdb as BD
 ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "tests" / "fixtures" / "deals_portals"
 NOW = datetime(2026, 11, 29, 20, 15, tzinfo=timezone.utc)  # the day the requirement was raised
+# Chinese by design: questions, merchant labels and answers are family-facing.
 Q_CA = "walmart.ca 现在哪个返利最高"  # acceptance wording
 Q_US = "amazon.com 呢"
 W_CA = R.Merchant("walmart.ca", "Walmart 加拿大站", "CA", ("walmart",))
@@ -111,7 +112,7 @@ def _no_us_reader(raw: dict) -> None:
     aggregators don't count)."""
     for p in raw["portal"]:
         if p["id"] == "rakuten-us":
-            p.update(status="pending", why="测试")
+            p.update(status="pending", why="test")
         if p["id"] == "c1s":
             p["markets"] = ["CA"]
 
@@ -461,7 +462,7 @@ def test_cache_errors_do_not_break_comparison(reg):
             raise BD.Unreachable("ssh 255")
 
         def save(self, rows):
-            raise BD.UnknownOutcome("没回话")
+            raise BD.UnknownOutcome("no response")
     res = P.compare(Q_CA, reg, now=NOW, fetch=Fetch(), cache=Boom())
     assert res["targets"][0]["best"] == "rakuten-ca"
 
@@ -642,7 +643,7 @@ def test_params_for_prefers_portal_over_offer_ref():
 def test_connector_portal_branch_survives_broken_kb_config(monkeypatch):
     # Fails if: a broken DB config (default_kb raises) fails the whole comparison (the cache is incidental)
     def boom():
-        raise RuntimeError("conf 坏了")
+        raise RuntimeError("conf broken")
     monkeypatch.setattr(K, "default_kb", boom)
     res = CD.search({"query": Q_CA}, Ctx(), now=NOW, fetch=Fetch())
     assert res["qtype"] == "portal" and res["portal"]["targets"][0]["best"] == "rakuten-ca"
@@ -750,7 +751,7 @@ def test_gate_round2_rules(reg):
 def test_connector_round2(monkeypatch, reg):
     # Fails if: with a broken registry, explicit comparison questions fall into the offer KB; "哪个返利网最高" (which portal pays most) after char 200
     # isn't recognised
-    monkeypatch.setattr(P, "load", lambda path=P.PATH: (_ for _ in ()).throw(P.PortalError("坏了")))
+    monkeypatch.setattr(P, "load", lambda path=P.PATH: (_ for _ in ()).throw(P.PortalError("broken")))
     from gideon.core.executor import BeforeEffectError
     with pytest.raises(BeforeEffectError):
         CD.search({"query": Q_CA}, Ctx(), kb=None, now=NOW, fetch=Fetch())
@@ -775,3 +776,15 @@ def test_dual_conclusion_keeps_both_champions_and_upto(reg):
     assert "Rakuten.ca" in concl and "Capital One Shopping" in concl and len(concl) <= 80
     cold = P.render(P.compare(Q_CA, reg, now=NOW, fetch=Fetch(), live=False))
     assert "一个返利网的页面都没读到" in cold and "读了 3 个" not in cold
+
+
+def test_answer_exit_draft_passes_portal_check(reg):
+    # Red if: with the "结论:" section name dropped on the Q&A exit, the comparison check finds no conclusion line → correct answers get rejected;
+    # a title / first paragraph naming the second-placed one is still blocked
+    res = P.compare(Q_CA, reg, now=NOW, fetch=Fetch())
+    out = plainout.answer_template(P.render(res))
+    assert "结论:" not in out and P.problem(out, res) is None, (out, P.problem(out, res))
+    best = row(res, res["targets"][0]["best"])["name"]
+    other = row(res, "gcr")["name"]
+    bad = out.replace(best, "@@").replace(other, best).replace("@@", other)
+    assert P.problem(bad, res)

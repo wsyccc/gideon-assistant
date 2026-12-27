@@ -5,7 +5,7 @@ summary = "Cron on the server checks the host and the router connection table ev
 expert = "gideon-hosts"
 paths = ["services/home_network_monitor/**"]
 design = ["services/home_network_monitor/README.md"]
-tests = ["services/home_network_monitor/test_monitor.py", "tests/test_netsec_triage.py", "tests/test_netsec_evidence.py", "tests/test_netsec_devices.py", "tests/test_netsec_flood.py", "tests/test_netsec_card_coverage.py", "tests/test_netsec_sweep_review.py"]
+tests = ["services/home_network_monitor/test_monitor.py", "tests/test_netsec_triage.py", "tests/test_netsec_evidence.py", "tests/test_netsec_devices.py", "tests/test_netsec_flood.py", "tests/test_netsec_card_coverage.py", "tests/test_netsec_sweep_review.py", "tests/test_netsec_flow.py"]
 +++
 - Server only (inspects itself + read-only router key); runtime dir `~/services/home-network-monitor`, deploy = git pull.
 - Alert triage goes through `gideon.agents.runner`; if all three tiers fail, the raw alert is still pushed, marked "not AI-reviewed".

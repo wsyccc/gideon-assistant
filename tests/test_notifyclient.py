@@ -98,11 +98,11 @@ def test_push_cli_runs_executor_capability_with_request_id_and_category():
         calls.append(argv)
         return SimpleNamespace(returncode=0)
     # Chinese title/body: push content is Chinese for the family.
-    r = notifyclient.push_cli("标题", "正文", "usage.dashboard", "rid-1", force=True, run=run)
+    r = notifyclient.push_cli("title", "body", "usage.dashboard", "rid-1", force=True, run=run)
     assert r["ok"] and r["request_id"] == "rid-1"
     argv = calls[0]
     assert argv[1:3] == ["run", "notify.owner_push"] and argv[0].endswith("bin/gideon")
-    assert {"title=标题", "body=正文", "category=usage.dashboard", "force=true"} <= set(argv)
+    assert {"title=title", "body=body", "category=usage.dashboard", "force=true"} <= set(argv)
     assert argv[-2:] == ["--request-id", "rid-1"]
 
 
@@ -139,7 +139,7 @@ def test_push_forwards_feishu_params(monkeypatch):
     monkeypatch.setattr(E, "Executor", Ex)
     monkeypatch.setattr(C, "load", lambda: None)
     monkeypatch.setattr("gideon.core.store.Store", lambda: None)
-    assert notifyclient.push("t", "b", "klasso", "r", service="s", images=[("/p.jpg", "c")], to="sam", real=True) == "succeeded"
+    assert notifyclient.push("t", "b", "klasso", "r", service="s", images=[("/p.jpg", "c")], to="sam", real=True, alias="") == "succeeded"
     assert seen["service"] == "s" and seen["to"] == "sam" and seen["real"] is True and seen["images"] == '[["/p.jpg", "c"]]'
 
 

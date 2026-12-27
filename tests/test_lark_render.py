@@ -3,12 +3,24 @@
 Chinese strings are model replies / inputs for the family (test data)."""
 import json
 
+import pytest
+
 from gideon import lark_render as LR
 from gideon.connectors.feishu import Feishu, FeishuError
 
 HEADACHE = ("Alex,听起来你不太舒服 🤒\n\n**先这样照顾自己:**\n- 多喝温水 💧\n- 早点休息 🛌\n\n"
             "要是发烧或者喘不上气,[马上联系医生](https://example.com/doctor)。")
 SCHEDULE = ("## 本周排期\n\n| 日期 | 事项 |\n| --- | --- |\n| 周一 | 钢琴课 🎹 |\n| 周三 | 芭蕾 |\n\n细节:来自家庭日历")
+INSPECTION_REPLY = """结论:目前只有 1 个名单(Spamhaus DROP,纯 IPv4 网段),没有域名名单;大流量和 port knocking 也还没有专门检测,只有基础记录。
+
+发生了什么:
+- 名单:现在只拉 Spamhaus DROP 的 IPv4 网段(1757 条),官方注明不含域名、C2 基础设施和 IPv6;可加 Abuse.ch / FireHOL 这类域名+IP 名单。
+- 流量:巡检只看得到路由器每 5 分钟的连接表快照 + server 网卡平均速率,没有全网镜像,所以「短时间大量异常上传/下载」目前测不出来。
+- 敲门检测:没有专门规则,但防火墙拦截记录在数——这轮有 3 台内网设备(1.5 / 1.220 / 1.136)被拦了少量随机高端口连接,量很小、无 SSH 爆破,暂时算正常。
+
+要你做什么:想把「加域名名单 + 流量异常检测 + 端口扫描/敲门告警」做进去的话,回「加」,我建排期派 gideon-dev。
+
+细节:证据在 ~/services/home-network-monitor/latest.json(visibility 段写明无全网抓包)。"""
 
 
 def test_short_chat_is_text_without_symbols():
@@ -141,3 +153,122 @@ def test_reply_in_thread_flag_kept_and_plain_text_unchanged():
     url, body = h.sent[0]
     assert url.endswith("/om_0/reply") and body["reply_in_thread"] is True and body["msg_type"] == "text"
     assert json.loads(body["content"])["text"] == "【标题】来源专家:x"
+
+
+def test_inspection_reply_renders_complete_without_native_markdown_list():
+    # Red if: the original lists go to the Markdown list component or any paragraph is lost.
+    kind, encoded = LR.render(INSPECTION_REPLY, "system")[0]
+    assert kind == "interactive"
+    elements = json.loads(encoded)["body"]["elements"]
+    assert all(el["tag"] == "div" and el["text"]["tag"] == "plain_text" for el in elements)
+    assert "\n\n".join(el["text"]["content"] for el in elements) == INSPECTION_REPLY.replace("\n- ", "\n• ")
+
+
+@pytest.mark.parametrize("detail", ["\n```\ncmd\n```", "\n| A |\n| --- |\n| B |", "> 引用", ":DONE:"])
+def test_system_card_keeps_rich_syntax_in_details(detail):
+    # Red if: code, table or quote in the details is treated as plain text.
+    card = LR.build_card("结论:已查。\n\n细节:" + detail, "system")
+    assert card["body"]["elements"][-1]["tag"] == "collapsible_panel"
+
+
+def inspection_transport(behavior):
+    sent, reads, received = [], [], {}
+
+    def http(method, url, headers, body, timeout=20):
+        if "tenant_access_token" in url:
+            return {"code": 0, "tenant_access_token": "t", "expire": 3600}
+        if method == "POST":
+            sent.append((url, body))
+            item = received.get(body["uuid"])
+            if item is None:
+                mid = f"om_{len(received) + 1}"
+                item = received[body["uuid"]] = {
+                    "message_id": mid, "msg_type": body["msg_type"], "body": {"content": body["content"]},
+                    "parent_id": url.split("/")[-2],
+                    "thread_id": "omt_topic",
+                }
+            return {"code": 0, "data": {"message_id": item["message_id"]}}
+        reads.append(url)
+        mid = url.split("/")[-1].split("?")[0]
+        item = next(i for i in received.values() if i["message_id"] == mid)
+        if item["msg_type"] == "text":
+            if behavior == "incomplete-text":
+                item = {**item, "body": {"content": '{"text":"只读回一截"}'}}
+            if behavior == "wrong-topic":
+                item = {**item, "thread_id": "omt_other"}
+            return {"code": 0, "data": {"items": [item]}}
+        if behavior == "unavailable":
+            raise FeishuError("timeout")
+        if "?" not in url or behavior == "preview":
+            preview = json.dumps({"title": "目前只有 1 个名单(Spamhaus DROP", "elements": [[]]})
+            return {"code": 0, "data": {"items": [{**item, "body": {"content": preview}}]}}
+        assert url.endswith("?card_msg_content_type=raw_card_content")
+        card = json.loads(item["body"]["content"])
+        elements = card["body"]["elements"]
+        if behavior in ("missing", "incomplete-text", "wrong-topic"):
+            elements = elements[:1] + elements[2:]
+        raw = {"schema": "2.0", "body": {"tag": "body", "property": {"elements": [
+            {"tag": "div", "property": {"text": {
+                "tag": "plain_text", "property": {"content": el["text"]["content"]},
+            }}}
+            for el in elements
+        ]}}}
+        if behavior == "legacy":
+            raw["body"]["property"]["elements"][0]["property"]["originTag"] = "markdown"
+        if behavior == "legacy-wire":
+            raw["body"] = {"elements": [{"tag": "markdown", "content": INSPECTION_REPLY}]}
+        content = json.dumps({"json_card": json.dumps(raw)})
+        return {"code": 0, "data": {"items": [{**item, "body": {"content": content}}]}}
+
+    return http, sent, reads
+
+
+@pytest.mark.parametrize("behavior", ["complete", "missing", "unavailable", "preview", "legacy", "legacy-wire",
+                                      "incomplete-text", "wrong-topic"])
+def test_system_inspection_reply_checks_readback_and_only_recovers_confirmed_loss(tmp_path, behavior):
+    # Red if: only head and tail are checked, the default card placeholder is read back, missing text is not resent, or a network loss counts as a missing paragraph.
+    http, sent, reads = inspection_transport(behavior)
+    fs = Feishu(secret_fn=lambda: "s", http=http, style="system", parts_dir=tmp_path)
+    out = fs.reply_text("om_origin", INSPECTION_REPLY, key="inspection")
+    assert out["message_id"] == "om_1" and len(reads) >= 1
+    if behavior in ("complete", "unavailable", "preview", "legacy", "legacy-wire"):
+        assert [body["msg_type"] for _, body in sent] == ["interactive"]
+        assert (out["readback"] == ["ok"]) == (behavior == "complete")
+    else:
+        assert [body["msg_type"] for _, body in sent] == ["interactive", "text"]
+        assert sent[0][0] == sent[1][0] and all(body["reply_in_thread"] for _, body in sent)
+        assert sent[0][1]["uuid"] != sent[1][1]["uuid"]
+        assert json.loads(sent[1][1]["content"]) == {"text": INSPECTION_REPLY.replace("\n- ", "\n• ")}
+        assert out.get("body_message_ids") == (["om_2"] if behavior == "missing" else None)
+        assert (out["readback"] == ["ok"]) == (behavior == "missing")
+        assert reads[-1].endswith("/om_2")
+        again = fs.reply_text("om_origin", INSPECTION_REPLY, key="inspection")
+        assert again == out
+        assert [body["msg_type"] for _, body in sent] == ["interactive", "text", "interactive"]
+
+
+def test_system_reply_recovery_stops_if_new_turn_arrives_during_readback(tmp_path):
+    # Red if: a new message arrives while the card is read back and the old answer is still resent.
+    http, sent, reads = inspection_transport("missing")
+    fs = Feishu(secret_fn=lambda: "s", http=http, style="system", parts_dir=tmp_path, sleep=lambda _: None)
+    out = fs.reply_text("om_origin", INSPECTION_REPLY, key="superseded", cancelled=lambda: bool(reads))
+    assert out["readback"] == ["superseded"]
+    assert [body["msg_type"] for _, body in sent] == ["interactive"]
+
+
+def test_long_system_reply_checks_and_recovers_each_card_in_the_original_thread(tmp_path):
+    # Red if: only the first card is checked or the resend goes to another thread.
+    from gideon import lark_long
+
+    http, sent, _ = inspection_transport("missing")
+    pauses = []
+    fs = Feishu(secret_fn=lambda: "s", http=http, style="system", parts_dir=tmp_path, sleep=pauses.append)
+    text = "\n\n".join([INSPECTION_REPLY] * 14)
+    out = fs.reply_text("om_origin", text, key="long-inspection")
+    count = len(lark_long.split(text))
+    assert count > 1 and len(out["body_message_ids"]) == count
+    assert out["readback"] == ["ok"] * count
+    assert len(pauses) == 2 * count - 1 and min(pauses) >= 0.3
+    card_targets = [url for url, body in sent if body["msg_type"] == "interactive"]
+    text_targets = [url for url, body in sent if body["msg_type"] == "text"]
+    assert card_targets == text_targets

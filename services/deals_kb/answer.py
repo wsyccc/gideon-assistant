@@ -55,7 +55,8 @@ SENTENCE_RE = re.compile(r"^(.+?[。!?！？])")
 #: The model's own "现在最可行的是 / 目前最可行的做法:" ("the most feasible is") at the start of the conclusion (render adds "现在最可行:" itself)
 CONCL_LEAD_RE = re.compile(r"^(?:此刻|现在|目前|当前)?最可行(?:的(?:做法|方法|办法|路子|玩法)?)?(?:是|就是)?\s*[::,,]?\s*")
 LABEL = {"forum": "美卡论坛", "zsxq": "知识星球美卡101", "web": "网上",
-         "methods": "撸毛方法库", "hotmail": "特价邮箱", "rfd": "RFD 论坛", "wechat": "微信群"}     # user-facing source labels
+         "methods": "撸毛方法库", "hotmail": "特价邮箱", "rfd": "RFD 论坛", "wechat": "微信群",      # user-facing source labels
+         "kb": "撸毛知识库"}                                                                       # offers from the knowledge-base-first step
 #: Stripped from community (paid private group, third-party) text before sending to a cloud model: emails, links (often carry access codes), phones,
 #: WeChat ids (forum / web are public pages, not stripped). Order: email -> link -> number
 PRIVATE_RES = (
@@ -176,7 +177,7 @@ def material(leads: list[dict], threads: dict[int, dict]) -> dict[int, dict]:
         else:
             t = _cut(_private(it.get("text") or it.get("excerpt")), cap)
             # Marketing email copy / method-library notes are nobody's first-hand experience: ⛔ as DP quotes
-            posts = {1: ("" if it.get("source") in ("hotmail", "methods") else t, t)}
+            posts = {1: ("" if it.get("source") in ("hotmail", "methods", "kb") else t, t)}
         out[i] = {"lead": it, "thread": th, "posts": posts, "cap": cap}
     return out
 
@@ -200,6 +201,8 @@ def _lead_text(n: int, m: dict, now: datetime) -> str:
         body = f"#1 标题和摘要:{text}"
     elif src == "zsxq":
         body = f"#1 星球帖原文(可能含提问和回答,⛔ 当成一个人说的):{text}"
+    elif src in ("methods", "kb"):
+        body = f"#1 库里整理好的条目(不是谁的原话,⛔ 摘作 success / failure 的 quote;状态和日期以这里写的为准):{text}"
     elif it.get("blurb_post"):
         body = (f"#1 论坛全文搜命中的第 {it['blurb_post']} 楼片段(没读到全帖;不一定是楼主,⛔ 摘作 success / failure 的 quote):"
                 f"{text}")
@@ -216,9 +219,24 @@ def kb_text(kb: dict | None) -> str:
         return ""
     rows = [f"- 〔{v.get('ref')}〕{DG._fenced(_cut(v.get('title'), TITLE_MAX))} · {DG._fenced(_cut(v.get('reward'), TITLE_MAX))} · "
             f"截止 {v.get('end_day') or '没写'}" for v in [x for x in kb.get("valid") or [] if isinstance(x, dict)][:KB_ROWS_MAX]]
-    head = (f"撸毛知识库里查到 {kb.get('valid_n') or 0} 条有效、{kb.get('inactive_n') or 0} 条已失效的(背景,有效期以库为准;"
+    # no deadline = unverified, ⛔ not counted as valid; old records without active_n keep using valid_n
+    act = kb.get("active_n") if "active_n" in kb else kb.get("valid_n")
+    unv = f"、{kb.get('unverified_n')} 条没写截止日期(没核实)" if kb.get("unverified_n") else ""
+    unv += f"、{kb.get('upcoming_n')} 条还没到开始日" if kb.get("upcoming_n") else ""
+    head = (f"撸毛知识库里查到 {act or 0} 条有效{unv}、{kb.get('inactive_n') or 0} 条已失效的(背景,有效期以库为准;"
             "⛔ 当成实时来源引用):")
-    return "\n".join([head, *rows]) + "\n" if rows or kb.get("inactive_n") else "撸毛知识库里没有收录这个问题的条目。\n"
+    body = "\n".join([head, *rows]) + "\n" if rows or kb.get("inactive_n") else "撸毛知识库里没有收录这个问题的条目。\n"
+    return body + _owncard_focus(kb)
+
+
+def _owncard_focus(kb: dict) -> str:
+    """The question is about the welcome bonus task of a card he already has: tell the model to answer for that card, ⛔ no other promos."""
+    if kb.get("intent") != "owncard":
+        return ""
+    card = DG._fenced(_cut(kb.get("card") or "这张卡", 60))
+    return (f"【这次问的是】他已经开了「{card}」,问的是这张卡的开卡奖励任务:conclusion 写清公开 offer 的门槛(多少积分 / 免费房晚、"
+            "开卡后几个月内消费多少)、年费和公开 offer 截止日(材料里有的才写);steps 里提醒他那份以申请时页面 / 批卡邮件为准、"
+            "去发卡行 App 看开卡奖励进度。别的卡、酒店 / 商家促销跟这个问题无关,⛔ 写进来。\n")
 
 
 def prompt(question: str, mat: dict[int, dict], kb: dict | None, now: datetime) -> str:
@@ -416,6 +434,9 @@ def source_entry(n: int, it: dict, now: datetime, th: dict | None = None, *, exc
     if src == "web":
         host = (urlparse(it.get("link") or "").hostname or "网页") if it.get("link") else "网页"
         where = ("官网" if it.get("official") else f"网上 · {host}") + ",没写日期"
+    elif src in ("methods", "kb"):         # stored entry: the date is when it was last mentioned
+        day = _day(it.get("published"), now)
+        where = f"{LABEL[src]} · " + (f"最近数据点 {day}" if day else "没写日期")
     else:
         day = _day(it.get("published"), now)
         where = f"{LABEL.get(src, '网上')} · " + (f"{day}发帖" if day else "没读到发帖日期")

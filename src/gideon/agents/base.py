@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -39,11 +40,19 @@ class AgentTask:
     max_steps: int = 0                     # Qwen tool-loop step cap; 0 = default (qwen_tools.MAX_STEPS, request cap)
     cmd_timeout_sec: int = 0               # Qwen per-bash-command wait; 0 = default (no longer supported by the Pi tier, ignored)
     level: str = "normal"                  # normal = unchanged path; high = Qwen (xhigh) drafts -> Codex/Claude review -> revise -> re-review (see high.py)
-    think: str = ""                        # Qwen thinking-level override (empty = THINK_EFFORT); falls back to the highest level the server accepts if xhigh is rejected
+    think: str = ""                        # Qwen thinking-level override (empty = THINK_EFFORT); only medium / high / xhigh (minimal / low raise); if the server rejects it, step down then up to one it accepts
     consults: int | None = None            # consult cap for the tool-less Qwen tier: None = consult.MAX_CONSULTS, 0 = no consult tool
     web: bool = False                      # read-only web for cloud tiers (Codex web_search=live, Claude only WebSearch/WebFetch); only with tools=none
     consult_web: bool | None = None        # may cloud consults go online: None = only jargon consults, sending just the term, not the source text (privacy default);
                                            # True = content is public (caller vouches), all consults go online with source text; False = never online (gmail-watch)
+    json_schema: dict | None = None        # constrain local Qwen output by a JSON schema (response_format; `run_structured` fills it, callers rarely do); only for the Qwen tier without tools or consult tool, ignored by cloud tiers
+    no_search: bool = False                # this task may not even search (agy's built-in search_web can't be turned off → agy tier skipped; set by offline consults,
+                                           # and tasks with consult_web=False skip agy too)
+
+    def __post_init__(self) -> None:
+        if self.think:       # local model thinking floor is medium: minimal / low / unknown levels raise here, not at run time
+            from ..gateway.thinking import normalize
+            self.think = normalize(self.think) or ""
 
     @property
     def read_only(self) -> bool:
@@ -53,7 +62,7 @@ class AgentTask:
 @dataclass
 class Attempt:
     backend: str
-    status: str                            # ok / skipped / unavailable / failed / rate_limited / auth / timeout / invalid_output
+    status: str                            # ok / skipped / unavailable / failed / rate_limited / auth / timeout / invalid_output / unknown (account pool decision API unreachable; runner escalates as usual)
     detail: str = ""
     seconds: float = 0.0
 
@@ -153,8 +162,8 @@ def agents_dir() -> Path:
 def write_private(path: Path, text: str) -> None:
     """Atomic 0600 write (temp file in the same dir, then rename; created as 0600 so there is never a readable window)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")   # unique every time: threads in one process don't clobber each other
+    tmp = Path(name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)

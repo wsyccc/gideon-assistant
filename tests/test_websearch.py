@@ -106,9 +106,9 @@ def test_run_agent_search_tier_skips_cloud():
     class Q:
         def run(self, task, **kw):
             return AR.Attempt("qwen", "failed", "down")
-    res = AR.run_agent(task(), backends={"qwen": Q(), "codex": Cloud(), "claude": Cloud()})
+    res = AR.run_agent(task(), backends={"qwen": Q(), "codex": Cloud(), "agy": Cloud(), "claude": Cloud()})
     assert not res.ok and Cloud.calls == 0
-    assert [a.status for a in res.attempts] == ["failed", "skipped", "skipped"]
+    assert [a.status for a in res.attempts] == ["failed", "skipped", "skipped", "skipped"]
 
 
 def test_search_tier_rejects_level_high():

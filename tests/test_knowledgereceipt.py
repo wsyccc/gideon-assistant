@@ -7,7 +7,7 @@ import subprocess
 
 from gideon.dev import ask as A
 from gideon.dev import knowledgereceipt as KR
-from tests.test_ask import NOW, _claude_exe, _cool, _creds
+from tests.test_ask import NOW, _claude_exe
 
 
 def _card(root, expert="gideon-ubuntu", slug="npm-domains"):
@@ -41,7 +41,7 @@ def _ok_run(text):
     return lambda argv, **kw: subprocess.CompletedProcess(argv, 0, text, "")
 
 
-def test_ask_flags_missing_receipt_and_appends_discipline(tmp_path, monkeypatch):
+def test_ask_flags_missing_receipt_and_appends_discipline(tmp_path, monkeypatch, fp):
     # Fails if tasks don't auto-carry "recall first, write a card at the end" / ask still reports complete
     # when the expert gave no receipt
     _claude_exe(tmp_path, monkeypatch)
@@ -49,20 +49,17 @@ def test_ask_flags_missing_receipt_and_appends_discipline(tmp_path, monkeypatch)
     def run(argv, **kw):
         seen.append(argv)
         return subprocess.CompletedProcess(argv, 0, "the domain is x.example.com", "")
-    creds, _ = _creds(tmp_path)
-    r = A.ask("gideon-ubuntu", "look up the domain", run=run, creds=creds, cooldowns=_cool(tmp_path), now=lambda: NOW,
+    r = A.ask("gideon-ubuntu", "look up the domain", run=run, now=lambda: NOW,
               cwd=tmp_path, new_id=lambda: "k1")
     assert r.ok and not r.complete and "missing knowledge receipt" in r.knowledge_problem
     assert any("knowledge recall" in a and "gideon-ubuntu" in a for a in seen[0])
 
 
-def test_ask_complete_when_receipt_given_and_readonly_skips_check(tmp_path, monkeypatch):
+def test_ask_complete_when_receipt_given_and_readonly_skips_check(tmp_path, monkeypatch, fp):
     _claude_exe(tmp_path, monkeypatch)
-    creds, _ = _creds(tmp_path)
-    r = A.ask("gideon-ubuntu", "look up the domain", run=_ok_run("answer\n知识: 无新知识 — only read existing config"), creds=creds,
-              cooldowns=_cool(tmp_path), now=lambda: NOW, cwd=tmp_path, new_id=lambda: "k2")
+    r = A.ask("gideon-ubuntu", "look up the domain", run=_ok_run("answer\n知识: 无新知识 — only read existing config"),
+              now=lambda: NOW, cwd=tmp_path, new_id=lambda: "k2")
     assert r.complete
-    creds, _ = _creds(tmp_path)
-    r = A.ask("gideon-ubuntu", "look up the domain", run=_ok_run("read-only answer"), creds=creds, cooldowns=_cool(tmp_path),
+    r = A.ask("gideon-ubuntu", "look up the domain", run=_ok_run("read-only answer"),
               now=lambda: NOW, cwd=tmp_path, new_id=lambda: "k3", tools="Read,Grep,Glob")
     assert r.complete                      # read-only sessions cannot write cards; receipt not checked

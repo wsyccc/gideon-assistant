@@ -9,10 +9,90 @@ from pathlib import Path
 
 import pytest
 
-from gideon.dev import hooks
+from gideon.dev import hookrecovery, hooks, relaystate
 from gideon.dev import rules as RL
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_cli_hook_and_block_commands_survive_source_conflicts(tmp_path):
+    # Red if: when a hook import hits a conflicted file, not even one normal recovery command or wrap-up CLI can get through.
+    import subprocess
+    import sys
+
+    root, wt = tmp_path / "main", tmp_path / "work"
+    for directory in ("bin", "src", "config"):
+        shutil.copytree(ROOT / directory, root / directory, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy(ROOT / ".python-version", root)
+    cli = wt / "bin/gideon-dev"
+    env = {**os.environ, "GIDEON_PYTHON": sys.executable, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.com",
+           "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.com"}
+
+    def git(cwd, *args, expected=0):
+        proc = subprocess.run(["git", "-C", str(cwd), *args], env=env, capture_output=True, text=True)
+        assert proc.returncode == expected, proc.stderr
+        return proc.stdout.strip()
+
+    git(root, "init", "-b", "main")
+    git(root, "add", ".")
+    git(root, "commit", "-m", "base")
+    git(root, "worktree", "add", "-b", "dispatch/test", str(wt))
+    added = subprocess.run([cli, "backlog", "add", "--title", "isolated conflict"], cwd=wt, env=env,
+                           capture_output=True, text=True)
+    assert added.returncode == 0, added.stderr
+    item = added.stdout.split()[1].split(":", 1)[0]
+    hook_source = Path("src/gideon/dev/hooks.py")
+    for worktree, change in ((wt, "local"), (root, "upstream")):
+        path = worktree / hook_source
+        path.write_text(f"# {change}\n" + path.read_text().split("\n", 1)[1])
+        git(worktree, "commit", "-am", change)
+    old_head = git(wt, "rev-parse", "HEAD")
+    git(wt, "rebase", "main", expected=1)
+    assert "<<<<<<<" in (wt / hook_source).read_text()
+
+    def run(*args, payload=None):
+        return subprocess.run([cli, *args], cwd=wt, env=env, capture_output=True, text=True,
+                              input=json.dumps(payload or {}))
+
+    def hook(command, **kwargs):
+        return run("hook", "codex-pre", payload={"tool_name": "exec_command", "tool_input": {"command": command, **kwargs}})
+
+    for command in ("git status", "git diff --stat", "git rebase --continue", "git rebase --abort",
+                    "bin/gideon-dev backlog block " + item, "bin/gideon-dev relay block --session isolated --reason conflict",
+                    f"git restore --ours -- {hook_source}"):
+        assert hook(command).returncode == 0
+    for command in ("git diff; touch out", "git rebase --abort --no-verify", "echo $(git status)"):
+        denied = hook(command)
+        assert denied.returncode == 2 and "conflict markers" in denied.stderr and "rebase --abort" in denied.stderr
+    assert hook("git rebase --abort", workdir=str(root)).returncode == 2
+    assert run("hook", "qwen-pre", payload={"tool_name": "run_shell_command",
+               "tool_input": {"command": "git rebase --abort", "directory": str(root)}}).returncode == 2
+    assert run("hook", "calib-gate", payload={"tool_name": "Bash",
+               "tool_input": {"command": "git rebase --abort"}}).returncode == 0
+    assert hook("bin/gideon-dev relay block --session ../escape --reason conflict").returncode == 2
+    assert hook("git restore --ours -- src/gideon/dev/relay.py").returncode == 2
+    assert run("relay", "block", "--session", "../escape", "--reason", "isolated conflict").returncode == 2
+    assert run("backlog", "block", item, "--text", "isolated conflict").returncode == 0
+    assert "blocked" in run("backlog", "show", item).stdout
+    assert run("relay", "block", "--session", "isolated", "--reason", "isolated conflict").returncode == 0
+    assert relaystate.marker(relaystate.session_dir("isolated"))[0] == relaystate.BLOCKED
+    assert hook(f"git -C {wt} rebase --abort").returncode == 0
+    git(wt, "rebase", "--abort")
+    assert git(wt, "rev-parse", "HEAD") == old_head
+    assert hook("git status").returncode == 0
+    (wt / "src/gideon/dev/shellgate.py").write_text("<<<<<<< HEAD\n=======\n>>>>>>> local\n")
+    assert hook("git status").returncode == 0
+    assert hook("echo should-be-denied").returncode == 2
+
+
+def test_hookrecovery_uses_native_agy_decision(tmp_path, capsys):
+    # Red if: after the hook source fails to parse, agy does not get a deny decision it recognizes.
+    payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status; git reset --hard"}}}
+    error = SyntaxError("invalid syntax", (str(tmp_path / "hooks.py"), 1, 1, "<<<<<<< HEAD"))
+    assert hookrecovery.recover("agy-pre", json.dumps(payload), error) == 0
+    decision = json.loads(capsys.readouterr().out)
+    assert decision["decision"] == "deny" and "conflict markers" in decision["reason"]
 
 
 def test_repo_rules_valid_and_generated():

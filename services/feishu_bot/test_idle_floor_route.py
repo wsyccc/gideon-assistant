@@ -19,7 +19,7 @@ from feishu_bot import modelturn as MT
 _tb = importlib.import_module("feishu_bot.test_bot")
 FakeLlm, ev, reg = _tb.FakeLlm, _tb.ev, _tb.reg
 
-ROOT = "om_x100b7e56f3ea44a0ed85f4568d01de6"      # The v6 preview from the real case (not read back at the time, verified=False)
+ROOT = "om_x100b0000000000000000000000002c19"      # The v6 preview from the real case (not read back at the time, verified=False)
 SAID = "底价10块"
 PREVIEW_TEXT = ("【代卖预览 v6】夹式灯座(idle-941539d0)\n标题:White Clip-On Lamp Holder with Inline Switch\n价格:C$15\n"
                 "底价:C$12〔仅你可见〕")
@@ -77,7 +77,7 @@ def replay(reg, monkeypatch, tmp_path, said, route, *, verified=True, revise=Non
     monkeypatch.setattr(B, "SELL_CTX", lambda st, fs: sell.Ctx(st, None, preview, sell.Inbox(tmp_path / "inbox.json"),
                                                               tmp_path, runner=edit, send_verified_preview=preview))
     fs = _tb.FakeFs(thread=[{"id": ROOT, "from_bot": True, "text": PREVIEW_TEXT}])
-    e = {**ev(said, mid="om_x100b7e5719df8ca4edaafcaa891ad81"), "root_id": ROOT, "parent_id": ROOT, "thread_id": "omt_lamp"}
+    e = {**ev(said, mid="om_x100b0000000000000000000000005aa3"), "root_id": ROOT, "parent_id": ROOT, "thread_id": "omt_lamp"}
     tag = B.handle_event(e, fs=fs, reg=reg, executor=_tb.FakeEx(reg), llm_factory=FakeLlm, state=tmp_path, idle_store=store)
     return tag, row, fs.replies[-1][1] if fs.replies else "", prompts, previews
 

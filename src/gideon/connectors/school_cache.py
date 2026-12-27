@@ -23,6 +23,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
+from .. import readonly
 from ..core.executor import BeforeEffectError
 from ..timeutil import home_tz
 
@@ -454,7 +455,9 @@ def lookup(params: dict, *, cache: Cache | None = None, conf: Conf | None = None
 def cache_search(params: dict, ctx, *, cache: Cache | None = None, now: datetime | None = None, enrich=None) -> dict:
     """Capability school.cache_search: check the cache first for school content (read only). Hits with untranscribed images are transcribed and written back on the spot.
     Recurring-schedule questions ("is there X class on day Y") use school.routine (weekday + school calendar), not keyword search."""
-    if enrich is None and cache is None and "pytest" not in sys.modules:
+    if readonly.restricted(ctx):      # read-only family member: fetching images and transcribing on the spot would write the shared cache and call a model
+        enrich = None
+    elif enrich is None and cache is None and "pytest" not in sys.modules:
         from . import school_know as K
         enrich = lambda rows, c: K.enrich_rows(rows, cache=c, fetch_images=K.default_image_fetch, transcribe=K.default_transcribe)  # noqa: E731
     return lookup(params, cache=cache, now=now, enrich=enrich)

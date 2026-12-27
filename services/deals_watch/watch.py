@@ -437,9 +437,10 @@ DIGEST_TASK = "deals-digest"
 DIGEST_TIER_TRIES = 2                                     # calls per tier (the 2nd carries the rejection reason)
 DIGEST_POST_S = 12 * 60
 DIGEST_ROUND_S = 25 * 60
-DIGEST_ATTEMPT_S = {"qwen": 420, "codex": 300, "claude": 300}   # max wait per call
-DIGEST_MIN_S = {"qwen": 180, "codex": 90, "claude": 90}         # skip the tier if less than this is left
-DIGEST_RESERVE_S = {"qwen": 0, "codex": 150, "claude": 120}     # time reserved for this tier (earlier tiers may not eat it)
+DIGEST_ATTEMPT_S = {"qwen": 420, "codex": 300, "agy": 300, "claude": 300}   # max wait per call
+DIGEST_MIN_S = {"qwen": 180, "codex": 90, "agy": 90, "claude": 90}       # skip the tier if less than this is left
+DIGEST_RESERVE_S = {"qwen": 0, "codex": 150, "agy": 120, "claude": 120}   # time reserved for this tier (earlier tiers may not eat it)
+DIGEST_RESERVE_TIERS = 2                                  # reserve for at most this many later tiers (4 tiers near month end: the last is a spare, do not squeeze local)
 DIGEST_PROMPT_MAX_BYTES = 110_000                         # `claude -p` single-argument limit (as in deals_kb/answer.py); topic text is capped by topic.TOTAL_MAX
 
 
@@ -460,8 +461,9 @@ def make_agent(*, run_agent_fn=None, log=print, clock=time.monotonic):
         fn = run_agent_fn or R.run_agent
         end = min(round_end, clock() + post_s)
         notes = []
-        for i, name in enumerate(R.CHAIN):
-            later = sum(DIGEST_RESERVE_S.get(n, 0) for n in R.CHAIN[i + 1:])
+        chain = R.active_chain(R.CHAIN)            # current order (agy included; near month end claude before agy)
+        for i, name in enumerate(chain):
+            later = sum(DIGEST_RESERVE_S.get(n, 0) for n in chain[i + 1:i + 1 + DIGEST_RESERVE_TIERS])
             for k in range(DIGEST_TIER_TRIES):
                 left = int(end - clock() - later)
                 if left < DIGEST_MIN_S.get(name, 90):
@@ -910,8 +912,10 @@ def _zsxq_items(src: dict, st: dict, client, *, now: float, push, save, log) -> 
             st.pop(k)
     ZS.note_ok(st, reply.sha, now, reply.expire_in)
     if reply.expire_in is not None:
+        # the reminder is sent once; later logs say "already raised" (unknown outcome included, ⛔ do not say delivered) so the tail of the log does not read as never sent
+        told = "; expiry reminder for this token already raised, not sending again (see the reminder line for delivery)" if st.get("expiring_told") == reply.sha else ""
         log(f"[{src['id']}] read {len(items)} items; login token has {reply.expire_in / ZS.DAY_S:.1f} days left"
-            f" (expires ~{ZS.day(now + reply.expire_in, TZ)})")
+            f" (expires ~{ZS.day(now + reply.expire_in, TZ)}{told})")
     if rot == "ok":
         log(f"[{src['id']}] Planet returned a new login token; written back to the secret store (read-back matches)")
         return items                                     # rotated: no expiry reminder for the old one

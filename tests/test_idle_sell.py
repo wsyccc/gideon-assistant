@@ -7,11 +7,13 @@ Owner messages, previews and replies are Chinese by design (family-facing I/O). 
 "不卖了" = not selling anymore, "学校" = school, "灯座" = lamp holder, "车位" = parking spot."""
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
+from gideon.adapters import flowgraph as FG
 from gideon.agents.base import AgentResult
 from gideon.dev import backlogdb as BD
 from gideon.idle import publish as P
@@ -214,6 +216,12 @@ def test_explicit_pickup_override_is_audited_and_can_be_approved(store, tmp_path
     assert "I just sent in this chat" in text and P.owner_copy_allowed(text, prid, store=store)
     old = text.replace("use the 2 photo(s) I just sent in this chat", f"the 2 photo(s) in the phone gallery album Gideon-{review['id']}")
     assert old != text and not P.owner_copy_allowed(old, prid, store=store)
+    # the follow-up order after CANNOT carries "second attempt"; the exception compares against the same original text
+    row = store.get(review["id"])
+    store.transition(review["id"], "publishing", expect_rev=row["rev"],
+                     draft={**row["draft"], "publish": {**sent, "healed": {"action": "photos_missing"}}})
+    again = " ".join(P.publish_prompt(review["id"], pub["orig"], 2, retry=True).split())
+    assert P.owner_copy_allowed(again, prid, store=store) and not P.owner_copy_allowed(text, prid, store=store)
 
 
 def test_owner_can_explicitly_request_a_placeholder(store, tmp_path):
@@ -621,8 +629,11 @@ def pdeps(muse, cards):
     def send_photos(text, album, n, rid):            # the photo message: not in said; reads back n images
         muse.photos = [*getattr(muse, "photos", []), (rid, album, n)]
         return "succeeded", {"reply": f"RECEIVED: {n}", "reply_status": "done", "photos_seen": n}, "ok"
+    cp = getattr(muse, "cp", None) or FG.memory_checkpointer()      # one in-memory checkpointer per test (production uses the NAS PG)
+    muse.cp = cp
     return P.Deps(chat=muse.chat, peek=lambda s, r: {}, now=lambda: NOW, send_card=send_card, send_photos=send_photos,
-                  push_photos=lambda it: {"album": f"Gideon-{it['id']}", "files": ["01.jpg", "02.jpg"]})
+                  push_photos=lambda it: {"album": f"Gideon-{it['id']}", "files": ["01.jpg", "02.jpg"]},
+                  checkpoints=lambda flow: contextlib.nullcontext(cp))
 
 
 def test_muse_changes_go_back_to_chat_then_publish_without_second_review(store, tmp_path):
@@ -665,7 +676,7 @@ def test_muse_ok_publishes_frozen_version(store, tmp_path):
 
 
 def test_tampered_after_consent_not_published(store, tmp_path):
-    # Content changed after approval (fingerprint mismatch) -> not handed to Muse (manual with explanation); removing the frozen_problem check -> fail
+    # Content changed after approval (fingerprint mismatch) -> not handed to Muse (queued for repair with the reason); removing the frozen_problem check -> fail
     env = Env(store, tmp_path)
     env.say(SAID, images=imgs())
     env.say("发吧", mid="om_2")
@@ -674,7 +685,7 @@ def test_tampered_after_consent_not_published(store, tmp_path):
     muse = Muse([])
     P.step(store, it["id"], pdeps(muse, []))
     got = store.get(it["id"])
-    assert muse.said == [] and got["draft"]["publish"]["stage"] == "manual" and "对不上" in got["draft"]["publish"]["reason"]
+    assert muse.said == [] and got["draft"]["publish"]["stage"] == "repair" and "对不上" in got["draft"]["publish"]["reason"]
 
 
 def test_chat_photos_missing_locally_is_no_photos(store, tmp_path):
@@ -1563,3 +1574,371 @@ def test_named_edit_without_change_is_told(store, tmp_path):
     env.say(SAID, images=imgs())
     out = env.say("这件的标题改一下", mid="om_2")
     assert out and "还没落实" in out
+
+
+def test_inbox_take_keeps_photos_that_arrived_after_the_peek(tmp_path):
+    # Red if: photos that arrived after the inbox was peeked (while the images were being used) are cleared too (the queue lets other threads run in parallel)
+    box = SELL.Inbox(tmp_path / "inbox.json", now=lambda: 1000.0)
+    box.put("alex", [{"mid": "m1", "key": "a"}])
+    seen = box.peek("alex")
+    box.put("alex", [{"mid": "m2", "key": "b"}])
+    assert [x["mid"] for x in box.take("alex", seen)] == ["m1"]
+    assert [x["mid"] for x in box.peek("alex")] == ["m2"]
+    assert [x["mid"] for x in box.take("alex")] == ["m2"] and box.peek("alex") == []
+
+
+# ---------- follow-up fixes: unread preview, replayed floor price, asked / quoted cancel ----------
+
+def _say_model(env, actions, text, mid, parent="", **ev):
+    rows = env.ctx.store.list("chatting")
+    snap = {"id": rows[0]["id"], "rev": rows[0]["rev"]} if rows else None
+    ev = {"message_id": mid, "text": text, "sender": "ou_alex", "images": [], "parent_id": parent, "root_id": parent, **ev}
+    return SELL.model_turn(env.ctx, ev, actions, snap, cancelled=lambda: False)
+
+
+def test_opinion_on_unread_preview_is_reported_as_not_applied(store, tmp_path):
+    # Red if: an opinion on the unread current version only gets "I will resend", so it looks applied; a bare "发吧" must not carry that sentence
+    fs = ReadbackFeishu()
+    env = _lamp_with_links(store, tmp_path, fs)
+    fs.drop_image = True
+    SELL.tick(env.ctx)
+    bad = fs.sent[-1]["mid"]
+    fs.drop_image = False
+    before = one(store)["draft"]["price_cad"]
+    out = _say_model(env, ("idle_edit",), "价格改 18", "om_e1", parent=bad)
+    assert "这条意见还没执行" in out and "新预览" in out and one(store)["draft"]["price_cad"] == before
+    assert "还没执行" not in _say_model(env, ("idle_publish",), "发吧", "om_go", parent=bad)
+
+
+@pytest.mark.parametrize("path", ["handle", "model"])
+@pytest.mark.parametrize("text", ["底价10块", "标题改短一点，底价10块"])
+def test_replayed_floor_never_overwrites(store, tmp_path, path, text):
+    # Red if: an old "底价10块" redelivered after a restart overwrites the floor 20 set later
+    env = Env(store, tmp_path)
+    env.say(SAID, images=imgs())
+    env.say("底价20块", mid="om_new", parent="om_pv1")
+    if path == "handle":
+        ev = {"message_id": "om_old", "text": text, "images": [], "parent_id": "om_pv1", "root_id": "om_pv1",
+              "replayed": True}
+        out = SELL.handle(env.ctx, ev, who={"open_id": "ou_alex"})
+    else:
+        out = _say_model(env, ("idle_edit",), text, "om_old", parent="om_pv1", replayed=True)
+    assert float(one(store)["floor_cad"]) == 20 and "重放" in out and "底价" in out
+
+
+def test_floor_only_reply_to_unread_preview_needs_readback_to_publish(store, tmp_path):
+    # Red if: a floor-only reply to the unread current version makes the next unread preview count as verified and publishable with "发吧".
+    # Uses the real preview_sender(verify=True): the default send of real_ctx must read back
+    fs = ReadbackFeishu()
+    env = _lamp_with_links(store, tmp_path, fs)
+    fs.drop_image = True
+    SELL.tick(env.ctx)
+    bad = fs.sent[-1]["mid"]
+    out = _say_model(env, ("idle_edit",), "底价10块", "om_f", parent=bad)
+    it = one(store)
+    assert float(it["floor_cad"]) == 10 and not SELL._shown(it), out
+    assert all(not p["verified"] for p in it["draft"]["chat"]["previews"])
+    ctx = SELL.real_ctx(store, fs)
+    with pytest.raises(SELL.PreviewUnverified):
+        ctx.send_preview(it)
+
+
+@pytest.mark.parametrize("text", ["不卖了？", "“不卖了”", "不卖了?"])
+def test_asked_or_quoted_cancel_never_withdraws(store, tmp_path, text):
+    # Red if: normalization drops the question mark, so a question withdraws the draft (model picking cancel / degraded path)
+    env = Env(store, tmp_path)
+    env.say(SAID, images=imgs())
+    for out in (_say_model(env, ("idle_cancel",), text, "om_c1", parent="om_pv1"),
+                env.say(text, mid="om_c2", parent="om_pv1"), env.say(text, mid="om_c3")):
+        assert "请明确说" in out and one(store)["status"] == "chatting"
+    assert "已撤下" in env.say("不卖了", mid="om_c4")
+
+
+@pytest.mark.parametrize("second", ["“发吧”", "可以发吗？"])
+def test_merged_consent_with_quote_only_asks(store, tmp_path, second):
+    # Red if: a degraded batch "发吧" + "“发吧”" is turned into a revision and the model changes a draft nobody asked to change
+    env = Env(store, tmp_path)
+    env.say(SAID, images=imgs())
+    calls, before = len(env.model.tasks), one(store)["draft"]
+    out = env.say(second, mid="om_2", parent="om_pv1", parts=["发吧", second])
+    assert "确认一下" in out and len(env.model.tasks) == calls
+    assert one(store)["status"] == "chatting" and one(store)["draft"] == before
+
+
+def test_replayed_batch_rerun_never_overwrites_floor(store, tmp_path):
+    # Red if: a replayed batch (registration words + an old "底价10块") hits the existing item via _rerun and, without the replay mark, overwrites the later floor
+    env = Env(store, tmp_path)
+    env.say(SAID, images=imgs())
+    env.say("底价20块", mid="om_new", parent="om_pv1")
+    ev = {"message_id": "om_old", "text": "底价10块", "images": [], "parts": [SAID, "帮我卖 底价10块"],
+          "merged_ids": ["om_x", "om_old"], "replayed": True}
+    ev["text"] = "帮我卖掉 底价10块"
+    ev["parts"] = [SAID, "帮我卖掉 底价10块"]
+    SELL.handle(env.ctx, ev, who={"open_id": "ou_alex"})
+    assert float(one(store)["floor_cad"]) == 20
+
+
+# ---------- copy blocked / not written ----------
+
+class CopyModel(Model):
+    """compose returns the descriptions in descs one by one (then stays on the last); None = no model is available."""
+
+    def __init__(self, *descs):
+        super().__init__()
+        self.descs = list(descs)
+
+    def __call__(self, task):
+        if task.name != "idle-sell-compose":
+            return super().__call__(task)
+        self.tasks.append(task)
+        desc = self.descs.pop(0) if len(self.descs) > 1 else self.descs[0]
+        if desc is None:
+            return AgentResult(ok=False)
+        return AgentResult(ok=True, data={"name_zh": "洗头椅", "title": TITLE, "description_en": desc,
+                                          "category": "Other", "condition": "Used - Good"})
+
+
+AT_HOME = "Great for washing your kid's hair at home."
+
+
+def told_env(store, tmp_path, *descs):
+    env = Env(store, tmp_path, model=CopyModel(*descs))
+    env.told = []
+
+    def tell(it, text):
+        env.told.append(text)
+        return f"om_stuck{len(env.told)}"
+    env.ctx.tell = tell
+    return env
+
+
+def composes(env):
+    return [t for t in env.model.tasks if t.name == "idle-sell-compose"]
+
+
+def test_blocked_copy_is_rewritten_with_the_reason(store, tmp_path):
+    # Red if: the first version (with "at home") is blocked by the privacy gate and is not rewritten with the reason in the same round
+    env = told_env(store, tmp_path, AT_HOME, DESC)
+    env.say(SAID, images=imgs())
+    first, second = composes(env)
+    assert "上一版被代码校验拦下" not in first.prompt
+    assert "「at home」(在家类)" in second.prompt
+    assert len(env.previews) == 1 and "at home" not in env.previews[0][1] and env.told == []
+    assert "compose_fail" not in one(store)["draft"]["chat"]
+
+
+def test_blocked_feedback_never_repeats_private_values():
+    # Red if: the rewrite instructions echo a phone number / person name value (they are sent to a cloud model)
+    with pytest.raises(SELL.CopyRejected) as e:
+        SELL.compose("卖椅子", [], runner=CopyModel("Call 604-555-1234 and ask Mia."), family_names=("Mia",))
+    assert "604" not in e.value.hint and "Mia" not in e.value.hint
+    assert "电话类内容" in e.value.hint and "家人名类内容" in e.value.hint
+
+
+def test_always_blocked_copy_tells_alex_once_and_stops(store, tmp_path):
+    # Red if: after 3 blocks in a row Alex is not told where it is stuck, or the scheduled job keeps calling the model / repeating itself
+    env = told_env(store, tmp_path, AT_HOME)
+    out = env.say(SAID, images=imgs())
+    assert "单独发你了" in out and "自动重写" not in out
+    assert len(composes(env)) == 3 and env.previews == []
+    assert len(env.told) == 1 and "3 次" in env.told[0] and "at home" in env.told[0] and "不自动重试" in env.told[0]
+    iid = one(store)["id"]
+    assert SELL.tick(env.ctx) == {iid: "stuck:compose"}
+    SELL.tick(env.ctx)
+    assert len(composes(env)) == 3 and len(env.told) == 1
+
+
+def test_reply_to_stuck_note_rewrites_with_his_words(store, tmp_path):
+    # Red if: a reply to the "stuck" note saying how to write it does not rewrite and preview at once (the item is identified even with two being finalized)
+    env = told_env(store, tmp_path, AT_HOME)
+    env.say(SAID, images=imgs())
+    iid = one(store)["id"]
+    store.add(name="另一件", status="chatting", draft={"chat": {"owner": "alex", "photos": [], "todo": ["compose"]}})
+    env.model.descs = [DESC]
+    out = env.say("就说适合小孩洗头", mid="om_2", parent="om_stuck1")
+    assert "文案写好了" in out and len(env.previews) == 1
+    assert "补充:就说适合小孩洗头" in composes(env)[-1].prompt
+    assert "compose_fail" not in store.get(iid)["draft"]["chat"]
+
+
+def test_price_said_while_copy_pending_is_kept_and_floor_never_reaches_model(store, tmp_path):
+    # Red if: a price / floor change while copy is pending is lost, or the floor amount enters the copy prompt
+    env = told_env(store, tmp_path, AT_HOME)
+    env.say(SAID + ",底价 650", images=imgs())
+    assert "650" not in composes(env)[0].prompt
+    env.model.descs = [DESC]
+    out = env.say("价格改 780,底价改成 660", mid="om_2")
+    it = one(store)
+    assert "价格记下了" in out and "底价记下了" in out
+    assert it["draft"]["price_cad"] == 780 and float(it["floor_cad"]) == 660
+    assert all("650" not in t.prompt and "660" not in t.prompt for t in composes(env))
+
+
+def test_model_unavailable_tells_after_three_rounds_and_keeps_retrying(store, tmp_path):
+    # No model available: say so once after 3 rounds, keep retrying, preview once it works. Red if: said in round 1 / never / stops after saying it
+    env = told_env(store, tmp_path, None)
+    env.say(SAID, images=imgs())
+    SELL.tick(env.ctx)
+    assert env.told == []
+    SELL.tick(env.ctx)
+    SELL.tick(env.ctx)
+    assert len(env.told) == 1 and "接着自动重试" in env.told[0] and len(composes(env)) == 4
+    env.model.descs = [DESC]
+    SELL.tick(env.ctx)
+    assert len(env.previews) == 1
+
+
+def test_stopping_after_a_retrying_note_is_said_again(store, tmp_path):
+    # Said "will keep retrying" first, later stopped by a block -> stopping must be said again. Red if: it stops silently
+    env = told_env(store, tmp_path, None)
+    env.say(SAID, images=imgs())
+    SELL.tick(env.ctx)
+    SELL.tick(env.ctx)
+    env.model.descs = [AT_HOME]
+    SELL.tick(env.ctx)
+    SELL.tick(env.ctx)
+    assert len(env.told) == 2 and "不自动重试" in env.told[1]
+
+
+def test_stuck_note_not_sent_is_retried(store, tmp_path):
+    # A note that failed to send does not count as said: resend next round, never rewrite
+    env = told_env(store, tmp_path, AT_HOME)
+    real = env.ctx.tell
+
+    def boom(it, text):
+        raise RuntimeError("feishu down")
+    env.ctx.tell = boom
+    env.say(SAID, images=imgs())
+    env.ctx.tell = real
+    SELL.tick(env.ctx)
+    assert len(env.told) == 1 and len(composes(env)) == 3
+
+
+def test_new_photo_unparks_stuck_copy(store, tmp_path):
+    env = told_env(store, tmp_path, AT_HOME)
+    env.say(SAID, images=imgs())
+    env.model.descs = [DESC]
+    env.say("加上这张照片", mid="om_3", images=imgs("om_3", 1), parent="om_stuck1")
+    SELL.tick(env.ctx)
+    assert len(env.previews) == 1
+
+
+def test_teller_key_distinguishes_episodes():
+    # resending the same stuck episode = same key (Feishu dedups); the stop note and the retry note use different keys
+    class FS:
+        def __init__(self):
+            self.keys = []
+
+        def send_text(self, to, text, *, key):
+            self.keys.append(key)
+            return {"message_id": "om_t"}
+    fs = FS()
+    tell = SELL.teller(fs)
+    it = {"id": "idle-x", "draft": {"chat": {"open_id": "ou_1", "compose_fail": {"at": "t1", "parked": False}}}}
+    assert tell(it, "a") == "om_t"
+    tell(it, "a")
+    it["draft"]["chat"]["compose_fail"]["parked"] = True
+    tell(it, "b")
+    assert fs.keys[0] == fs.keys[1] != fs.keys[2]
+
+
+def test_private_values_in_hints_never_reach_model():
+    # phone / email / family names in added words: never into a copy prompt that may degrade to cloud
+    model = CopyModel(DESC)
+    SELL.compose("卖椅子;补充:联系 604-555-1234 a@b.com 找 Mia", [], runner=model, family_names=("Mia",))
+    prompt = model.tasks[0].prompt
+    assert "604-555" not in prompt and "a@b.com" not in prompt and "Mia" not in prompt and "卖椅子" in prompt
+
+
+def test_missing_keys_are_rewritten_not_called_unavailable():
+    # the last tier returned JSON with missing keys: counts as badly written (rewrite / stop at the limit), not "model unavailable"
+    from gideon.agents.base import Attempt
+    with pytest.raises(SELL.CopyRejected):
+        SELL.compose("卖椅子", [], runner=lambda _: AgentResult(ok=False, attempts=[Attempt("qwen", "invalid_output", "")]))
+
+
+def test_old_stuck_note_still_points_at_its_item(store, tmp_path):
+    # after unparking, replying to the old "stuck" note still means that item, never another one being finalized
+    env = told_env(store, tmp_path, AT_HOME)
+    env.say(SAID, images=imgs())
+    iid = one(store)["id"]
+    env.model.descs = [DESC]
+    env.say("重写", mid="om_2", parent="om_stuck1")
+    other = store.add(name="另一件", status="chatting",
+                      draft={"chat": {"owner": "alex", "photos": [], "todo": ["compose"]}})
+    target, _, _ = SELL.turn_target(store, {"parent_id": "om_stuck1"})
+    assert target["id"] == iid != other["id"]
+
+
+def test_rewrite_word_is_recognised_by_code():
+    assert SELL.code_action("重写", 4) == "idle_edit" and SELL.code_action("重写 一下", 4) == "idle_edit"
+    assert SELL.code_action("要重写吗?", 4) is None
+
+
+def test_delete_photo_while_stuck_unparks(store, tmp_path):
+    # delete a photo while there is no copy: code deletes it directly and unparks the rewrite
+    env = told_env(store, tmp_path, AT_HOME)
+    env.say(SAID, images=imgs())
+    env.model.descs = [DESC]
+    env.say("删掉第 2 张", mid="om_2", parent="om_stuck1")
+    it = one(store)
+    assert len(it["draft"]["chat"]["photos"]) == 1 and "compose_fail" not in it["draft"]["chat"]
+    SELL.tick(env.ctx)
+    assert len(env.previews) == 1
+
+
+def test_research_and_pickup_said_while_stuck_are_not_lost(store, tmp_path):
+    # "查行情" goes into the research todo; "取货改到…" is written into the draft by code
+    env = told_env(store, tmp_path, AT_HOME)
+    env.say(SAID, images=imgs())
+    env.model.descs = [DESC]
+    env.say("查一下二手行情,取货改到 123 Main Street,标题也改一下", mid="om_2", parent="om_stuck1")
+    it = one(store)
+    assert "123 Main Street" in it["draft"]["pickup_en"] and "price" in it["draft"]["chat"]["todo"]
+    assert all("123 Main" not in t.prompt for t in composes(env))
+
+
+def test_start_reply_carries_reason_when_note_not_sent(store, tmp_path):
+    # DM not sent: never say it was sent separately; the reason goes straight into the reply
+    env = told_env(store, tmp_path, AT_HOME)
+
+    def boom(it, text):
+        raise RuntimeError("feishu down")
+    env.ctx.tell = boom
+    out = env.say(SAID, images=imgs())
+    assert "单独发你了" not in out and "at home" in out
+
+
+def test_fullwidth_email_in_hints_never_reaches_model():
+    model = CopyModel(DESC)
+    SELL.compose("卖椅子;补充:alice＠example．com", [], runner=model)
+    assert "alice" not in model.tasks[0].prompt
+
+
+def test_invalid_output_from_an_earlier_tier_still_counts():
+    # an earlier tier wrote missing keys, a later one was unavailable: still rewrite as badly written
+    from gideon.agents.base import Attempt
+    res = AgentResult(ok=False, attempts=[Attempt("qwen", "invalid_output", ""), Attempt("codex", "unavailable", "")])
+    with pytest.raises(SELL.CopyRejected):
+        SELL.compose("卖椅子", [], runner=lambda _: res)
+
+
+def test_delete_mixed_with_other_words_while_stuck_is_not_half_applied(store, tmp_path):
+    # photo deletion mixed with other requests: never preview with the photo to delete; process nothing
+    env = told_env(store, tmp_path, AT_HOME)
+    env.say(SAID, images=imgs())
+    env.model.descs = [DESC]
+    out = env.say("删掉第 2 张,标题改成儿童洗头椅", mid="om_2", parent="om_stuck1")
+    assert "单独说" in out and env.previews == [] and len(composes(env)) == 3
+    assert "om_2" not in one(store)["draft"]["chat"].get("edit_mids", [])
+
+
+def test_old_stuck_note_is_stale_after_a_newer_version(store, tmp_path):
+    # replying to an old stuck note after a new version (photos may be reordered): treated as the old version
+    env = told_env(store, tmp_path, AT_HOME)
+    env.say(SAID, images=imgs())
+    env.model.descs = [DESC]
+    env.say("重写", mid="om_2", parent="om_stuck1")
+    env.say("价格改 780", mid="om_3", parent="om_pv1")
+    target, _, linked = SELL.turn_target(store, {"parent_id": "om_stuck1"})
+    assert linked == 1 and target["draft"]["chat"]["version"] == 2

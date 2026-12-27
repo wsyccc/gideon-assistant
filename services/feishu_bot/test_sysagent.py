@@ -96,7 +96,7 @@ def test_investigate_runs_codex_then_claude_inspect_readonly(tmp_path):
         return AgentResult(ok=True, backend="codex", data=GOOD, text="{}")
     a = SA.investigate(None, "ctx", "thread", "你帮我看看 为啥", reg=caps_reg(), run=run, root_dirs=(str(tmp_path), str(EVD)))
     task, chain = seen[0]
-    assert a and chain == ("codex", "claude") and task.tools == "inspect" and task.read_only
+    assert a and chain == ("codex", "agy", "claude") and task.tools == "inspect" and task.read_only   # runner.CLOUD_CHAIN(bl-091a6af9)
     assert task.add_dirs == (str(tmp_path), str(EVD)) and "你帮我看看 为啥" in task.prompt and str(tmp_path) in task.prompt
 
 
@@ -362,17 +362,32 @@ def test_evidence_file_does_not_open_parent(tmp_path):
     assert str(st) not in r and str(home) not in r and not any("agents" in x or x.endswith("gideon.db") for x in r)
 
 
-def test_codex_answer_without_evidence_falls_to_claude(tmp_path):
-    # Codex answered without evidence → Claude investigates from scratch (not straight back to Qwen); giving up after one tier → fails
+def test_codex_answer_without_evidence_falls_to_next_cloud_tier(tmp_path):
+    # Codex answered without evidence → the next tier (agy) investigates from scratch (not straight back to Qwen); giving up after one tier → red
     chains = []
 
     def run(task, chain=None):
         chains.append(chain)
         if chain[0] == "codex":
             return AgentResult(ok=True, backend="codex", data=dict(GOOD, evidence=[]))
-        return AgentResult(ok=True, backend="claude", data=GOOD)
+        return AgentResult(ok=True, backend=chain[0], data=GOOD)
     a = SA.investigate(None, "c", "t", "为啥", reg=caps_reg(), root_dirs=(str(tmp_path), str(EVD)), run=run)
-    assert a and a.backend == "claude" and chains == [("codex", "claude"), ("claude",)]
+    assert a and a.backend == "agy" and chains == [("codex", "agy", "claude"), ("agy", "claude")]
+
+
+def test_cloud_order_follows_active_chain_before_month_end(tmp_path, monkeypatch):
+    # in the claude-first window claude comes before agy (config/engine_prefs.toml): escalation follows the order at that moment, ⛔ a static CLOUD index (would skip agy) → red
+    from gideon.agents import enginepref as EP, runner as AR
+    monkeypatch.setattr(AR, "_wall", lambda: EP.claude_first_until() - 3600)
+    chains = []
+
+    def run(task, chain=None):
+        chains.append(chain)
+        if chain[0] != "agy":
+            return AgentResult(ok=True, backend=chain[0], data=dict(GOOD, evidence=[]))
+        return AgentResult(ok=True, backend="agy", data=GOOD)
+    a = SA.investigate(None, "c", "t", "为啥", reg=caps_reg(), root_dirs=(str(tmp_path), str(EVD)), run=run)
+    assert a and a.backend == "agy" and chains == [("codex", "claude", "agy"), ("claude", "agy"), ("agy",)]
 
 
 def test_symlinks_and_dependency_dirs_are_denied(tmp_path):
@@ -475,23 +490,24 @@ def test_render_best_guess_and_verify_pass_plain_gate():
 
 
 def test_unsure_tier_escalates_and_last_tier_is_retried_once(tmp_path):
-    # Codex answers "cannot tell + send material" → rejected, escalate to Claude (with reasons); Claude fails once → one more retry; used only if the second passes.
-    # escalating without retry / retry without naming what is missing → fails
+    # Codex answers "cannot tell + send material" → rejected, escalate to agy (with reasons) → still failing, escalate to Claude; Claude's first fails too → one more retry;
+    # used only if the second passes. escalating without retry / retry without naming what is missing → red
     calls = []
 
     def run(task, chain=None):
         calls.append((chain, task.prompt))
-        if chain[0] == "codex":
-            return AgentResult(ok=True, backend="codex", data=UNSURE_ANS)
+        if chain[0] != "claude":
+            return AgentResult(ok=True, backend=chain[0], data=UNSURE_ANS)
         n = sum(1 for c, _ in calls if c[0] == "claude")
         return AgentResult(ok=True, backend="claude", data=UNSURE_ANS if n == 1 else BEST)
     a = SA.investigate(None, "c", "t", "248 怎么回事", reg=caps_reg(), root_dirs=(str(tmp_path), str(EVD)), run=run, tried="【前一档的回答】x")
-    assert a and a.backend == "claude" and [c for c, _ in calls] == [("codex", "claude"), ("claude",), ("claude",)]
+    assert a and a.backend == "claude" and [c for c, _ in calls] == [("codex", "agy", "claude"), ("agy", "claude"),
+                                                                     ("claude",), ("claude",)]
     assert "打回" in calls[1][1] and "要材料" in calls[1][1] and "【前一档的回答】x" in calls[0][1]
     calls.clear()
     assert SA.investigate(None, "c", "t", "x", reg=caps_reg(), root_dirs=(str(tmp_path), str(EVD)),
                           run=lambda task, chain=None: calls.append(chain) or AgentResult(ok=True, backend=chain[0], data=UNSURE_ANS)) is None
-    assert calls == [("codex", "claude"), ("claude",), ("claude",)]      # the last tier gets exactly one retry, no infinite loop
+    assert calls == [("codex", "agy", "claude"), ("agy", "claude"), ("claude",), ("claude",)]   # the last tier gets exactly one retry, no infinite loop
 
 
 def test_prompt_allows_web_search_and_netsec_and_forbids_asking():
@@ -548,7 +564,7 @@ def test_unsure_without_web_search_gets_code_seeded_search(tmp_path, monkeypatch
         return AgentResult(ok=True, backend=chain[0], data=BEST if "系统已代跑" in task.prompt else first)
     a = SA.investigate(None, "c", "t", "248 怎么回事", reg=reg2, root_dirs=(str(tmp_path), str(EVD)), run=run,
                        read_fn=lambda c, p: ran.append((c, p["query"])) or {"results": [{"title": "ExpressVPN servers GSL"}]})
-    assert a and calls == [("codex", "claude"), ("codex",)]
+    assert a and calls == [("codex", "agy", "claude"), ("codex",)]
     assert ran[0] == ("web.search", "ExpressVPN UDP port 8900") and "8900" in ran[1][1] and "GSL Networks" in ran[1][1]
     assert SA.problems(BEST, searched=False, check=CHK) and not SA.problems(BEST, searched=True, check=CHK) and not SA.problems(BEST, check=CHK)
 
@@ -587,10 +603,10 @@ def test_catalog_only_calls_are_not_evidence_and_failed_search_is_not_searched(t
 
 def test_seed_queries_never_carry_chinese_text_or_device_names():
     # [high] seeded search terms ⛔ never use the model's own Chinese words (that would send home details to a public search engine); only ports + English proper nouns. Reverting → fails
-    data = dict(BEST, best_guess="我的电脑上 Mia 装的 UU 加速器在测速,10.0.1.248 MAC 04:D4:C4:04:A4:7C",
+    data = dict(BEST, best_guess="我的电脑上 Mia 装的 UU 加速器在测速,10.0.1.248 MAC 00:11:22:33:44:55",
                 evidence=["巡检日报:端口 8900 共 208 条,目标属 GSL Networks / M247"])
     qs = [p["query"] for _, p in SA.seed_searches(data, BUILTIN)]
-    assert qs and all(re.fullmatch(r"[\x20-\x7e]+", q) for q in qs) and not any("Mia" in q or "10.0.1." in q or "04:D4" in q for q in qs)
+    assert qs and all(re.fullmatch(r"[\x20-\x7e]+", q) for q in qs) and not any("Mia" in q or "10.0.1." in q or "00:11" in q for q in qs)
     assert any("8900" in q and "GSL Networks" in q for q in qs)
     assert SA.seed_searches(dict(BEST, evidence=["没有端口信息"], what_happened="x", best_guess="某个软件")) == []
 

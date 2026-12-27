@@ -1,0 +1,15 @@
+# Unified inbound message queue (doc: docs/design/msg-queue.md). Restart feishu-bot after changes (autosync restarts it by dependency).
+[queue]
+bots = []                # Feishu bots that use the queue; empty = all on the old single thread. ⛔ Don't enable until the high-risk findings of review round 3 are fixed
+workers = 3              # conversations processed at once
+quiet_s = 6              # consecutive messages in one thread: batched after this much silence
+lease_s = 90             # claim lease; renewed every 1/3, reclaimed on expiry if the process is gone
+hard_timeout_s = 1800    # a batch still running after this: discard its reply, stop renewing, alert
+max_attempts = 3         # max attempts per batch, then mark dead and tell the sender
+rate_per_min = 20        # more than this from one person in a minute: the rest are delayed (not dropped)
+rate_defer_s = 30
+min_free_mb = 400        # free memory below this: take urgent ones only, normal ones wait for work in hand
+backlog_n = 15           # more queued than this, or the oldest waiting over backlog_age_s seconds → alert (at most hourly)
+backlog_age_s = 600
+stale_s = 3600           # never processed this long after receipt: give up (mark dead, tell the sender, alert)
+keep_done_days = 7       # days to keep done / dead rows (bodies deleted once processed, only dedupe keys stay)

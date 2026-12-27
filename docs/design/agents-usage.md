@@ -1,4 +1,4 @@
-# Unified agent calls (gideon.agents.runner) and Gideon's own model-account layer (cont.: tool permissions, usage and machine gates)
+# Unified agent calls (gideon.agents.runner) and Gideon's own model accounts: pool interface (cont.: tool permissions, usage and machine gates)
 
 > Pages: [main page](agents.md). Split out of the main page (each docs/design page is <= 8KB).
 
@@ -14,8 +14,10 @@
 
 - **device tier**: under `claude -p` the `write` tier has no permission mode, so Read outside cwd and every Bash need approval, and no approver = denied (the root cause of a failed check-in hand-off). device is only for device supervisors; `read_only` is False for device; argv / permission profiles of read / none / write are unchanged (locked by `tests/test_agents.py`).
 - **The read tier cannot read outside cwd**: under `-p` Claude needs authorization to read outside the working dir, and `dontAsk` + no responder = always denied. Codex uses a permission profile (`default_permissions` + `[permissions.gideon_read.filesystem]`, available since 0.151); verified with `codex sandbox -P` on mac (seatbelt) and server (bubblewrap): only cwd readable, `~/.ssh` and home unreadable, writes and network denied. ⚠ Platform semantics differ: on Linux an ancestor's `deny` overrides a child's `read`, so ancestors of cwd are never denied, and runner's default cwd sits under the state dir, not /tmp. System files like `/etc` stay readable (`:minimal` is required; without it commands do not start).
-- Neither backend **loads account extensions**: claude `--strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources ""`; codex uses a throwaway CODEX_HOME (no MCP / plugins / hooks / AGENTS.md), with apps / browser / computer use / plugins / multi-agent / web search / image tools disabled; shell subprocesses inherit only core env vars.
-- Claude uses Gideon's own config dir `<state dir>/agents/claude-home/<account>/` (never `~/.<account>`, which dev-harness manages); `CLAUDE_CODE_*` etc. injected by the parent session are stripped.
+- Neither backend **loads account extensions**: claude `--strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources ""`; codex uses a throwaway CODEX_HOME (no MCP / plugins / hooks / AGENTS.md; `auth.json` is only a symlink to the copy the pool delivers), with apps / browser / computer use / plugins / multi-agent / web search / image tools disabled; shell subprocesses inherit only core env vars.
+- Claude uses Gideon's own config dir `<state dir>/agents/claude-home/<account>/` (session transcripts / settings only, ⛔ no credentials: the token goes only through
+  the child env the pool provides; never `~/.<account>`); `base.py` strips the `CLAUDE_CODE_*` / API keys etc. injected by
+  the parent session (kept isolated).
 
 ## Usage
 
@@ -29,18 +31,25 @@ else:
     fallback()           # a fallback is mandatory; r.summary() looks like "qwen:unavailable → codex:rate_limited → claude:ok"
 ```
 
-CLI: `bin/gideon agent status` (whether each tier / account is usable: fingerprint, time left, cooldown; never shows token values; no model calls), `bin/gideon agent sync` (refetch the local copy from the NAS now), `bin/gideon agent run --name … --prompt-file … --keys a,b --tools read --cwd <dir>`.
+CLI: `bin/gideon agent status` (whether each tier / account is usable: available / disabled / cooling as the pool says, first 8 chars of the fingerprint;
+never shows token values; no model calls; `gideon agent sync` was removed, credentials don't live in Gideon), `bin/gideon agent run --name … --prompt-file … --keys a,b --tools read --cwd <dir>`.
 
 ## What each host needs
 
-- **server** (netsec triage and photo-backup run here): `~/.pgpass` already has the `dev_harness_token` line, and `psql` / `codex` / `claude` are installed -> no setup; the first call fetches the copy (or run `bin/gideon agent sync` first).
-- **rusty**: runs no runner-based services; same as server if needed.
-- **MacBook**: dev / debugging only; fetches via `ssh server-remote psql`.
-- New host (Friday): `psql` + the `dev_harness_token` line in `~/.pgpass` (or ssh to server) + `codex` / `claude` executables.
+The account pool runs only on friday (self-installing and self-upgrading); every machine goes through the pool MCP
+(`10.0.1.9:8766`, address from the account table, key from a 0600 file, see `pool-client.md`), and credential files are
+delivered to each machine by friday's fleet-push (account table `fleet.machines.<machine>.push`).
+
+- **server / rusty / MacBook**: `codex` / `claude` executables present and the pool reachable is enough; ⛔ no more
+  `dev_harness_token` in `~/.pgpass` (credentials don't go through the NAS DB). MacBook away from home can't reach the
+  pool = temporarily no account (back off and retry, ⛔ never guess an account locally).
+- New host: executables + pool key file + a `push` line for it in the account table.
 
 ## Migration and rollback
 
-The old paths (dev-harness's `codex_auto`, `account-failover`, `~/.<account>/.oauth-token`) are **not kept as a fallback** (design decision: no dependency on dev-harness). Problems get fixed in Gideon's layer.
+The old paths (dev-harness's `codex_auto`, `account-failover`, `~/.<account>/.oauth-token`, Gideon's `Creds` reading tokens from the NAS DB) are **not kept as a
+fallback**: pool unreachable = "temporarily no account", and callers have their own fallback. Problems get fixed in the
+interface layer (`poolclient` / `poolcodex` / `poolflow`).
 
 ## Why not an MCP server
 
@@ -72,5 +81,5 @@ Moved to `sysbot-agent.md` (how the read-only investigation agent gets Gideon ca
 ## Level high
 
 `AgentTask.level`: `normal` = chain unchanged; `high` = `high.py::run_high`: Qwen (`think=xhigh`, background budget) drafts -> only Codex->Claude review (opinions only, tools=none) -> the review text goes back to Qwen to revise -> review again.
-Passes only when verdict is exactly `pass`; at most 2 rounds (review -> 1 revision -> re-review; only wrong conclusions / destructive actions / hard-rule violations block, everything else is just counted); non-convergence is reported honestly as `unconverged`; all reviews failing or Qwen unavailable never count as a pass. `scrub_for_cloud` runs before anything goes to the cloud; family / child content also goes through review (`sensitive` / `local_only` were removed).
-Log `<state dir>/agents/high.jsonl`. User: the Feishu system bot (last section of `notify-feishu.md`).
+Passes only when verdict is exactly `pass`; at most `MAX_ROUNDS` rounds (only wrong conclusions / destructive actions / hard-rule violations block, everything else is just counted); non-convergence is reported honestly as `unconverged`; all reviews failing or Qwen unavailable never count as a pass. `scrub_for_cloud` runs before anything goes to the cloud; family / child content also goes through review (`sensitive` / `local_only` were removed).
+Graph version: `agents-high-graph.md`. Log `<state dir>/agents/high.jsonl`. User: the Feishu system bot (last section of `notify-feishu.md`).

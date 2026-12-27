@@ -9,7 +9,7 @@ whether or not family content is involved (there is no "family content stays on 
 - Kind `kind = "qwen_first"`: Qwen is called directly because Gideon's own tool loop must run (cloud tiers lack these tools);
   it **must** set `system_fallback`: the file that falls back to Codex -> Claude when Qwen is busy / unavailable (must really call run_agent).
 - Kind `kind = "cloud_first"`: an **order exception** that demotes Qwen. The scanner recognizes
-  "demoted order tuples" in source (only qwen / codex / claude, containing qwen but not first; `demoted_in_text`);
+  "demoted order tuples" in source (only qwen / codex / agy / claude, containing qwen but not first; `demoted_in_text`);
   each such file must register cloud_first with `chain` (matching the source tuple exactly) and `approved` (Alex's dated quote and scope:
   code checks for "Alex", a YYYY-MM-DD date, a quote inside 「…」 and the scope, see `approved_problem`; domain sessions may register
   cloud_first for their own files, but the approval can never be left empty or made up).
@@ -32,7 +32,7 @@ from .agentuse import _runtime_files, call_sites_in_text
 EXC_FILE = "config/chain_exceptions.toml"
 MIN_FIELD_CHARS = 10
 KINDS = ("qwen_first", "cloud_first")
-BACKENDS = ("qwen", "codex", "claude")
+BACKENDS = ("qwen", "codex", "agy", "claude")       # for demoted order tuples; chains with agy count too
 
 #: The chain implementation itself: defines LocalLLM / calls the three tiers in order in runner; not a bypass.
 CHAIN_INTERNALS = {

@@ -17,6 +17,9 @@ from pathlib import Path
 STATE_DIR = Path("~/.local/state/gideon/mcpgw").expanduser()
 PW_FILE = Path("~/.config/gideon/mcp-gateway.pw").expanduser()
 PROBE_TTL = 1800   # probe credential lifetime (s): enough for probe-daily's worst case of 4 rounds × 8 s timeout per item; deleted after use, this is only a backstop if the process is killed
+#: renamed profiles (old → current): issued grants are recognized under the current name, so no re-authorization is needed
+RENAMED_PROFILES = {"grok": "owner"}
+_PROFILE_TABLES = ("codes", "tokens", "keys")
 
 
 def sha(v: str) -> str:
@@ -70,14 +73,30 @@ class State:
             return None
 
     def _load(self) -> None:
-        d = {"clients": {}, "codes": {}, "tokens": {}, "keys": {}, "probes": {}}
+        d = {"clients": {}, "codes": {}, "tokens": {}, "keys": {}, "probes": {}, "confirms": {}}
         stamp = self._stamp()
         if stamp is not None:
             try:
                 d.update(json.loads(self.path.read_text("utf-8")))
             except (OSError, ValueError):
                 pass   # corrupt file = treat as empty: all tokens invalid (the safe side), clients re-authorize
+        self._stale_profiles = False
+        for tab in _PROFILE_TABLES:
+            for rec in d[tab].values():
+                if rec.get("profile") in RENAMED_PROFILES:
+                    rec["profile"] = RENAMED_PROFILES[rec["profile"]]
+                    self._stale_profiles = True
         self.d, self._seen = d, stamp
+
+    def migrate_profiles(self) -> bool:
+        """Disk still holds old profile names → write back under current names (at serve start; reads already use current names, this only makes the file match). → whether written."""
+        self._sync()
+        if not self._stale_profiles:
+            return False
+        with self._tx():
+            pass
+        self._stale_profiles = False
+        return True
 
     def _sync(self) -> None:
         """Before reading: reread if another process changed the file on disk."""
@@ -333,6 +352,26 @@ class State:
         with self._tx():
             return self._revoke_family(fam)
 
+    def family_alive(self, fam: str) -> bool:
+        """Whether this grant still has an unexpired token (/oauth/revoke and refresh replay revoke the family; the client registration stays)."""
+        self._sync()
+        t = self.now()
+        return any(v["family"] == fam and v["exp"] > t for v in self.d["tokens"].values())
+
+    # ---- in-flight confirmations: one card per app for the same thing ----
+    def confirm_get(self, key: str) -> str:
+        self._sync()
+        rec = self.d["confirms"].get(key)
+        return rec["task"] if rec and rec["exp"] > self.now() else ""
+
+    def confirm_set(self, key: str, task: str, ttl: float) -> None:
+        with self._tx():
+            self.d["confirms"][key] = {"task": task, "exp": self.now() + ttl}
+
+    def confirm_drop(self, key: str) -> None:
+        with self._tx():
+            self.d["confirms"].pop(key, None)
+
     def revoke_token(self, tok: str) -> bool:
         with self._tx():
             k = self.d["keys"].pop(sha(tok), None)   # a long-lived key submitted to /oauth/revoke: revoke it (along with the client registration)
@@ -363,6 +402,7 @@ class State:
         self.d["codes"] = {k: v for k, v in self.d["codes"].items() if v["exp"] > t}
         self.d["tokens"] = {k: v for k, v in self.d["tokens"].items() if v["exp"] > t}
         self.d["probes"] = {k: v for k, v in self.d.get("probes", {}).items() if v["exp"] > t}
+        self.d["confirms"] = {k: v for k, v in self.d.get("confirms", {}).items() if v["exp"] > t}
 
 
 class RateLimiter:

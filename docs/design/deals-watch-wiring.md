@@ -44,7 +44,7 @@ Lesson: test the real entry point, not just the inner function.
   local tier gets raw text; cloud tiers get `scrub_for_cloud` output; the Claude tier is skipped if the prompt exceeds
   `DIGEST_PROMPT_MAX_BYTES`.
 - Time: `DIGEST_POST_S` (12 min) per thread, `DIGEST_ROUND_S` (25 min) for all threads in a round; each tier reserves
-  `DIGEST_RESERVE_S` for later tiers, and if the local tier has less than `DIGEST_MIN_S` left it goes straight to the
+  `DIGEST_RESERVE_S` for each later tier (`runner.active_chain`, without claude after month end; at most `DIGEST_RESERVE_TIERS`), and if the local tier has less than `DIGEST_MIN_S` left it goes straight to the
   cloud; a single call ≤ `DIGEST_ATTEMPT_S`. Cron enters every 30 minutes with `watch.lock` mutual exclusion; a slow
   round makes the next one log "previous round still running".
 - All failed / time used up: the thread is still pushed with title + link and "没总结:没总结出合格的结果" (no summary: no valid result); never

@@ -26,6 +26,8 @@ The main session should route every "add a feature" request through
     fixed by code, not by the model).
   - The backlog notes ("owned by xxx; the code change is gideon-dev's job") are assembled by code, not
     written by the model; the model's wording is used only for titles and acceptance criteria.
+- Both items go through the single filing entry `coord.filing.file` (dedupe first): a recognized existing item gets a note and is
+  reused; never a new one, never changing whether it auto-dispatches.
 - Model unavailable / picks outside the candidates / no title -> nothing is written to the backlog and the
   problem is reported as-is; never guess a structure. The two writes are not one transaction: if the ops
   write fails after the feature item was created (rare, e.g. a dropped DB connection), report the id that
@@ -39,6 +41,7 @@ from datetime import datetime
 from typing import Callable
 
 from ..agents.runner import AgentResult, AgentTask, run_agent as _run_agent
+from ..coord import filing
 from ..gateway import say as SAY
 from ..hostid import HostUnknown
 from ..timeutil import home_tz
@@ -195,6 +198,8 @@ def intake(text: str, *, db=_DEFAULT_DB, bl: B.Backlog | None = None,
     date = now.strftime("%Y-%m-%d")
     items: list[B.Item] = []
     code_item: B.Item | None = None
+    reused: list[str] = []      # existing items recognized by dedupe: don't create, and don't change their auto-dispatch either
+    old_ids: set[str] = set()
     # Both items are created with auto=False and flipped to auto=True only after both exist. The two writes
     # are not one transaction: with auto=True at add() time, a concurrent `dispatch tick` could pick up the
     # first item while the second is still missing (or later fails), so the caller sees ok=False while
@@ -203,8 +208,10 @@ def intake(text: str, *, db=_DEFAULT_DB, bl: B.Backlog | None = None,
         notes = f"Owner {date}: {text}. " + (f"Owned by {expert}; the code change is gideon-dev's job. "
                                              if needs_ops else "")
         try:
-            code_item = bl.add(code_title, kind="feature", priority=priority, expert=B.DEV_EXPERT,
-                               acceptance=code_acc, notes=notes, auto=False)
+            others = [x.id for x in bl.items() if getattr(x, "expert", B.DEV_EXPERT) != B.DEV_EXPERT]   # code work must not merge into another expert's item
+            got = filing.file(bl, code_title, kind="feature", priority=priority, expert=B.DEV_EXPERT,
+                              acceptance=code_acc, notes=notes, auto=False, exclude=others)
+            code_item = got.item
         except (B.BacklogError, OSError) as e:
             # OSError covers local-file mode / outbox write failures (disk full, permissions); without it the
             # caller (CLI / main session) gets a bare traceback instead of a clear write failure. Nothing has
@@ -212,18 +219,25 @@ def intake(text: str, *, db=_DEFAULT_DB, bl: B.Backlog | None = None,
             return IntakeResult(False, f"writing the code item failed: {e}", candidates=tuple(sorted(cand_ids)),
                                 degraded="partial_write", route_summary=res.summary())
         items.append(code_item)
+        if not got.created:
+            reused.append(got.reused())
+            old_ids.add(code_item.id)
     if needs_ops:
         notes = f"Owner {date}: {text}. "
         if code_item is not None:
             notes += f"Do this only after the gideon-dev item ({code_item.id}) has landed. "
         try:
-            ops_item = bl.add(ops_title, kind="ops", priority=priority, expert=expert, acceptance=ops_acc,
-                              notes=notes, auto=False, depends_on=[code_item.id] if code_item is not None else ())
+            got = filing.file(bl, ops_title, kind="ops", priority=priority, expert=expert, acceptance=ops_acc,
+                              notes=notes, auto=False, depends_on=[code_item.id] if code_item is not None else (),
+                              exclude=[code_item.id] if code_item is not None else ())
+            ops_item = got.item
         except (B.BacklogError, OSError) as e:
             # Not one transaction: when both items are needed, the code item already exists and the config
             # item failed. Report the created id so a human can add the second item or drop the first. In
             # the ops-only case there is no code item, so the message must not claim one was created.
-            if code_item is not None:
+            if code_item is not None and code_item.id in old_ids:
+                msg = f"writing the config item failed: {e} (the code item is the existing {code_item.id}; none created this time)"
+            elif code_item is not None:
                 msg = f"writing the config item failed: {e} (but {code_item.id} was already created; decide " \
                       f"whether to add the second item manually or `backlog drop {code_item.id}`)"
             else:
@@ -231,11 +245,14 @@ def intake(text: str, *, db=_DEFAULT_DB, bl: B.Backlog | None = None,
             return IntakeResult(False, msg, items=tuple(items), candidates=tuple(sorted(cand_ids)),
                                 degraded="partial_write", route_summary=res.summary())
         items.append(ops_item)
+        if not got.created:
+            reused.append(got.reused())
+            old_ids.add(ops_item.id)
 
     flipped: list[B.Item] = []
     try:
         for it in items:
-            flipped.append(bl.transition(it.id, "auto"))
+            flipped.append(it if it.id in old_ids else bl.transition(it.id, "auto"))
     except (B.BacklogError, OSError) as e:
         # Per-item transitions are not one transaction. `flipped` records only the items actually flipped,
         # so the report matches the DB; the rest (the one that failed and any not yet tried) are listed
@@ -249,6 +266,6 @@ def intake(text: str, *, db=_DEFAULT_DB, bl: B.Backlog | None = None,
                             degraded="partial_write", route_summary=res.summary())
     items = flipped
 
-    detail = "; ".join(f"{it.id}({it.kind},{it.expert}): {it.title}" for it in items)
+    detail = "; ".join([*(f"{it.id}({it.kind},{it.expert}): {it.title}" for it in items), *reused])
     return IntakeResult(True, detail, items=tuple(items), candidates=tuple(sorted(cand_ids)),
                         route_summary=res.summary())

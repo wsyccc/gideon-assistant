@@ -35,6 +35,7 @@ from ..deals import kb as K
 from ..deals import live as L
 from ..deals import manswer as MA
 from ..deals import methods as M
+from ..deals import owncard as OC
 from ..deals import portalread as PR
 from ..deals import portals as P
 from ..deals import sources as S
@@ -45,8 +46,9 @@ from ..timeutil import home_tz
 def _live(query: str, res: dict, ctx, now, spawn, store) -> dict | None:
     """Start / recognise a live search; errors only warn and the reply says it did not start (never fail the lookup)."""
     actor, principal = str(getattr(ctx, "actor", "") or ""), str(getattr(ctx, "principal", "") or "")
-    try:
-        return L.start(query, res, actor=actor, principal=principal, now=now or datetime.now(timezone.utc), spawn=spawn, store=store)
+    try:   # ctx.origin = the message the owner asked (attached by the Feishu bot): the result is posted back in that thread
+        return L.start(query, res, actor=actor, principal=principal, now=now or datetime.now(timezone.utc), spawn=spawn, store=store,
+                       reply_to=getattr(ctx, "origin", None))
     except Exception as e:  # live search is incidental: a broken state dir / lock must not break the lookup
         print(f"deals.search: live search failed to start ({type(e).__name__}: {str(e)[:120]})", file=sys.stderr)
         return L.error_view()
@@ -97,9 +99,10 @@ def _method_cat() -> M.MethodCatalog | None:
         return None
 
 
-def _wants_methods(query: str, node: str, method: str, mcat: M.MethodCatalog | None) -> bool:
+def _wants_methods(query: str, node: str, method: str, mcat: M.MethodCatalog | None, orig: str = "") -> bool:
     """Query the method KB when: method = M<n>; node is a method-catalog node / topic; or the question is a method question
-    (strong; weak = method word + channel name, yielding to the offer KB when the offer catalog locates it)."""
+    (strong; weak = method word + channel name, yielding to the offer KB when the offer catalog locates it). query = the question with implications added (for locating), orig = the original question (for judging whether it asks about an offer:
+    an implied "航空报销" ⛔ doesn't count as a method topic word, else a sign-up bonus question would be grabbed by the method KB)."""
     if method:
         return True
     if mcat is None:
@@ -117,13 +120,16 @@ def _wants_methods(query: str, node: str, method: str, mcat: M.MethodCatalog | N
         return not cat.route(query)
     # An offer question (offer word + located by the offer catalog) without an obvious method-topic keyword -> yield to
     # the offer KB (otherwise one unrelated method in a node would hide existing offers)
-    if C.hits(query, cat.gate_keywords) and cat.route(query) and not mcat.keyword_hit(query):
+    o = orig or query
+    if C.hits(o, cat.gate_keywords) and cat.route(o) and not mcat.keyword_hit(o):
         return False
     return True
 
 
-def _methods(query: str, node: str, method: str, mcat: M.MethodCatalog, ctx, kb, mkb, now, spawn, store) -> dict | None:
-    """Method-KB branch -> result; None when the located node has no methods and the offer catalog locates the question (query the offer KB instead)."""
+def _methods(query: str, node: str, method: str, mcat: M.MethodCatalog, ctx, kb, mkb, now, spawn, store, *,
+             route_q: str = "") -> dict | None:
+    """Method-KB branch -> result; None when the located node has no methods and the offer catalog locates the question (query the offer KB instead).
+    route_q = the question with implications added (`live.expand`), only for locating in the method catalog; question type / live search use the original."""
     try:
         mkb = mkb or getattr(ctx, "deals_mkb", None) or (M.MethodKB(kb.pg, kb.schema, mcat) if kb is not None else M.default_mkb())
     except M.MethodCatalogError as e:
@@ -131,7 +137,7 @@ def _methods(query: str, node: str, method: str, mcat: M.MethodCatalog, ctx, kb,
     if mkb is None:
         raise BeforeEffectError("没连上群晖 gideon 库(撸毛方法库在那里)")
     try:
-        res = mkb.search(node=node, query=query, method=method, now=now)
+        res = mkb.search(node=node, query=route_q or query, method=method, now=now)
     except K.KBError as e:
         raise BeforeEffectError(str(e)) from None
     except BD.SqlError as e:
@@ -223,13 +229,17 @@ def search(params: dict, ctx, *, kb: K.KB | None = None, now=None, spawn=None, s
         bcfg = _buy_cfg()
         if bcfg is not None and B.wanted(raw_q, bcfg):   # "want to buy X" cheapest path: ask for missing conditions, otherwise start the background job
             return _buy(raw_q, ctx, now, spawn=buy_spawn if buy_spawn is not None else spawn, store=buy_store, cfg=bcfg)
+    if query and not offer and not method and OC.asks(query):
+        return _owncard(query, ctx, kb, now, spawn, store)
     if not offer:
         mcat = _method_cat()
-        if _wants_methods(query, node, method, mcat):
+        # the method KB is located with the implication-expanded question (e.g. "<Biz Plat slang> Southwest" -> add "航空报销" so the card airline-credit category is recognized; the offer KB / live search use the original)
+        mq = L.expand(query) if query and not node and not method else query
+        if _wants_methods(mq, node, method, mcat, orig=query):
             if mcat is None:
                 raise BeforeEffectError("方法目录读不了,这次查不了方法库")
             kb0 = kb or getattr(ctx, "deals_kb", None)
-            res = _methods(query, node, method, mcat, ctx, kb0, mkb, now, spawn, store)
+            res = _methods(query, node, method, mcat, ctx, kb0, mkb, now, spawn, store, route_q=mq)
             if res is not None:
                 return res
     kb = kb or getattr(ctx, "deals_kb", None) or K.default_kb()
@@ -253,6 +263,41 @@ def search(params: dict, ctx, *, kb: K.KB | None = None, now=None, spawn=None, s
     res["rules"] = G.RULES
     from ..gateway.slim import TOOL_LIMIT
     return K.fit_pages(res, TOOL_LIMIT)       # fall back to the code summary if the model summary doesn't fit (never squeeze out offers / answer)
+
+
+def _owncard(query: str, ctx, kb: K.KB | None, now, spawn, store) -> dict:
+    """Spend task / progress of one's own opened card: search the whole sign-up bonus category (⛔ not the hotel node located by merchant name), keep only this card's entries
+    (`owncard.narrow`; other cards / promos are only counted); this card's verified entry is drilled down with the threshold / deadline wording; no validity-verified entry in the KB -> start a live search."""
+    kb = kb or getattr(ctx, "deals_kb", None) or K.default_kb()
+    if kb is None:
+        raise BeforeEffectError("没连上群晖 gideon 库(撸毛知识库在那里)")
+    try:
+        cat = getattr(kb, "cat", None) or C.load()
+    except C.CatalogError as e:
+        raise BeforeEffectError(f"撸毛目录读不了:{e}") from None
+    node = OC.CATEGORY if cat.category(OC.CATEGORY) is not None else ""
+    try:
+        res = kb.search(node=node, query=query, now=now, content=True)     # the full card name often appears only in the body text
+        OC.narrow(res, query, cat)
+        if res["offers"]:                                 # replace the first (verified sorted first) with its drill-down view: threshold / deadline wording, source
+            d = kb.search(offer=res["offers"][0]["ref"], now=now).get("detail")
+            if isinstance(d, dict) and d.get("status") == res["offers"][0].get("status"):
+                res["offers"][0] = {**res["offers"][0], **d}
+    except K.KBError as e:
+        raise BeforeEffectError(str(e)) from None
+    except (BD.Unreachable, BD.SqlError, BD.UnknownOutcome) as e:
+        raise BeforeEffectError(f"撸毛知识库没查成:{type(e).__name__}") from None
+    res["qtype"] = S.qtype(query)
+    live = _live(query, res, ctx, now, spawn, store)      # live.wanted decides via owncard.need_live
+    if live is not None:
+        res["live"] = live
+    sources = _sources()
+    if sources is not None:
+        res["sources"] = sources
+    res["answer"] = G.render(res)
+    res["rules"] = G.RULES
+    from ..gateway.slim import TOOL_LIMIT
+    return K.fit_pages(res, TOOL_LIMIT)
 
 
 def _sources() -> list[dict] | None:

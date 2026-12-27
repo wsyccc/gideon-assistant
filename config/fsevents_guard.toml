@@ -1,0 +1,28 @@
+# fseventsd watchdog for friday. Doc: docs/design/fsevents-guard.md; criteria / protection in src/gideon/hostguard/fsevents.py.
+# "Size" = resident memory (RSS). Healthy ≤30MB; once broken it grows past 10GB with a core at 70-100%,
+# and only a restart brings it down. Only switches and thresholds here; ⛔ no parameterised restart entry (the command is hard-coded, sudoers allows just that one).
+# armed = false: monitor + notify only (same effect when the sudoers grant isn't installed), no restart.
+armed = true
+
+[threshold]
+# resident memory must exceed this many MB to count as "grown" (30x+ healthy; the code requires ≥ 4 × healthy_mb)
+rss_mb = 1024
+# restart only after this many consecutive ticks over (tick = interval_sec in services.toml, 120 s): filters one-off spikes
+rounds = 3
+# read-back after restart: the new process (pid changed) counts as "back down" if RSS is at most this
+healthy_mb = 64
+
+[limits]
+# max automatic restarts per local calendar day; at the cap stop restarting and DM Alex once
+max_restarts_per_day = 3
+# minimum minutes between restarts (over again right after = repeated growth, wait out the cooldown, don't hammer)
+cooldown_min = 30
+
+[readback]
+# after restart, wait at most this many seconds, reading the process table every this many seconds, for the new process to appear and come down
+wait_s = 30
+poll_s = 2
+
+[digest]
+# local hour after which the daily report is sent (successful restarts go only there; no events, no report)
+hour = 8

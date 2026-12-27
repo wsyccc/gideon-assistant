@@ -14,13 +14,15 @@ bare model fed text. That is the same kind of operation as `dispatch.py` startin
 `relay.py` resuming them, so it also bypasses `runner` and is listed in `ALLOW` of `tests/test_agent_gate.py`
 (reason: "expert session, not a model task").
 
+`auto` order can be changed online (`model-panel.md`).
+
 ## How it runs (`ask.ask(expert, task, ...)`)
 
 1. Check that `expert` is registered in `config/experts.toml`; otherwise fail without spawning (saves an account).
 2. Locate the `claude` executable (`which(claude_bin, "CLAUDE_BIN")`, as in `agents.claude`).
-3. The account layer shares the source of truth and cooldowns with runner tier 3 (`agents.claude.ClaudeBackend`):
-   `account_order()` orders accounts, `Creds` reads setup-tokens read-only from the NAS store, `Cooldowns` records
-   cooldowns. Config dir `<state dir>/agents/claude-home/ask/<account>` (separate from `ClaudeBackend`'s
+3. The account layer uses the same pool flow as `runner` tier 3: `AskAuth` (a `SessionAuth` subclass, site `gideon/dispatch`, category `claude`)
+   gets a ticket with `flow_start` (account / env / model picked by the pool) and on rate limit / auth failure reports `flow_report` so the pool switches accounts; ⛔ no local account order / credentials / cooldowns. Config dir
+   `<state dir>/agents/claude-home/ask/<account>` (separate from `ClaudeBackend`'s
    `claude-home/<account>` and dispatch's `claude-home/dispatch`).
 4. Run `claude -p --agent <expert> --permission-mode auto <task>` in `cwd` (default repo root `C.REPO_ROOT`).
    No `ISOLATION` (that is for runner's bare-model tasks; its `--setting-sources ""` stops `--agent` from
@@ -89,3 +91,7 @@ for `知识:knowledge/<expert>/<slug>.md` (the card must exist in that expert's 
 is set, `complete=False`, CLI exits 3 ("incomplete"). Read-only sessions (`tools=…`, e.g. `gateway.say`) cannot
 write cards and are not checked. dispatch verification uses the same rule (`NO_KNOWLEDGE`, repairable by resume),
 see `docs/design/dispatch-repair.md`. Locked by `tests/test_knowledgereceipt.py`.
+
+## Engines
+
+`--engine auto|agy|claude` (CLI default auto; Python `ask()` default claude): auto follows the time windows in `engine_prefs.toml` (claude first inside the window, agy first outside it). Criteria: `agy-dev-ops.md`.

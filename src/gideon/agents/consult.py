@@ -35,9 +35,16 @@ from pathlib import Path
 from .base import AgentResult, AgentTask, Attempt, agents_dir
 from .glossary import Entry, Glossary, norm
 from .high import scrub_for_cloud, scrub_values
+from .modelprefs import effective
+#: steady-state consult chain (after the Claude-first window): Codex → agy → Claude; before month end `consult_chain()` puts claude before agy. Chains are defined only in runner
+from .runner import CLOUD_CHAIN as CONSULT_CHAIN
 
 TOOL = "consult"
-CONSULT_CHAIN = ("codex", "agy", "claude")
+
+
+def consult_chain(now: float | None = None) -> tuple[str, ...]:
+    """Consult chain: follows the reordered "daily" order (minus local); if unchanged, Claude precedes agy inside the Claude-first window, CONSULT_CHAIN after month end."""
+    return effective(CONSULT_CHAIN, now)
 MAX_CONSULTS = 3
 KINDS = {                        # LLM-facing descriptions (Chinese by design: they go into the Chinese consult prompt)
     "jargon": "读到不认识的黑话 / 缩写",
@@ -166,6 +173,7 @@ class Session:
     glossary: Glossary | None = None
     ledger: Path | None = None
     clock: object = time.monotonic
+    wall_now: object = None                          # wall clock (only for the Claude-first window; None = time.time(), ⛔ monotonic)
     used: int = 0
     over_limit: bool = False
     nudged: bool = False                             # runner already nudged once "consult before writing unsure"
@@ -353,7 +361,7 @@ class Session:
                                                keys=JARGON_KEYS if kind == "jargon" else ""))
         end = self.clock() + budget
         out = AgentResult(ok=False)
-        for name in CONSULT_CHAIN:
+        for name in consult_chain(self.wall_now() if self.wall_now is not None else time.time()):
             left = int(end - self.clock())
             if name not in backends:
                 out.attempts.append(Attempt(name, "unavailable", "backend not configured for this run"))
@@ -361,9 +369,12 @@ class Session:
             if left < TIER_MIN_S:
                 out.attempts.append(Attempt(name, "skipped", f"only {max(left, 0)} s left for consulting"))
                 continue
+            # the Claude tier spends timeout_sec per account: split the remaining time by account count, so a first account hitting a limit can't blow the budget and starve agy
+            cl_attempts = 2 if left >= 2 * TIER_MIN_S else 1
+            per_timeout = (left // cl_attempts) if name == "claude" else left
             t = AgentTask(name=f"consult-{self.task.name}"[:60], prompt=prompt, expect="json", required_keys=("answer",),
-                          tools="none", web=web, timeout_sec=left, tier="default", priority=self.task.priority,
-                          consults=0, max_claude_attempts=2)
+                          tools="none", web=web, no_search=not web, timeout_sec=per_timeout, tier="default", priority=self.task.priority,
+                          consults=0, max_claude_attempts=cl_attempts)
             r = run_agent_fn(t, backends, chain=(name,))
             out.attempts += r.attempts
             if r.ok and isinstance((r.data or {}).get("answer"), str) and r.data["answer"].strip():

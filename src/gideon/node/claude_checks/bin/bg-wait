@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""bg-wait — wait in the Bash foreground for a background task (background Bash / Agent) to finish.
+
+Usage: bg-wait <task id | output file path> [--max-s seconds] [--tail lines] [--json]
+Exit codes: 0 finished / 3 still running at the time limit (run the same command again) / 2 bad usage, output not found, or can't tell.
+"""
+import argparse
+import json
+import os
+import sys
+
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_REPO, "lib"))
+
+import bgwait as B
+
+
+def _resolve(target: str):
+    if os.path.sep in target or target.endswith(".output"):
+        return (target, "") if os.path.isfile(target) else (None, "output file does not exist: %s" % target)
+    if not B.is_task_id(target):
+        return None, "don't recognise %r: give a task id (alphanumeric) or the output file path printed by the Bash tool" % target
+    hits = B.find_output(target, B.default_roots())
+    if not hits:
+        return None, ("no output file for task %s (looked in: %s) — give the .output path printed by the Bash tool directly"
+                      % (target, ", ".join(B.default_roots())))
+    return hits[0], ""
+
+
+def _report_agent(target, path, r, tail_lines) -> int:
+    """Human-readable output for an Agent task (criterion in `bgwait.wait_agent`; only formatting here)."""
+    if r["state"] == "unjudgeable":
+        ap = B.agent_paths(os.path.realpath(path)) or {}
+        print("bg-wait: %s is an Agent task, but can't tell whether it finished: no %s next to it and no main transcript %s (did Claude Code change the on-disk layout?)\n"
+              "  → don't wait for it with bg-wait: go on with the foreground work, its completion notice arrives between your tool calls; "
+              "say it may still be running when handing back / wrapping up." % (target, ap.get("meta", "?"), ap.get("main", "?")), file=sys.stderr)
+        return B.RC_USAGE
+    if r["done"]:
+        print("bg-wait: %s finished (Agent task, %s; waited %ds)" % (target, r["state"], r["waited_s"]))
+        if tail_lines:
+            print("--- the last thing it said (last %d lines; transcript %s) ---" % (len(tail_lines), os.path.realpath(path)))
+            print("\n".join(tail_lines))
+        return B.RC_DONE
+    print("bg-wait: %s still running (Agent task; waited %ds this time)\n"
+          "  → run the same command again to keep waiting; its completion notice also arrives after your next tool call once it ends.\n"
+          "  ⛔ don't killtree: an Agent task runs inside the harness process and has no pid of its own. If you really shouldn't wait → use TaskStop if available: "
+          "TaskStop(task_id=\"%s\"), otherwise say in the handback / delivery that it is still running and what it is doing." % (target, r["waited_s"], target))
+    return B.RC_STILL_RUNNING
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="bg-wait", description=__doc__.split("\n\n")[0])
+    ap.add_argument("target", help="task id or output file path")
+    ap.add_argument("--max-s", type=float, default=None,
+                    help="max wait this time (seconds; default bgwait.DEFAULT_MAX_S, cap bgwait.MAX_MAX_S)")
+    ap.add_argument("--tail", type=int, default=30, help="how many last output lines to print at the end")
+    ap.add_argument("--json", action="store_true", help="machine-readable")
+    a = ap.parse_args(argv)
+    path, why = _resolve(a.target)
+    if not path:
+        print("bg-wait: " + why, file=sys.stderr)
+        return B.RC_USAGE
+    max_s = B.clamp_max_s(a.max_s)
+    if a.max_s is not None and max_s != a.max_s:
+        print("bg-wait: --max-s clamped to %ds (the Bash tool allows 600s at most; beyond that this command itself gets moved to the background)" % max_s, file=sys.stderr)
+    r = B.wait_any(path, max_s=max_s)
+    tail_lines = [ln for ln in str(r["tail"]).splitlines()][-max(0, a.tail):] if a.tail else []
+    if a.json:
+        print(json.dumps(dict(r, tail="\n".join(tail_lines), path=path), ensure_ascii=False))
+        return B.RC_DONE if r["done"] else (B.RC_USAGE if r["state"] == "unjudgeable" else B.RC_STILL_RUNNING)
+    if r.get("kind") == "agent":
+        return _report_agent(a.target, path, r, tail_lines)
+    if r["done"]:
+        rc = "rc=%s" % r["rc"] if r["rc"] is not None else "rc unknown"
+        print("bg-wait: %s finished (%s, %s; waited %ds)" % (a.target, r["state"], rc, r["waited_s"]))
+        if tail_lines:
+            print("--- last %d output lines (full: %s) ---" % (len(tail_lines), path))
+            print("\n".join(tail_lines))
+        return B.RC_DONE
+    last = next((ln for ln in reversed(str(r["tail"]).splitlines()) if ln.strip()), "")
+    pids = " ".join(str(p) for p in r["pids"]) or "(cannot list)"
+    print("bg-wait: %s still running (waited %ds this time; last output line: %s)\n"
+          "  → run the same command again to keep waiting; if you shouldn't wait → %s <pid> (processes writing it: %s), and state in the delivery that it did not finish."
+          % (a.target, r["waited_s"], last[:160], B.tool("killtree"), pids))
+    return B.RC_STILL_RUNNING
+
+
+if __name__ == "__main__":
+    sys.exit(main())

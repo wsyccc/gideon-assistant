@@ -62,7 +62,8 @@ _ROOT = [C.REPO_ROOT]
 DEV_DISCIPLINE = "docs/dev/dev-discipline.md"
 DEV_SECTION = (
     "## Dev discipline (same as gideon-dev)\n"
-    f"- Read `{DEV_DISCIPLINE}` before writing code; only change code whose feature-card expert is you; split shared / others' work out via `backlog add --expert <owner>`.\n"
+    # The graph-or-not page shares this line: the gideon-calendar index pack is only a few bytes under the 6KB cap, add no lines
+    f"- First read `{DEV_DISCIPLINE}`, `docs/design/langgraph-start.md` (graph or not); change only code whose card expert is you, else `backlog add --expert <owner>`.\n"
 )
 NEW_CAP_LINE = "- Need a new capability -> hand it to gideon-dev to implement, test and verify live before registering it as enabled."     # for experts that cannot write code (gideon)
 
@@ -72,7 +73,26 @@ def can_develop(e: C.Expert) -> bool:
     return e.mode in DEV_MODES
 
 
+def _external_body(e: C.Expert) -> list[str]:
+    """Index pack for an external-repo expert (mode=external): registry + that repo's expert card (`extrepo.card_text`, the same text injected via `--agents` at dispatch)."""
+    from . import extrepo as EX
+    try:
+        spec = EX.for_expert(e.id, EX.load(_ROOT[0] / "config"))      # registry of the tree being rendered (verification runs in another worktree)
+    except EX.ExtRepoError:
+        spec = None
+    lines = [HEADER.strip(), "", f"# {e.id} —— {e.title}", "", e.summary, ""]
+    if e.owns:
+        lines += ["## Owns", *[f"- {x}" for x in e.owns], ""]
+    if e.not_owns:
+        lines += ["## Does not own (hand off)", *[f"- {x}" for x in e.not_owns], ""]
+    if spec is not None:
+        lines += ["## How it works (registered in config/extrepos.toml; injected via `claude --agents` at dispatch)", "", EX.card_text(spec).rstrip(), ""]
+    return lines
+
+
 def _expert_body(reg: C.Registry, e: C.Expert) -> list[str]:
+    if e.mode == "external":
+        return _external_body(e)
     caps = [c for c in reg.capabilities if c.expert == e.id]
     lines = [HEADER.strip(), "", f"# {e.id} —— {e.title}", "", e.summary, ""]
     if e.owns:
@@ -175,23 +195,52 @@ def agent_files(root: Path) -> dict[str, str]:
         _ROOT[0] = old
 
 
+def gate_outputs(root: Path) -> dict[Path, str]:
+    """Gate table (`gates.py`) -> the gate section of AGENTS.md + docs/generated/gates.md. No config/gates.toml or AGENTS.md
+    (temp repo root in tests) -> generate nothing. Unreadable registry -> ConfigError (same path as config validation); whether
+    pointers are right (card / check / file exists) is tested by `gates.reconcile`, not here (temp roots only copy config/)."""
+    from . import gates as G
+    agents = root / "AGENTS.md"
+    if not (root / G.GATES_FILE).is_file() or not agents.is_file():
+        return {}
+    try:
+        reg = G.load(root)
+        return {agents: G.apply_agents(agents.read_text(encoding="utf-8"), G.render_agents_block(reg)),
+                root / G.DOC_OUT: G.render_doc(reg, root)}
+    except G.GateError as e:
+        raise C.ConfigError(str(e)) from e
+
+
+def _gate_block_onto(cur: str, want: str) -> str:
+    from . import gates as G
+    block = G.GATES_START + want.split(G.GATES_START, 1)[1].split(G.GATES_END, 1)[0] + G.GATES_END
+    return G.apply_agents(cur, block)
+
+
 def outputs(reg: C.Registry, root: Path) -> dict[Path, str]:
     out = _agent_outputs(reg, root)
     out[root / "docs" / "generated" / "capabilities.md"] = capabilities_md(reg)
     out[root / "docs" / "generated" / "gideon-catalog.md"] = catalog_md(reg, root)
+    out.update(gate_outputs(root))
     return out
 
 
 def generate(root: Path | None = None, *, check: bool = False) -> list[Path]:
     """Write (or only check) generated files -> list of files that differ / were rewritten. Check mode also reports stray gideon-*.md."""
     root = root or C.REPO_ROOT
+    old = _ROOT[0]
     _ROOT[0] = root
-    reg = C.load(root / "config")
-    with _cards_once():
-        want = outputs(reg, root)
+    try:                                             # restore afterwards, else after generate(tmp) in a test, expert_md in the same process looks for cards under tmp
+        reg = C.load(root / "config")
+        with _cards_once():
+            want = outputs(reg, root)
+    finally:
+        _ROOT[0] = old
     drift = []
     for path, text in want.items():
         cur = path.read_text(encoding="utf-8") if path.exists() else None
+        if path == root / "AGENTS.md" and cur is not None:
+            text = _gate_block_onto(cur, text)       # replace only the gate section; keep the rest as just read (don't overwrite concurrent edits with an older snapshot)
         if cur != text:
             drift.append(path)
             if not check:

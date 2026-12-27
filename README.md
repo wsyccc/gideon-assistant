@@ -11,9 +11,9 @@ read-back. The system itself is developed mostly by headless coding agents (Clau
 dispatched from a backlog into fresh worktrees and fenced in by **code-enforced gates** — 16 hook events shared by four
 agent CLIs, four git hooks, a hermetic test seal and self-hardening ratchets.
 
-Measured in this repo: **649 Python files / ~228k lines**, **~6,780 test functions in 272 test files**,
-70 registered capabilities, 11 domain experts, 43 registered LLM call sites, 38 scheduled/resident jobs,
-20 services, 118 feature cards, 220 design docs, 29 rules (24 machine-enforced).
+Measured in this repo: **~1,060 Python files / ~385k lines**, **~11,400 test functions in 429 test files**,
+80 registered capabilities, 14 domain experts, 60 registered LLM call sites, 63 scheduled/resident jobs,
+36 services, 152 feature cards, 355 design docs, 30 rules (25 machine-enforced).
 
 > Names, accounts, addresses, IPs and all real data (progress log, backlog, knowledge cards, state, message
 > fixtures) are placeholders: the owner is "Alex", family members "Sam" / "Mia", "Example School", `*.example` hosts.
@@ -29,11 +29,11 @@ Deeper walk-through: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 | | |
 | --- | --- |
-| Languages | Python 3.15 (649 files, ~228k lines: `src/` ~83k, `services/` ~64k, `tests/` ~80k) · TOML config (45 files, ~7.9k lines) · SQL migrations (30 files, ~1.1k lines) · POSIX shell (8 files) · Node.js (one small APNs push server, ~0.7k lines) |
-| Tests | ~6,780 `def test_` functions in 272 files (`tests/` 189, `services/**` 83); pytest + pytest-timeout; outbound-sealed |
-| Core runtime deps | **none** — `pyproject.toml` has `dependencies = []`; standard library only (`tomllib`, `sqlite3`, `urllib`, `http.server`, `fcntl`, `subprocess`, `imaplib`, …) |
-| Service deps | `model-accounts` (shared account pool), `local-llm` (local inference client), `lark-oapi`, `psutil`, `pypdf`, `pillow`; face recognition in a separate venv (`onnxruntime`, `insightface`) |
-| State | PostgreSQL on the NAS (backlog, knowledge, findings, model tiers, secrets; 29 numbered migrations), SQLite (executor receipts), JSON state dirs |
+| Languages | Python 3.15 (~1,060 files, ~385k lines: `src/` ~143k, `services/` ~106k, `tests/` ~136k) · TOML config (57 files, ~10k lines) · SQL migrations (37 files, ~1.5k lines) · POSIX shell (12 files) · Node.js (one small APNs push server, ~0.7k lines) · one Home Assistant panel in plain JavaScript |
+| Tests | ~11,400 `def test_` functions in 429 files (`tests/` 296, `services/**` 133); pytest + pytest-timeout; outbound-sealed |
+| Core runtime deps | **none** for the executor, connectors and CLI — `pyproject.toml` has `dependencies = []`; standard library only (`tomllib`, `sqlite3`, `urllib`, `http.server`, `fcntl`, `subprocess`, `imaplib`, …) |
+| Service deps | `langgraph` + its PostgreSQL checkpointer (multi-step flows), `pydantic` (checked model output), `model-accounts` (shared account pool), `local-llm` (local inference client), `lark-oapi`, `psutil`, `pypdf`, `pillow`; face recognition in a separate venv (`onnxruntime`, `insightface`) |
+| State | PostgreSQL on the NAS (backlog, knowledge, findings, model tiers, message queue, flow checkpoints, secrets; numbered migrations), SQLite (executor receipts), JSON state dirs |
 | Platforms | macOS (launchd), Ubuntu (cron, pm2, systemd), Synology DSM, Home Assistant OS, Android via ADB |
 | Agent CLIs governed | Claude Code, Codex, Qwen Code, Antigravity (agy) — one hook implementation for all four |
 
@@ -97,23 +97,24 @@ flowchart LR
 
 | Technology | How / why it is used here |
 | --- | --- |
+| **LangGraph** | Multi-step flows (mail triage, listing publication, dispatch, alerts, …) are graphs behind one adapter (`adapters/flowgraph.py`): bounded retries, checkpoints in PostgreSQL, and a flow chart in the design doc that a test compares with the code. |
 | **Python 3.15, stdlib-first** | The core has zero third-party deps; `bin/gideon-python` refuses any interpreter but the repo `.venv` (no silent `python3` fallback — PATH versions differ per host). |
-| **TOML registries** | `config/*.toml` (42 files) is the single source of truth for experts, capabilities, machines, actors, services, agent uses, model tiers, env keys; validated by `src/gideon/config.py`. |
+| **TOML registries** | `config/*.toml` (57 files) is the single source of truth for experts, capabilities, machines, actors, services, agent uses, model tiers, env keys; validated by `src/gideon/config.py`. |
 | **PostgreSQL** (on the NAS) | Backlog, knowledge cards, findings, dispatch park marks, model tiers, secrets. A `psql` subprocess with SQL on stdin and dollar-quoted values (`dev/backlogdb.py`); optimistic `rev` concurrency, op-uid replay safety, an offline outbox, and three error classes (unreachable / unknown outcome / SQL error). Migrations in `src/gideon/dev/backlog_sql/`. |
 | **SQLite** | Executor receipt store (`core/store.py`), deals raw store, idle-item store. |
-| **pytest + pytest-timeout** | ~6.8k tests; a throw-away PostgreSQL cluster per session (`tests/pgtmp.py`); a `rule_fixture` marker ties tests to rules. |
+| **pytest + pytest-timeout** | ~11.4k tests; a throw-away PostgreSQL cluster per session (`tests/pgtmp.py`); a `rule_fixture` marker ties tests to rules. |
 | **git hooks** | `githooks/pre-commit`, `commit-msg`, `pre-push`, `post-commit`, installed by `bin/bootstrap`. |
 | **Agent-CLI hooks** | `.claude/settings.json`, `.codex/hooks.json`, `.qwen/settings.json`, `.agents/hooks.json` all call `bin/gideon-dev hook <event>`. |
 | **Claude Code / Codex / Antigravity CLIs** | Headless backends of the runner (`agents/claude.py`, `codex.py`, `agy.py`) and engines for dispatched dev sessions (`dev/devengine.py`, `dev/codexdev.py`). |
 | **Local Qwen via `local-llm`** | OpenAI-compatible local inference on a GPU box; tool loops, sandbox and web search are delegated to the library (`agents/qwen_tools.py`, `gateway/llm.py`). |
-| **`model-accounts` pool** | Account picking, quota board, reserve lines, cooldowns and output classification for Claude / Codex / agy (`agents/poolpick.py`, `poolhost.py`, `creds.py`). |
+| **`model-accounts` pool** | Account picking, quota board, reserve lines, cooldowns and output classification for Claude / Codex / agy (`agents/poolpick.py`, `poolclient.py`, `creds.py`). |
 | **MCP over HTTP, OAuth 2 + PKCE** | `src/gideon/mcpgw/` — a stdlib `http.server` gateway exposing executor capabilities to external agents. |
 | **Lark / Feishu** (`lark-oapi`) | Long-connection bots: chat front end, interactive confirm cards, one-tap kill switch, owner alerts. |
 | **Home Assistant REST API** | Called *on* HA over SSH (`node/ha_api.py`) so the HA token never leaves HA. |
 | **CalDAV / iCalendar** | `node/caldav.py`, `connectors/ics.py`, `vtimezone.py`, `calendar_recur.py`: writes, recurring series, VTIMEZONE fixes, read-back. |
 | **IMAP** | Mail watchers (`connectors/gmail.py`, `services/gmail_watch`, `services/deals_watch`). |
 | **ADB / uiautomator** | Android app automation and evidence screenshots (`services/android_checkin`, `connectors/muse*.py`). |
-| **cron / launchd / pm2 / systemd** | `dev/deploy.py` installs `config/services.toml` jobs per host (31 cron, 4 pm2, 2 launchd, 1 manual) and detects drift; `dev/inventory.py` flags services without an owner. |
+| **cron / launchd / pm2 / systemd** | `dev/deploy.py` installs `config/services.toml` jobs per host (39 cron, 16 launchd, 7 pm2, 1 manual) and detects drift; `dev/inventory.py` flags services without an owner. |
 | **Docker Compose + MQTT** | Tesla Fleet Telemetry container with read-only FS, `cap_drop: ALL`, `no-new-privileges`, memory/CPU/pid limits, Mosquitto broker. |
 | **Node.js** | A tiny self-hosted Bark push server speaking APNs over HTTP/2 with an ES256 JWT (`services/bark_server`). |
 | **InsightFace / ONNX Runtime** | Local family-face recognition in an isolated venv (no 3.15 wheels → an approved exception to the venv rule). |
@@ -123,25 +124,25 @@ flowchart LR
 
 ### 1. Shared AI tooling platform
 
-- **One runner for every model call.** `src/gideon/agents/runner.py::run_agent` walks `CHAIN = ("qwen", "codex",
-  "claude")`. Each tier returns `ok / unavailable / failed / rate_limited / timeout / invalid_output` into
+- **One runner for every model call.** `src/gideon/agents/runner.py::run_agent` walks the chain `qwen → codex → agy →
+  claude`. Each tier returns `ok / unavailable / failed / rate_limited / timeout / invalid_output` into
   `AgentResult.attempts`, and output is validated against a declared contract (`json` with required keys, `marker`,
   `text`). Call sites never pick a backend.
 - **Local first, consult when unsure.** The local Qwen tier gets a `consult` tool (`agents/consult.py`,
   `CONSULT_CHAIN = ("codex", "agy", "claude")`): instead of handing the whole job to the cloud, the local model asks a
   cloud model to clarify jargon or search, under a consult cap and a wall-clock budget. Learned terms are written back to
   a glossary (`agents/glossary.py`), and everything sent out is scrubbed first.
-- **Registered call sites.** All 43 LLM uses are declared in `config/agent_uses.toml` with `why_not_code`,
+- **Registered call sites.** All 60 LLM uses are declared in `config/agent_uses.toml` with `why_not_code`,
   `output_check` and `fallback`. `dev/agentuse.py` (AST scan) and `tests/test_agent_gate.py` fail the build if code
   spawns `claude`/`codex` directly or calls `run_agent` from an unregistered site; `dev/chainuse.py` blocks reaching the
   Qwen client while skipping the runner.
 - **Shared account pool instead of per-tool logic.** Account selection, cooldowns, transcript/output classification and
-  the quota board come from the shared `model-accounts` package (`agents/poolpick.py`, `poolhost.py`, `dev/quota.py`).
+  the quota board come from the shared `model-accounts` package (`agents/poolpick.py`, `poolclient.py`, `dev/quota.py`).
   Credentials are read-only from one source of truth (`agents/creds.py`: `SELECT`-only, `BEGIN READ ONLY`, never the
   refresh-token column — tests lock all three).
 - **Model tiers as data.** `agents/modeltiers.py` resolves tier → backend + model + effort from a DB table on every call
   (edits apply without restart), with a cache and in-repo seed fallback that warn loudly.
-- **Generated agent definitions.** `dev/gen.py` renders `.claude/agents/*.md` and `.agents/agents/*.md` for the 11
+- **Generated agent definitions.** `dev/gen.py` renders `.claude/agents/*.md` and `.agents/agents/*.md` for the 14
   experts, plus `docs/generated/capabilities.md`, from the registry; drift is a red test.
 
 ### 2. Developer productivity via AI automation
@@ -160,8 +161,8 @@ flowchart LR
 - **Self-healing.** `dev/selfheal.py` classifies stuck items by code into REVIEW / TRANSIENT / DEPLOY / SESSION /
   AWAIT_LIVE / HUMAN, with a convergence gate (2 rounds without progress → stop) and a persistence gate before alerting
   a human.
-- **Adversarial review.** `dev/review.py` reviews a diff with a different strong model (`REVIEW_CHAIN = ("codex",
-  "claude")`), caches verdicts by blob digest, and turns unreviewed code into "review debt" backlog items instead of
+- **Adversarial review.** `dev/review.py` reviews a diff with a different strong model (`REVIEW_CHAIN`: codex → agy →
+  claude), caches verdicts by blob digest, and turns unreviewed code into "review debt" backlog items instead of
   blocking unattended sessions.
 - **Engine choice from quota.** `dev/devengine.py` picks Claude or Codex for a dispatch from the pool's quota board;
   `reserved` comes from the pool (Gideon never hard-codes a threshold) and an unreadable `used_pct` is never treated as 0.
@@ -172,7 +173,7 @@ flowchart LR
 
 - **Executor invariants** (`core/executor.py`): writes require a `request_id`; replay returns the old receipt; the same
   id with different params is rejected; a failure before the side effect is `failed`, anything after is `unknown` and is
-  **never retried automatically**; success only when `verify` reads the effect back. 36 of 38 write capabilities declare
+  **never retried automatically**; success only when `verify` reads the effect back. 42 of 44 write capabilities declare
   `verify` — the other two are `proposed` and cannot run. Config validation refuses `enabled` without recorded
   `verified` evidence and a `runs_on` placement.
 - **Public MCP gateway** (`mcpgw/server.py`): fixed layer order — kill switch → IP rate limit → path allow-list → Origin
@@ -208,8 +209,8 @@ flowchart LR
 - **Quota & usage telemetry.** `services/ai_usage_exporter` serves host metrics and per-account 5-hour / 7-day quota
   usage (from the shared quota board) to Home Assistant sensors and the Claude Code statusline.
 - **Cost governance.** Cloud reasoning effort is capped at `high` (`agents/poolpick.py`); automated work stops at the
-  pool's reserve line; paid API keys are off by default (`agents/agy.py` `ALLOW_PAID=False`); retired subscriptions are
-  skipped by date (`agents/retire.py`).
+  pool's reserve line; which accounts are open for
+  automated work is the pool's answer, never a constant here.
 - **Mutation probe.** `bin/gideon-dev mutate --file … --find … --replace … --test …` (`dev/mutate.py`) copies tracked
   files to a temp dir, applies one edit and proves the named test turns red ("has teeth").
 - **Mistake book for distillation.** `agents/mistakebook.py` collects redacted examples from 6 automatic error signals
@@ -239,9 +240,9 @@ flowchart LR
 
 - **Rules as code.** One rule per file (`rules/<area>/<id>.md`, TOML front-matter); `enforcement = "machine"` rules must
   name their enforcing code and a `@pytest.mark.rule_fixture` test that catches a deliberate violation.
-- **Feature cards.** 118 cards (`docs/features/<id>.md`) own code paths, design docs and tests;
+- **Feature cards.** 152 cards (`docs/features/<id>.md`) own code paths, design docs and tests;
   `bin/gideon-dev features which <file>` answers ownership; a reading budget keeps the required-reading pack small.
-- **Design docs and generated docs.** 220 design docs in `docs/design/`; `docs/generated/` is rendered from config.
+- **Design docs and generated docs.** 355 design docs in `docs/design/`; `docs/generated/` is rendered from config.
 - **Knowledge & findings.** Verified lessons (`dev/knowledge.py`) and pitfall findings indexed by feature card are
   injected before an agent edits that code (`dev/findings.py`).
 - **Review guide and entry docs.** `AGENTS.md` (navigation only), `REVIEW_GUIDE.md`, `docs/dev/workflow.md`.
@@ -254,7 +255,7 @@ and four agent CLIs.
 
 ## Engineering practices
 
-- **Testing.** ~6.8k tests; fake `ctx.run` for remote calls, a throw-away PostgreSQL per session, `PM2_HOME` pinned to
+- **Testing.** ~11.4k tests; fake `ctx.run` for remote calls, a throw-away PostgreSQL per session, `PM2_HOME` pinned to
   `tmp_path`, git repo-selecting env vars cleared. On dev hosts a missing PostgreSQL *fails* instead of skipping (a
   skipped DB suite once let a broken migration through). Regression tests replay sanitised incidents and state their
   "red condition", checked with `mutate`.
@@ -277,7 +278,7 @@ src/gideon/
   mcpgw/        public MCP gateway, kill switch, probes
   dev/          the development harness: hooks, gates, backlog, dispatch, relay, self-heal, review, deploy, fleet
   deals/ idle/ face/ doctor/ coord/ sessions/ invest/   domain modules
-services/       20 resident watchers / bots / exporters (Lark bot, mail & school watchers, telemetry…)
+services/       36 resident watchers / bots / exporters (Lark bot, mail & school watchers, telemetry…)
 rules/          one rule per file
 docs/           features/ (cards), design/ (design docs), dev/ (workflow), generated/, ARCHITECTURE.md
 tests/          unit / regression tests (services/* carry their own tests too)
@@ -286,20 +287,34 @@ githooks/       pre-commit, commit-msg, pre-push, post-commit
 
 ## Getting started
 
+You need macOS or Linux, `git` and [pyenv](https://github.com/pyenv/pyenv). No Home Assistant, no accounts, no other machine.
+
 ```bash
-bin/bootstrap                 # Python 3.15 .venv + git hooks
-bin/gideon-venv check
-bin/gideon caps               # registered capabilities
-bin/gideon-dev status         # repo / generated files / watchers overview
-.venv/bin/python -m pytest -q # hermetic suite
+git clone https://github.com/wsyccc/gideon-assistant && cd gideon-assistant
+bin/bootstrap --standalone    # Python 3.15 .venv in this directory, nothing else
+bin/gideon demo               # real capability calls against a pretend Home Assistant on 127.0.0.1
 ```
 
-What runs offline: the code paths, gates and tests. The suite imports the sibling packages `model-accounts` and
-`local-llm`, pinned by git tag over https in `requirements-runtime.txt`
-(`git+https://github.com/wsyccc/model-accounts.git@v0.6.2`, `git+https://github.com/wsyccc/local-llm.git@v0.9.2`;
-see Related repos). Those repos must be public for `pip install` to work anonymously; while they are private you need a
-GitHub account with read access to them. PostgreSQL-backed tests need a local `postgres` binary. Real capabilities need infrastructure that is not in this repo: SSH access to the home
-machines, secrets in the owner's secret store, Lark apps, HA tokens and a local inference host.
+Then connect your own Home Assistant and, if you like, any OpenAI-compatible model server:
+
+```bash
+bin/gideon setup --name Jo --ha-url http://homeassistant.local:8123 --ha-token-file ~/.config/gideon/ha.token
+bin/gideon setup --model-url http://127.0.0.1:11434/v1 --model qwen3:8b
+bin/gideon ask "how warm is the bedroom?"
+```
+
+Step by step, and what does and does not work outside the author's house: [docs/dev/quickstart.md](docs/dev/quickstart.md).
+
+To work on the code:
+
+```bash
+bin/gideon caps               # registered capabilities
+bin/gideon-dev status         # repo / generated files / watchers overview
+.venv/bin/python -m pytest -q # test suite, sealed: no network, no other machine
+```
+
+Tests that use PostgreSQL need local PostgreSQL binaries. The sibling packages `model-accounts` and `local-llm` are installed from
+their public repositories, pinned in `requirements-runtime.txt`.
 
 ## Design decisions & trade-offs
 
@@ -314,7 +329,8 @@ machines, secrets in the owner's secret store, Lark apps, HA tokens and a local 
    dispatcher and by other models, from outside the session.
 5. **Registry as the single source of truth.** Agent prompts, docs and placement come from `config/*.toml`; nothing
    generated is hand-edited, so the agents' picture of the system can't drift from the code.
-6. **Stdlib-only core.** No framework or ORM keeps a long-lived household system easy to run on four kinds of host; the
+6. **Stdlib-only core, one flow engine.** Multi-step flows use LangGraph through a single adapter; the executor, the
+   connectors and the CLI use no framework and no ORM, which keeps a long-lived household system easy to run on four kinds of host; the
    trade-off is more hand-written plumbing (HTTP server, psql subprocess, OAuth).
 
 ## Related repos

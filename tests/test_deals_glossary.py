@@ -25,6 +25,7 @@ from gideon.deals import jargon as J
 from gideon.deals import mextract as MX
 from gideon.deals import methods as M
 
+# Chinese by design: slang terms, chat samples and replies are what the family types and reads.
 ROOT = Path(__file__).resolve().parents[1]
 SEED = ROOT / "config" / "deals_glossary.toml"
 DATE_RE = re.compile(r"^2\d{3}-\d{2}-\d{2}$")
@@ -192,7 +193,7 @@ def test_note_caps_and_safe_wrapper(monkeypatch):
     text = "AAAA BBBB CCCC DDDD"
     assert J.note(["AAAA", "BBBB", "CCCC", "DDDD"], text, task="t") == ["AAAA", "BBBB", "CCCC"]
     logs = []
-    monkeypatch.setattr(J, "note", lambda *a, **k: (_ for _ in ()).throw(ValueError("pending.json 坏了")))
+    monkeypatch.setattr(J, "note", lambda *a, **k: (_ for _ in ()).throw(ValueError("broken pending.json")))
     assert J.note_safe(["EEEE"], "EEEE", task="t", log=logs.append) == [] and "write failed" in logs[0]
 
 
@@ -247,7 +248,7 @@ class Cloud:
     def run(self, task, **kw):
         self.tasks.append(task)
         if self.out is None:
-            return Attempt(self.name, "unavailable", "没配")
+            return Attempt(self.name, "unavailable", "not configured")
         return self.out
 
 
@@ -267,15 +268,16 @@ def backends(codex):
 def test_resolve_learns_with_sources_and_never_asks_same_word_twice():
     # Fails if: resolved terms not written back / write-back lacks sources / not marked auto-learned-pending-review / source text sent to the cloud / low-confidence answers written /
     # answered terms asked again next round / answered terms left in the queue
-    assert J.note(["抛", "粮仓"], "这帖说抛,还有粮仓,原文里有 Alex 的卡号 4111", task="deals-digest") == ["抛", "粮仓"]
-    assert "4111" not in J.pending_path().read_text(encoding="utf-8")        # the queue stores terms only, never source text (sources include private-group content)
+    assert J.note(["抛", "粮仓"], "这帖说抛,还有粮仓,原文里有 Alex 的卡号 4111 1111 1111 1111", task="deals-digest") == ["抛", "粮仓"]
+    assert "4111 1111" not in J.pending_path().read_text(encoding="utf-8")        # context snippets in the queue drop long digit runs (the original text used to be left out entirely)
     codex = Cloud("codex", ok("codex", ANS))
     res = J.resolve(120, backends=backends(codex), clock=lambda: 0.0, now=lambda: NOW, log=lambda m: None)
     assert res["asked"] == ["抛", "粮仓"] and res["learned"] == ["抛"] and res["results"] == {"抛": "learned", "粮仓": "answered"}
     assert len(codex.tasks) == 2                                                 # one question per term (sources and result belong to that term)
     asked = codex.tasks[0]
-    assert asked.web and asked.tools == "none" and "「抛」" in asked.prompt and "粮仓" not in asked.prompt and "撸毛" in asked.prompt
-    assert all("4111" not in t.prompt and "Alex" not in t.prompt for t in codex.tasks)    # no source text
+    assert asked.web and asked.tools == "none" and "「抛」" in asked.prompt and "撸毛" in asked.prompt and "「粮仓」" not in asked.prompt
+    assert all("4111 1111" not in t.prompt for t in codex.tasks)                              # digit runs never leave the machine
+    assert all("这帖说抛" in t.prompt for t in codex.tasks)                               # what is sent is the snippet around each occurrence
     e = J.default().lookup("抛")
     assert e.status == "auto" and e.sources == ("https://www.uscardforum.com/t/topic/123",) and e.learned_by == "codex"
     assert J.default().lookup("粮仓") is None and J.pending() == []
@@ -403,7 +405,7 @@ def test_deals_search_answers_jargon_without_touching_kb(monkeypatch):
     from gideon.connectors import deals as CD
 
     def boom(*a, **k):
-        raise AssertionError("问黑话不该查库")
+        raise AssertionError("a slang question must not search the catalog")
     monkeypatch.setattr(CD.K, "default_kb", boom)
     monkeypatch.setattr(CD, "_live", boom)
     res = CD.search({"query": "DP 是什么意思"}, None)
@@ -417,7 +419,7 @@ def test_unknown_word_answered_honestly_and_queued(monkeypatch):
     res = CD.search({"query": "粮仓是什么意思"}, None)
     assert res["jargon"]["missing"] == ["粮仓"] and J.MISSING_SAY in res["answer"] and "已记下" in res["answer"]
     assert [p["term"] for p in J.pending()] == ["粮仓"] and J.pending()[0]["task"] == "elsa-jargon"
-    monkeypatch.setattr(J, "note", lambda *a, **k: (_ for _ in ()).throw(OSError("盘满")))
+    monkeypatch.setattr(J, "note", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
     res = CD.search({"query": "倒手是什么意思"}, None)
     assert res["jargon"]["note_error"] == "OSError" and "没记进待查" in res["answer"]
 
@@ -442,7 +444,10 @@ def test_gate_on_jargon_question():
     res = J.answer(q)
     ctx = G.context(q, _calls(res))
     assert G.problem(res["answer"], ctx) is None
-    assert "三段" in (G.problem("DP:网友亲身报的实际结果。黑话表里还没有粮仓,已记下", ctx) or "")      # reformatted by the model: rejected, copy verbatim
+    # chat replies answer the question directly, ⛔ three sections not required: free layout passes if it follows the table and states unknown terms (content check still applies, below)
+    assert G.problem("DP:网友亲身报的实际结果。黑话表里还没有粮仓,已记下", ctx) is None
+    from gideon import plainout as PO
+    assert G.problem(PO.answer_template(res["answer"]), ctx) is None     # the Q&A exit draft (no section names) passes the gate
     assert "DP" in (G.problem(three("粮仓黑话表里还没有,已记下"), ctx) or "")
     assert "含义要按黑话表写" in (G.problem(three("DP 就是大家晒的结果。粮仓黑话表里还没有"), ctx) or "")      # meaning changed
     assert "粮仓" in (G.problem(three("DP:网友亲身报的实际结果。粮仓是存积分的卡,其它没有了"), ctx) or "")   # meaning invented for an unknown term
@@ -508,3 +513,32 @@ def test_jargonctl_review_lists_auto_entries_with_toml(capsys):
     out = io.StringIO()
     assert CTL.main(["resolve", "--seconds", "1"], out=out, resolver=lambda s: {"outcome": "no_time", "s": s}) == 0
     assert '"no_time"' in out.getvalue()
+
+
+def test_note_keeps_a_scrubbed_context_snippet_and_resolve_sends_it():
+    # Red if: the queue keeps no context for a term / snippets keep links, emails or 4+ digit runs / the lookup sends the bare term without context (sb read as Swagbucks again) /
+    # terms Elsa asked about (no material) also carry a snippet / the context is too long
+    text = ("〔3〕微信群「示例VIP群」Ashley(12-19 10:01)\n链接:wechat:g:1\n这周 zzqq 买100送 是 every100 吗 "
+            "https://x.example/a?b=1 联系 a@b.co 卡 4111 1111 1111 1111 码 QX7H2 " + "很长" * 400)
+    got = J.note(["zzqq"], text, task="deals-extract")
+    assert got == ["zzqq"]
+    row = J.pending()[0]
+    ctx = row["ctx"]
+    assert "这周 zzqq 买100送" in ctx
+    assert "示例VIP群" not in ctx and "Ashley" not in ctx and "wechat:g:1" not in ctx       # group name / speaker / source labels are not sent to the web-enabled model
+    assert "QX7H2" not in ctx                                                               # upper-case codes mixed with digits, like referral / invite codes
+    assert "https://" not in ctx and "a@b.co" not in ctx and "4111 1111" not in ctx and len(ctx) <= J.CTX_MAX
+    codex = Cloud("codex", ok("codex", ANS))
+    J.resolve(120, backends=backends(codex), clock=lambda: 0.0, now=lambda: NOW, log=lambda m: None)
+    assert "这周 zzqq 买100送" in codex.tasks[0].prompt and "按这段的语境" in codex.tasks[0].prompt
+    J.note(["nnww"], "nnww 是什么", task="elsa-jargon", whole=True)
+    assert "ctx" not in [p for p in J.pending() if p["term"] == "nnww"][0]
+
+
+def test_seed_resolves_ambiguous_and_misspelled_terms_by_context():
+    # Red if: sb is not read as Scotiabank in a Canadian gift-card context (only Swagbucks) / "手机卡选 enc" misses ENC Mobile / cp565 or init (typo of ITIN) not recognized /
+    # the injected block lacks "pick by context, mark uncertain if unsure"
+    b = J.block("这周sb o4a 买100送;手机卡选 enc;init就可以开美国老虎?cp565 到了")
+    assert "Scotiabank" in b and "Swagbucks" in b and "ENC Mobile" in b and "ITIN" in b and "CP565" in b and "One4all" in b
+    assert "判不准" in b and "unsure" in b
+    assert [e.term for e in J.hits("手机卡选 enc")] == ["ENC"]

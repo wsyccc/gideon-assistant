@@ -245,6 +245,11 @@ def _pick_rid(d: date, get, now: datetime | None = None) -> str:
     return rid
 
 
+def next_rid(d: date, get) -> str:
+    """The request_id this round should use to write d (callers decide "is this a new write" before writing, then pass it via `write(rids=…)`)."""
+    return _pick_rid(d, get)
+
+
 def _params_for_rid(d: date, rid: str, get) -> dict:
     """If this request_id has a receipt written before dup_scope existed -> replay with the old params (no dup_scope);
     otherwise the params hash changes and the executor rejects it."""
@@ -255,14 +260,15 @@ def _params_for_rid(d: date, rid: str, get) -> dict:
     return p
 
 
-def write(days: list[date], execute, *, get=None, real: bool = True, now: datetime | None = None) -> list[Result]:
+def write(days: list[date], execute, *, get=None, real: bool = True, now: datetime | None = None,
+          rids: dict[date, str] | None = None) -> list[Result]:
     """execute(cap, params, rid) -> Outcome(status, message, receipt.replayed); get(rid) -> receipt or None (for picking retry ids)."""
     out = []
     for d in days:
         if not real:
             out.append(Result(d, "dry-run"))
             continue
-        rid = _pick_rid(d, get, now)
+        rid = (rids or {}).get(d) or _pick_rid(d, get, now)
         o = execute("calendar.create_event", _params_for_rid(d, rid, get), rid)
         st = str(getattr(o, "status", "failed"))
         rec = getattr(o, "receipt", None)
