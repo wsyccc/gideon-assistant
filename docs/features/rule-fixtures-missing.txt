@@ -2,8 +2,8 @@
 # Format: <rule id>[TAB]<check_hash> (= sha256 of the concatenated contents of the rule's enforced_by files).
 # A check_hash that no longer matches the current enforced_by contents turns red, forcing re-verification; delete a line once its fixture exists.
 # May only shrink: locked by tests/test_fixtures.py (compared with merge-base).
-docs.layers	zPA0dwsaMSVF8p0kAHMWNzIZ0GlWune8srrBbrHhi6c
-docs.sync-required	VLwSxxN6-36l2uXXhJhneHLP46AzTgHkeqqRkZsmp6Q
-testing.tests-required	elWS6DnJ8aPiwhUoCScuFv-PBbBNNj30U1-6Qg-5rDo
-workflow.backlog-and-knowledge	9FBsAiBfPWNEmuXO22Pytz0IZzePWYzcFqb5Kzh3tEo
-workflow.progress-first	a8PUcPghZbypooX30qLQeDvbzXhOE2tBUrHM5_WIg4o
+docs.layers	DHvq_qGGHz_NMKw8EjSOd02QPOrLKUSrcxQh8fv_g_g
+docs.sync-required	FXSzsfeyHQkZCEPBH9VHqIJlge1CWrUliHxuTlz6xOM
+testing.tests-required	kJ51fzTcGqbYsHonBXcs4oZSjKjN8TNHythfgQYNfo4
+workflow.backlog-and-knowledge	4vDdpk2ejcMCuw1jnsdnLyZchH5M0qTk30nUvyh0TOU
+workflow.progress-first	_7P26x-Z94CDEv9FXVU4Sk27M3yjDrsdCeD9AhcwpZ4
