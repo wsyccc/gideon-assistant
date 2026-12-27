@@ -65,6 +65,10 @@ For queueing, thinking levels and metrics use [local-llm](https://github.com/wsy
 | --- | --- |
 | executor, receipts, `ha.*` reads, `ha.climate_set`, `ha.cover_set`, `ask`, the test suite | NAS, calendar, phone, school, deals and chat-bot services: they use ssh hosts and secrets registered in `config/machines.toml`, `config/services.toml` and the secret store |
 
+Cloud model sessions (Claude Code, Codex, agy) and the development dispatcher ask an account pool service which account to use
+(`src/gideon/agents/poolclient.py`). The public `model-accounts` release pinned here (v0.6.2) does not contain that service yet, so
+those parts do not run elsewhere. `bin/gideon ask` with your own model server does not need it.
+
 The second group is code to read or adapt. Such a capability says which machine it wants and does nothing else.
 
 ## Files
